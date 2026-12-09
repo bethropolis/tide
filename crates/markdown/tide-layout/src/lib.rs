@@ -397,7 +397,7 @@ mod tests {
     use tide_types::Revision;
 
     fn lay(source: &str, cursor: Option<usize>, width: usize) -> RenderModel {
-        let mut buf = CropBuffer::from_text(source);
+        let buf = CropBuffer::from_text(source);
         let text = buf.text();
         let doc = PulldownParser::new()
             .parse(&text, buf.revision())
@@ -411,7 +411,7 @@ mod tests {
         let texts: Vec<String> = model.lines.iter().map(|l| l.text()).collect();
         assert!(texts.iter().all(|t| !t.contains("**")), "{texts:?}");
         assert!(texts.iter().all(|t| t.chars().count() <= 12), "{texts:?}");
-        assert_eq!(texts.concat().contains("brave"), true);
+        assert!(texts.concat().contains("brave"));
     }
 
     #[test]

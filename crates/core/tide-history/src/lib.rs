@@ -59,10 +59,10 @@ impl History {
     ///
     /// An empty transaction records nothing.
     pub fn end_transaction(&mut self) {
-        if let Some(changes) = self.open_transaction.take() {
-            if !changes.is_empty() {
-                self.undo_stack.push(changes);
-            }
+        if let Some(changes) = self.open_transaction.take()
+            && !changes.is_empty()
+        {
+            self.undo_stack.push(changes);
         }
     }
 

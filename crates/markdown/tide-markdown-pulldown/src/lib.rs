@@ -167,19 +167,19 @@ impl MarkdownParser for PulldownParser {
                         stack.pop();
                     }
                     _ => {
-                        if let Some(frame) = stack.pop() {
-                            if let Some(kind) = frame.leaf_kind {
-                                document.blocks.push(Block {
-                                    kind,
-                                    source: SourceRange {
-                                        start: frame.start,
-                                        end: range.end,
-                                    },
-                                    text: frame.text,
-                                    grapheme_sources: frame.grapheme_sources,
-                                    inlines: frame.inlines,
-                                });
-                            }
+                        if let Some(frame) = stack.pop()
+                            && let Some(kind) = frame.leaf_kind
+                        {
+                            document.blocks.push(Block {
+                                kind,
+                                source: SourceRange {
+                                    start: frame.start,
+                                    end: range.end,
+                                },
+                                text: frame.text,
+                                grapheme_sources: frame.grapheme_sources,
+                                inlines: frame.inlines,
+                            });
                         }
                     }
                 },

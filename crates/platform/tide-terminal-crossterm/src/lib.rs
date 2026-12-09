@@ -146,7 +146,7 @@ fn map_key_code(code: CrosstermKeyCode) -> KeyCode {
         CrosstermKeyCode::Tab => KeyCode::Tab,
         CrosstermKeyCode::BackTab => KeyCode::BackTab,
         CrosstermKeyCode::Esc => KeyCode::Esc,
-        CrosstermKeyCode::F(n) => KeyCode::F(u8::try_from(n).unwrap_or(u8::MAX)),
+        CrosstermKeyCode::F(n) => KeyCode::F(n),
         _ => KeyCode::Unknown,
     }
 }

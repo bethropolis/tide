@@ -17,7 +17,7 @@ use tide_hit_test::{CellPosition, position_of_source, source_at};
 use tide_layout::{LayoutOptions, layout};
 use tide_markdown_api::{MarkdownParser, ParseError};
 use tide_render_model::RenderModel;
-use tide_terminal_api::{KeyCode, KeyEvent, Modifiers, TerminalEvent};
+use tide_terminal_api::{KeyCode, KeyEvent, TerminalEvent};
 use tide_text::{next_grapheme_boundary, prev_grapheme_boundary};
 use tide_types::Revision;
 
@@ -274,16 +274,16 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                 self.after_cursor_move()
             }
             EditorAction::MoveHome => {
-                if let Some(pos) = position_of_source(&self.model, self.cursor) {
-                    if let Some(byte) = source_at(
+                if let Some(pos) = position_of_source(&self.model, self.cursor)
+                    && let Some(byte) = source_at(
                         &self.model,
                         CellPosition {
                             line: pos.line,
                             column: 0,
                         },
-                    ) {
-                        self.cursor = byte;
-                    }
+                    )
+                {
+                    self.cursor = byte;
                 }
                 self.after_cursor_move()
             }
@@ -454,14 +454,15 @@ mod tests {
     fn key(code: KC) -> TerminalEvent {
         TerminalEvent::Key(KE {
             code,
-            modifiers: Modifiers::from_bits(0),
+            modifiers: tide_terminal_api::Modifiers::from_bits(0),
         })
     }
 
     fn ctrl_key(c: char) -> TerminalEvent {
         TerminalEvent::Key(KE {
             code: KC::Char(c),
-            modifiers: Modifiers::from_bits(0).union(Modifiers::CONTROL),
+            modifiers: tide_terminal_api::Modifiers::from_bits(0)
+                .union(tide_terminal_api::Modifiers::CONTROL),
         })
     }
 

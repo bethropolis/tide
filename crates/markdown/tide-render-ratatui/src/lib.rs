@@ -86,16 +86,17 @@ pub fn draw(
         );
     }
 
-    if let Some((line, column)) = cursor {
-        if line >= scroll_line && line < scroll_line + body_height as usize {
-            let x = area.x
-                + u16::try_from(column)
-                    .unwrap_or(u16::MAX)
-                    .min(area.width - 1);
-            let y = area.y + u16::try_from(line - scroll_line).unwrap_or(u16::MAX);
-            if y < area.y + body_height {
-                frame.set_cursor_position(Position { x, y });
-            }
+    if let Some((line, column)) = cursor
+        && line >= scroll_line
+        && line < scroll_line + body_height as usize
+    {
+        let x = area.x
+            + u16::try_from(column)
+                .unwrap_or(u16::MAX)
+                .min(area.width - 1);
+        let y = area.y + u16::try_from(line - scroll_line).unwrap_or(u16::MAX);
+        if y < area.y + body_height {
+            frame.set_cursor_position(Position { x, y });
         }
     }
 }
