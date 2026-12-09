@@ -13,7 +13,7 @@ use usage_rs::Cli;
 #[usage(bin = "tide", version = env!("CARGO_PKG_VERSION"))]
 struct TideCli {
     /// Markdown file to open.
-    #[usage(value_hint = usage_rs::ValueHint::FilePath)]
+    #[usage(arg, value_hint = usage_rs::ValueHint::FilePath)]
     file: Option<PathBuf>,
 }
 
@@ -54,7 +54,7 @@ fn report_cli_error(err: &usage_rs::Error<'_, '_>, argv: &[&std::ffi::OsStr]) ->
 fn main() -> anyhow::Result<()> {
     let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let arg_refs: Vec<&std::ffi::OsStr> = argv.iter().map(|a| a.as_os_str()).collect();
-    let cli = match TideCli::parse_from(&arg_refs) {
+    let cli = match TideCli::parse_from(&arg_refs[1..]) {
         Ok(cli) => cli,
         Err(err) => std::process::exit(report_cli_error(&err, &arg_refs)),
     };
