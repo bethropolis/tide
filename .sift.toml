@@ -1,0 +1,51 @@
+# Sift configuration for the Tide editor.
+#
+#   sift dump     -> writes codebase.xml (400k token budget)
+#   sift check    -> validates this file
+
+default_profile = "full"
+
+[sift]
+style = "xml"
+output = "codebase.xml"
+budget = 400000
+compress_mode = "full"
+smart_filter = false
+# This repo has no hidden noise: the hidden entries are .github/ CI,
+# .gitignore, .goreleaser.yml and this file. .git is always skipped.
+ignore_hidden = false
+ignore_git = true
+secret_scan = true
+# Safety net only: this repository fits well below the budget, so nothing
+# should normally degrade. Overflow files below would become signatures.
+fallback_mode = "signatures"
+fallback_threshold = 0.9
+
+# Keep long-form documentation out of code context: only the repository-root
+# README is included. This also drops the generated codebase.md dump.
+# Do not ignore a parent directory and then try to re-include a child.
+ignore = [
+  "**/*.md",
+  "!/README.md",
+  "!/AGENTS.md",
+  "bin/**",
+  "codebase.xml",
+  "coverage.out",
+  "coverage.html",
+]
+
+[profiles.full]
+style = "xml"
+output = "codebase.xml"
+budget = 400000
+compress_mode = "full"
+smart_filter = false
+prompt = """Tide is a modal terminal text editor written in pure Go on top of tcell, with Tree-sitter syntax highlighting, a piece-table text buffer, TOML configuration/themes, and a plugin system (compiled Go plugins plus Lua scripting).
+
+Start at cmd/tide/main.go: it parses flags, loads config (internal/config), initializes logging (internal/logger), and constructs internal/app.App. internal/app owns the main event/redraw loop, multi-buffer state (buffer_manager.go), the plugin-facing EditorAPI adapter (editor_api.go), and event subscriptions (events.go).
+
+The editing model lives in internal/core: editor.go and editor_methods.go coordinate the cursor, selection, find, history (undo/redo with atomic transactions), clipboard, and highlight managers. internal/buffer implements the piece table with a line-offset cache. internal/input maps keystrokes and TOML-configured keybindings to actions. internal/modehandler is the modal state machine (normal, insert, visual/line/block, command, find) that dispatches actions. internal/tui renders through tcell with dirty-line delta drawing and hosts overlays (picker, completion, fuzzy finder). internal/highlighter wraps Tree-sitter; per-language highlight queries live under internal/highlighter/queries/. internal/plugin defines the plugin interface and loads Lua plugins (internal/plugin/lua); plugins/ contains example Go and Lua plugins.
+
+Cross-cutting details worth tracing: the event bus (internal/event) connects model changes to redraws; highlighting runs asynchronously in background passes and marks lines dirty when complete; rendering is incremental via dirty-line tracking; configuration and themes are TOML-driven.
+
+Use the tests (internal/buffer/piece_table_test.go, internal/input/keystroke_test.go) and fixtures under test/ as behavioral evidence. Treat the file tree as orientation, not proof: verify which code paths are actually wired before assuming a file is active. Distinguish what the source verifies from what you infer, and say what evidence is missing instead of inventing behavior. Documentation beyond the root README is not included in this dump."""

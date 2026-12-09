@@ -42,3 +42,6 @@ theme.toml
 config.toml
 progress.md
 bin/
+
+# sift context dumps
+codebase.xml
