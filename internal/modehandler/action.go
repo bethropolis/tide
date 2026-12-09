@@ -121,6 +121,10 @@ func (mh *ModeHandler) executeAction(action input.Action, actionEvent input.Acti
 			mh.eventManager.Dispatch(event.TypeBufferSaved, event.BufferSavedData{FilePath: savedPath})
 		}
 
+	case input.ActionFuzzyFind:
+		// App subscribes to TypeTriggerFuzzyFind and toggles the file finder.
+		mh.eventManager.Dispatch(event.TypeTriggerFuzzyFind, event.TriggerFuzzyFindData{})
+
 	// Find Next/Previous
 	case input.ActionFindNext:
 		if mh.lastSearchTerm != "" {
@@ -244,8 +248,6 @@ func (mh *ModeHandler) executeAction(action input.Action, actionEvent input.Acti
 		if err != nil {
 			logger.Debugf("Err InsertRune: %v", err)
 			actionProcessed = false
-		} else {
-			mh.eventManager.Dispatch(event.TypeBufferModified, event.BufferModifiedData{})
 		}
 	case input.ActionInsertTab:
 		if hasHighlights {
@@ -255,8 +257,6 @@ func (mh *ModeHandler) executeAction(action input.Action, actionEvent input.Acti
 		if err != nil {
 			logger.Debugf("Err InsertTab: %v", err)
 			actionProcessed = false
-		} else {
-			mh.eventManager.Dispatch(event.TypeBufferModified, event.BufferModifiedData{})
 		}
 	case input.ActionInsertNewLine:
 		if hasHighlights {
@@ -267,8 +267,6 @@ func (mh *ModeHandler) executeAction(action input.Action, actionEvent input.Acti
 			if err != nil {
 				logger.Debugf("Err InsertNewLine: %v", err)
 				actionProcessed = false
-			} else {
-				mh.eventManager.Dispatch(event.TypeBufferModified, event.BufferModifiedData{})
 			}
 		}
 	case input.ActionDeleteCharBackward:
@@ -279,8 +277,6 @@ func (mh *ModeHandler) executeAction(action input.Action, actionEvent input.Acti
 		if err != nil {
 			logger.Debugf("Err DeleteBackward: %v", err)
 			actionProcessed = false
-		} else {
-			mh.eventManager.Dispatch(event.TypeBufferModified, event.BufferModifiedData{})
 		}
 	case input.ActionDeleteCharForward:
 		if hasHighlights {
@@ -290,8 +286,6 @@ func (mh *ModeHandler) executeAction(action input.Action, actionEvent input.Acti
 		if err != nil {
 			logger.Debugf("Err DeleteForward: %v", err)
 			actionProcessed = false
-		} else {
-			mh.eventManager.Dispatch(event.TypeBufferModified, event.BufferModifiedData{})
 		}
 
 	case input.ActionDeleteWordForward:
@@ -302,8 +296,6 @@ func (mh *ModeHandler) executeAction(action input.Action, actionEvent input.Acti
 		if err != nil {
 			logger.Debugf("Err DeleteWordForward: %v", err)
 			actionProcessed = false
-		} else {
-			mh.eventManager.Dispatch(event.TypeBufferModified, event.BufferModifiedData{})
 		}
 
 	case input.ActionDeleteWordBackward:
@@ -314,8 +306,6 @@ func (mh *ModeHandler) executeAction(action input.Action, actionEvent input.Acti
 		if err != nil {
 			logger.Debugf("Err DeleteWordBackward: %v", err)
 			actionProcessed = false
-		} else {
-			mh.eventManager.Dispatch(event.TypeBufferModified, event.BufferModifiedData{})
 		}
 
 	case input.ActionMoveFileStart:
@@ -428,7 +418,6 @@ func (mh *ModeHandler) handleActionNormal(actionEvent input.ActionEvent, ev *tce
 							logger.Debugf("dw error: %v", err)
 						}
 					}
-					mh.eventManager.Dispatch(event.TypeBufferModified, event.BufferModifiedData{})
 					return true
 
 				case op == 'd' && r == 'b':
@@ -437,7 +426,6 @@ func (mh *ModeHandler) handleActionNormal(actionEvent input.ActionEvent, ev *tce
 							logger.Debugf("db error: %v", err)
 						}
 					}
-					mh.eventManager.Dispatch(event.TypeBufferModified, event.BufferModifiedData{})
 					return true
 				}
 
@@ -488,7 +476,7 @@ func (mh *ModeHandler) handleActionNormal(actionEvent input.ActionEvent, ev *tce
 		switch r {
 		case 'd', 'y':
 			mh.pendingOperator = r
-			mh.statusBar.SetTemporaryMessage(string(r)+" (pending)")
+			mh.statusBar.SetTemporaryMessage(string(r) + " (pending)")
 			return true
 
 		case 'i':
@@ -668,34 +656,12 @@ func (mh *ModeHandler) searchWordUnderCursor(forward bool) bool {
 }
 
 // joinLines joins the current line with the next line (Vim 'J').
+// The edit itself (history transaction, events) lives in Editor.JoinLines.
 func (mh *ModeHandler) joinLines() bool {
-	buf := mh.editor.GetBuffer()
-	if buf == nil {
+	if err := mh.editor.JoinLines(); err != nil {
+		logger.Debugf("Err JoinLines: %v", err)
 		return false
 	}
-	pos := mh.editor.GetCursor()
-	lineCount := buf.LineCount()
-	if pos.Line >= lineCount-1 {
-		return false
-	}
-
-	line, _ := buf.Line(pos.Line)
-	nextLine, _ := buf.Line(pos.Line + 1)
-
-	trimmedNext := nextLine
-	for len(trimmedNext) > 0 && (trimmedNext[0] == ' ' || trimmedNext[0] == '\t') {
-		trimmedNext = trimmedNext[1:]
-	}
-
-	_, err := buf.Delete(types.Position{Line: pos.Line, Col: len(line)}, types.Position{Line: pos.Line + 1, Col: 0})
-	if err != nil {
-		return false
-	}
-	_, err = buf.Insert(types.Position{Line: pos.Line, Col: len(line)}, []byte(" "+string(trimmedNext)))
-	if err != nil {
-		return false
-	}
-	mh.eventManager.Dispatch(event.TypeBufferModified, event.BufferModifiedData{})
 	return true
 }
 
@@ -906,17 +872,15 @@ func (mh *ModeHandler) handleActionVisualBlock(actionEvent input.ActionEvent, ev
 			mh.executeAction(input.ActionEnterNormalMode, actionEvent, ev)
 			return res
 		case 'c', 's':
-			// Change block: delete block, enter insert mode at start of block
-			startLine, endLine, startCol, _ := mh.editor.GetBlockRange()
+			// Change block: delete the whole rectangle, enter insert at its start.
+			startLine, _, startCol, _ := mh.editor.GetBlockRange()
 			if startLine < 0 {
 				return false
 			}
-			for line := startLine; line <= endLine; line++ {
-				mh.editor.SetCursor(types.Position{Line: line, Col: startCol})
-				_ = mh.editor.DeleteForward()
+			if _, err := mh.editor.DeleteBlockSelection(); err != nil {
+				logger.Debugf("Err DeleteBlockSelection: %v", err)
+				return false
 			}
-			mh.editor.ClearSelection()
-			mh.editor.SetBlockwise(false)
 			mh.editor.SetCursor(types.Position{Line: startLine, Col: startCol})
 			mh.currentMode = ModeInsert
 			mh.statusBar.SetTemporaryMessage("-- INSERT --")

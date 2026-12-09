@@ -1,8 +1,11 @@
 package core
 
 import (
+	"bytes"
 	"fmt"
+	"unicode/utf8"
 
+	"github.com/bethropolis/tide/internal/core/history"
 	"github.com/bethropolis/tide/internal/event"
 	"github.com/bethropolis/tide/internal/logger"
 	"github.com/bethropolis/tide/internal/types"
@@ -64,6 +67,16 @@ func (e *Editor) CutSelection() (bool, error) {
 		return false, nil
 	}
 	return e.clipboardManager.CutSelection()
+}
+
+// DeleteBlockSelection deletes the blockwise selection without copying it
+// to the clipboard (visual-block change).
+func (e *Editor) DeleteBlockSelection() (bool, error) {
+	if e.clipboardManager == nil {
+		logger.Warnf("Editor.DeleteBlockSelection: clipboardManager is nil")
+		return false, nil
+	}
+	return e.clipboardManager.DeleteBlockSelection()
 }
 
 func (e *Editor) Paste(after bool) (bool, error) {
@@ -214,35 +227,146 @@ func (e *Editor) GoToFileEnd() {
 }
 
 // DeleteWordForward deletes from the cursor to the start of the next word (Vim 'dw').
+// The deletion is recorded in history and dispatched with its real EditInfo.
 func (e *Editor) DeleteWordForward() error {
 	buf := e.GetBuffer()
 	if buf == nil {
 		return nil
 	}
-	start := e.GetCursor()
+	cursorBefore := e.GetCursor()
 	e.WordForward()
 	end := e.GetCursor()
-	if start == end {
+	if cursorBefore == end {
 		return nil
 	}
-	_, err := buf.Delete(start, end)
-	return err
+	deleted := []byte(buf.GetText(cursorBefore, end))
+	editInfo, err := buf.Delete(cursorBefore, end)
+	if err != nil {
+		return err
+	}
+	e.SetCursor(cursorBefore)
+	if e.historyManager != nil && len(deleted) > 0 {
+		e.historyManager.RecordChange(history.Change{
+			Type:          history.DeleteAction,
+			Text:          deleted,
+			StartPosition: cursorBefore,
+			EndPosition:   end,
+			CursorBefore:  cursorBefore,
+		})
+	}
+	if e.eventManager != nil {
+		e.eventManager.Dispatch(event.TypeBufferModified, event.BufferModifiedData{Edit: editInfo})
+	}
+	return nil
 }
 
 // DeleteWordBackward deletes from the cursor back to the start of the current/previous word (Vim 'db').
+// The deletion is recorded in history and dispatched with its real EditInfo.
 func (e *Editor) DeleteWordBackward() error {
 	buf := e.GetBuffer()
 	if buf == nil {
 		return nil
 	}
-	start := e.GetCursor()
+	cursorBefore := e.GetCursor()
 	e.WordBackward()
-	end := e.GetCursor()
-	if start == end {
+	start := e.GetCursor()
+	if cursorBefore == start {
 		return nil
 	}
-	_, err := buf.Delete(end, start)
-	return err
+	deleted := []byte(buf.GetText(start, cursorBefore))
+	editInfo, err := buf.Delete(start, cursorBefore)
+	if err != nil {
+		return err
+	}
+	if e.historyManager != nil && len(deleted) > 0 {
+		e.historyManager.RecordChange(history.Change{
+			Type:          history.DeleteAction,
+			Text:          deleted,
+			StartPosition: start,
+			EndPosition:   cursorBefore,
+			CursorBefore:  cursorBefore,
+		})
+	}
+	if e.eventManager != nil {
+		e.eventManager.Dispatch(event.TypeBufferModified, event.BufferModifiedData{Edit: editInfo})
+	}
+	return nil
+}
+
+// JoinLines joins the current line with the next line (Vim 'J'): the next
+// line's leading whitespace is stripped and replaced with a single space.
+// Recorded as a single history transaction so one undo restores both lines.
+func (e *Editor) JoinLines() error {
+	buf := e.GetBuffer()
+	if buf == nil {
+		return nil
+	}
+	pos := e.GetCursor()
+	if pos.Line >= buf.LineCount()-1 {
+		return nil
+	}
+
+	line, err := buf.Line(pos.Line)
+	if err != nil {
+		return err
+	}
+	nextLine, err := buf.Line(pos.Line + 1)
+	if err != nil {
+		return err
+	}
+
+	joinPos := types.Position{Line: pos.Line, Col: utf8.RuneCount(line)}
+	endOfNext := types.Position{Line: pos.Line + 1, Col: utf8.RuneCount(nextLine)}
+	// Range being removed: the newline plus the whole next line.
+	deleted := []byte(buf.GetText(joinPos, endOfNext))
+
+	var inserted []byte
+	if trimmed := bytes.TrimLeft(nextLine, " \t"); len(trimmed) > 0 {
+		inserted = []byte(" " + string(trimmed))
+	}
+
+	if e.historyManager != nil {
+		e.historyManager.BeginTransaction()
+		defer e.historyManager.EndTransaction(pos)
+	}
+
+	editInfo, err := buf.Delete(joinPos, endOfNext)
+	if err != nil {
+		return err
+	}
+	if e.historyManager != nil && len(deleted) > 0 {
+		e.historyManager.RecordChange(history.Change{
+			Type:          history.DeleteAction,
+			Text:          deleted,
+			StartPosition: joinPos,
+			EndPosition:   endOfNext,
+			CursorBefore:  pos,
+		})
+	}
+	if e.eventManager != nil {
+		e.eventManager.Dispatch(event.TypeBufferModified, event.BufferModifiedData{Edit: editInfo})
+	}
+
+	if len(inserted) == 0 {
+		return nil
+	}
+	editInfo, err = buf.Insert(joinPos, inserted)
+	if err != nil {
+		return err
+	}
+	if e.historyManager != nil {
+		e.historyManager.RecordChange(history.Change{
+			Type:          history.InsertAction,
+			Text:          inserted,
+			StartPosition: joinPos,
+			EndPosition:   types.Position{Line: joinPos.Line, Col: joinPos.Col + utf8.RuneCount(inserted)},
+			CursorBefore:  joinPos,
+		})
+	}
+	if e.eventManager != nil {
+		e.eventManager.Dispatch(event.TypeBufferModified, event.BufferModifiedData{Edit: editInfo})
+	}
+	return nil
 }
 
 // Find operations delegated to findManager

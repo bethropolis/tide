@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/bethropolis/tide/internal/buffer"
 	"github.com/bethropolis/tide/internal/event"
@@ -320,9 +321,25 @@ func (m *Manager) GetLocalSymbols() []string {
 		switch n.Type() {
 		case "identifier", "field_identifier", "property_identifier", "type_identifier":
 			startRow := int(n.StartPoint().Row)
-			startCol := int(n.StartPoint().Column)
 			endRow := int(n.EndPoint().Row)
-			endCol := int(n.EndPoint().Column)
+
+			// Tree-sitter Point.Column is a BYTE offset, but
+			// Buffer.GetText expects rune columns — convert per line.
+			byteColToRune := func(row, byteCol int) int {
+				lineBytes, err := m.editor.GetBuffer().Line(row)
+				if err != nil {
+					return byteCol
+				}
+				if byteCol > len(lineBytes) {
+					byteCol = len(lineBytes)
+				}
+				if byteCol < 0 {
+					byteCol = 0
+				}
+				return utf8.RuneCount(lineBytes[:byteCol])
+			}
+			startCol := byteColToRune(startRow, int(n.StartPoint().Column))
+			endCol := byteColToRune(endRow, int(n.EndPoint().Column))
 
 			text := m.editor.GetBuffer().GetText(
 				types.Position{Line: startRow, Col: startCol},

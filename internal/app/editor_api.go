@@ -2,11 +2,15 @@
 package app
 
 import (
+	"bytes"
 	"fmt"
+	"path/filepath"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/bethropolis/tide/internal/commands"
 	"github.com/bethropolis/tide/internal/config"
+	"github.com/bethropolis/tide/internal/core/history"
 	"github.com/bethropolis/tide/internal/event"
 	"github.com/bethropolis/tide/internal/logger"
 	"github.com/bethropolis/tide/internal/plugin"
@@ -67,25 +71,65 @@ func (api *appEditorAPI) GetBufferBytes() []byte {
 // --- Buffer Modification ---
 
 func (api *appEditorAPI) InsertText(pos types.Position, text []byte) error {
-	editInfo, err := api.app.getActiveEditor().GetBuffer().Insert(pos, text) // Capture EditInfo
-	if err == nil {
-		api.app.eventManager.Dispatch(event.TypeBufferModified, event.BufferModifiedData{Edit: editInfo})
-		// We likely need to redraw if buffer changes via plugin
-		api.app.requestRedraw()
+	ed := api.app.getActiveEditor()
+	if ed == nil {
+		return fmt.Errorf("no active editor")
 	}
-	// TODO: Does the cursor need updating? Does the editor method handle it?
-	return err
+	cursorBefore := ed.GetCursor()
+	editInfo, err := ed.GetBuffer().Insert(pos, text)
+	if err != nil {
+		return err
+	}
+	// Record for undo so plugin edits (incl. Lua tide.insert_text) revert cleanly.
+	if hm := ed.GetHistoryManager(); hm != nil && len(text) > 0 {
+		hm.RecordChange(history.Change{
+			Type:          history.InsertAction,
+			Text:          append([]byte(nil), text...),
+			StartPosition: pos,
+			EndPosition:   advancePosition(pos, text),
+			CursorBefore:  cursorBefore,
+		})
+	}
+	api.app.eventManager.Dispatch(event.TypeBufferModified, event.BufferModifiedData{Edit: editInfo})
+	api.app.requestRedraw()
+	return nil
 }
 
 func (api *appEditorAPI) DeleteRange(start, end types.Position) error {
-	// Similar delegation and considerations as InsertText
-	editInfo, err := api.app.getActiveEditor().GetBuffer().Delete(start, end) // Capture EditInfo
-	if err == nil {
-		api.app.eventManager.Dispatch(event.TypeBufferModified, event.BufferModifiedData{Edit: editInfo})
-		api.app.requestRedraw()
+	ed := api.app.getActiveEditor()
+	if ed == nil {
+		return fmt.Errorf("no active editor")
 	}
-	// TODO: Cursor update?
-	return err
+	cursorBefore := ed.GetCursor()
+	deleted := []byte(ed.GetBuffer().GetText(start, end))
+	editInfo, err := ed.GetBuffer().Delete(start, end)
+	if err != nil {
+		return err
+	}
+	if hm := ed.GetHistoryManager(); hm != nil && len(deleted) > 0 {
+		hm.RecordChange(history.Change{
+			Type:          history.DeleteAction,
+			Text:          deleted,
+			StartPosition: start,
+			EndPosition:   end,
+			CursorBefore:  cursorBefore,
+		})
+	}
+	api.app.eventManager.Dispatch(event.TypeBufferModified, event.BufferModifiedData{Edit: editInfo})
+	api.app.requestRedraw()
+	return nil
+}
+
+// advancePosition returns the position just after text inserted at pos.
+func advancePosition(pos types.Position, text []byte) types.Position {
+	lines := bytes.Split(text, []byte("\n"))
+	if len(lines) == 1 {
+		return types.Position{Line: pos.Line, Col: pos.Col + utf8.RuneCount(text)}
+	}
+	return types.Position{
+		Line: pos.Line + len(lines) - 1,
+		Col:  utf8.RuneCount(lines[len(lines)-1]),
+	}
 }
 
 // Replace implements the Replace method for substitution command
@@ -225,6 +269,37 @@ func (api *appEditorAPI) CloseBuffer() error {
 
 func (api *appEditorAPI) ForceCloseBuffer() {
 	api.app.ForceCloseBuffer()
+}
+
+// ListBuffers returns one display entry per open buffer, e.g. "1:main.go*"
+// with "*" for modified and ">" marking the active buffer.
+func (api *appEditorAPI) ListBuffers() []string {
+	out := make([]string, 0, len(api.app.editors))
+	for i, ed := range api.app.editors {
+		name := ed.GetBuffer().FilePath()
+		if name == "" {
+			name = "[No Name]"
+		} else {
+			name = filepath.Base(name)
+		}
+		label := fmt.Sprintf("%d:%s", i+1, name)
+		if ed.GetBuffer().IsModified() {
+			label += "*"
+		}
+		if i == api.app.activeEditorIndex {
+			label = ">" + label
+		}
+		out = append(out, label)
+	}
+	return out
+}
+
+// ClearHighlights clears the active editor's search highlights.
+func (api *appEditorAPI) ClearHighlights() {
+	if ed := api.app.getActiveEditor(); ed != nil {
+		ed.ClearHighlights()
+	}
+	api.app.requestRedraw()
 }
 
 // RequestQuit signals the application to quit

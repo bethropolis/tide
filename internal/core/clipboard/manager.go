@@ -29,6 +29,9 @@ type EditorInterface interface {
 	GetSelection() (start types.Position, end types.Position, ok bool)
 	ClearSelection()
 	IsLinewise() bool
+	IsBlockwise() bool
+	SetBlockwise(bool)
+	GetBlockRange() (startLine, endLine, startCol, endCol int)
 	GetEventManager() *event.Manager
 	ScrollToCursor()
 	MoveCursor(deltaLine, deltaCol int)
@@ -72,8 +75,140 @@ func (m *Manager) getEffectiveSelection() (types.Position, types.Position, bool)
 	return start, end, true
 }
 
+// writeClipboard stores content in the system or internal clipboard.
+func (m *Manager) writeClipboard(content []byte) error {
+	if m.useSystemClipboard {
+		if err := clipboard.WriteAll(string(content)); err != nil {
+			return fmt.Errorf("failed to write to system clipboard: %w", err)
+		}
+		logger.Debugf("ClipboardManager: Wrote %d bytes to system clipboard", len(content))
+		return nil
+	}
+	m.internalClipboard = content
+	logger.Debugf("ClipboardManager: Wrote %d bytes to internal clipboard", len(content))
+	return nil
+}
+
+// blockRange returns the normalized blockwise selection, or ok=false when
+// the selection is not blockwise. Columns in the range are inclusive.
+func (m *Manager) blockRange() (startLine, endLine, startCol, endCol int, ok bool) {
+	if !m.editor.IsBlockwise() {
+		return 0, 0, 0, 0, false
+	}
+	startLine, endLine, startCol, endCol = m.editor.GetBlockRange()
+	if startLine < 0 {
+		return 0, 0, 0, 0, false
+	}
+	return startLine, endLine, startCol, endCol, true
+}
+
+// extractBlockText reads the inclusive column range [startCol, endCol] from
+// each line in [startLine, endLine], joining rows with "\n". Columns past a
+// line's end are clamped; short lines contribute an empty segment.
+func (m *Manager) extractBlockText(startLine, endLine, startCol, endCol int) []byte {
+	buf := m.editor.GetBuffer()
+	var out bytes.Buffer
+	for line := startLine; line <= endLine; line++ {
+		if line > startLine {
+			out.WriteByte('\n')
+		}
+		lineBytes, err := buf.Line(line)
+		if err != nil {
+			continue
+		}
+		runes := []rune(string(lineBytes))
+		if startCol >= len(runes) {
+			continue
+		}
+		end := endCol + 1 // inclusive → exclusive
+		if end > len(runes) {
+			end = len(runes)
+		}
+		out.WriteString(string(runes[startCol:end]))
+	}
+	return out.Bytes()
+}
+
+// deleteBlock deletes the inclusive block range line-by-line (bottom-up so
+// earlier positions stay valid), recording one history transaction. The
+// caller owns selection clearing and final cursor placement.
+func (m *Manager) deleteBlock(startLine, endLine, startCol, endCol int) error {
+	buf := m.editor.GetBuffer()
+	cursorBefore := m.editor.GetCursor()
+	histMgr := m.editor.GetHistoryManager()
+	if histMgr != nil {
+		histMgr.BeginTransaction()
+		defer histMgr.EndTransaction(cursorBefore)
+	}
+
+	for line := endLine; line >= startLine; line-- {
+		lineBytes, err := buf.Line(line)
+		if err != nil {
+			continue
+		}
+		runes := []rune(string(lineBytes))
+		start := startCol
+		if start > len(runes) {
+			continue
+		}
+		end := endCol + 1 // inclusive → exclusive
+		if end > len(runes) {
+			end = len(runes)
+		}
+		if end <= start {
+			continue
+		}
+		segStart := types.Position{Line: line, Col: start}
+		segEnd := types.Position{Line: line, Col: end}
+		editInfo, err := buf.Delete(segStart, segEnd)
+		if err != nil {
+			return fmt.Errorf("failed to delete block segment on line %d: %w", line, err)
+		}
+		if histMgr != nil {
+			histMgr.RecordChange(history.Change{
+				Type:          history.DeleteAction,
+				Text:          []byte(string(runes[start:end])),
+				StartPosition: segStart,
+				EndPosition:   segEnd,
+				CursorBefore:  cursorBefore,
+			})
+		}
+		if eventMgr := m.editor.GetEventManager(); eventMgr != nil {
+			eventMgr.Dispatch(event.TypeBufferModified, event.BufferModifiedData{Edit: editInfo})
+		}
+	}
+	return nil
+}
+
+// DeleteBlockSelection deletes the current blockwise selection without
+// touching the clipboard. Used by visual-block change (c/s).
+func (m *Manager) DeleteBlockSelection() (bool, error) {
+	startLine, endLine, startCol, endCol, ok := m.blockRange()
+	if !ok {
+		return false, nil
+	}
+	m.editor.ClearSelection()
+	m.editor.SetBlockwise(false)
+	if err := m.deleteBlock(startLine, endLine, startCol, endCol); err != nil {
+		return false, err
+	}
+	m.editor.SetCursor(types.Position{Line: startLine, Col: startCol})
+	m.editor.ScrollToCursor()
+	return true, nil
+}
+
 // YankSelection copies selected text to clipboard
 func (m *Manager) YankSelection() (bool, error) {
+	// Blockwise selections are a rectangle, not a linear range.
+	if startLine, endLine, startCol, endCol, ok := m.blockRange(); ok {
+		content := m.extractBlockText(startLine, endLine, startCol, endCol)
+		if err := m.writeClipboard(content); err != nil {
+			return false, err
+		}
+		m.editor.ClearSelection()
+		return true, nil
+	}
+
 	start, end, ok := m.getEffectiveSelection()
 	if !ok {
 		// No selection active
@@ -86,15 +221,8 @@ func (m *Manager) YankSelection() (bool, error) {
 		return false, fmt.Errorf("failed to extract selected text for yank: %w", err)
 	}
 
-	if m.useSystemClipboard {
-		err = clipboard.WriteAll(string(content))
-		if err != nil {
-			return false, fmt.Errorf("failed to write to system clipboard: %w", err)
-		}
-		logger.Debugf("ClipboardManager: Yanked %d bytes to system clipboard", len(content))
-	} else {
-		m.internalClipboard = content
-		logger.Debugf("ClipboardManager: Yanked %d bytes to internal clipboard", len(m.internalClipboard))
+	if err := m.writeClipboard(content); err != nil {
+		return false, err
 	}
 
 	// Clear selection after yank
@@ -110,6 +238,22 @@ func (m *Manager) extractTextFromRange(start, end types.Position) ([]byte, error
 
 // CutSelection copies and deletes selected text to clipboard
 func (m *Manager) CutSelection() (bool, error) {
+	// Blockwise: copy the rectangle, then delete it segment-by-segment.
+	if startLine, endLine, startCol, endCol, ok := m.blockRange(); ok {
+		content := m.extractBlockText(startLine, endLine, startCol, endCol)
+		if err := m.writeClipboard(content); err != nil {
+			return false, err
+		}
+		m.editor.ClearSelection()
+		m.editor.SetBlockwise(false)
+		if err := m.deleteBlock(startLine, endLine, startCol, endCol); err != nil {
+			return false, err
+		}
+		m.editor.SetCursor(types.Position{Line: startLine, Col: startCol})
+		m.editor.ScrollToCursor()
+		return true, nil
+	}
+
 	start, end, ok := m.getEffectiveSelection()
 	if !ok {
 		return false, nil
@@ -121,15 +265,8 @@ func (m *Manager) CutSelection() (bool, error) {
 		return false, fmt.Errorf("failed to extract selected text for cut: %w", err)
 	}
 
-	if m.useSystemClipboard {
-		err = clipboard.WriteAll(string(content))
-		if err != nil {
-			return false, fmt.Errorf("failed to write to system clipboard: %w", err)
-		}
-		logger.Debugf("ClipboardManager: Cut %d bytes to system clipboard", len(content))
-	} else {
-		m.internalClipboard = content
-		logger.Debugf("ClipboardManager: Cut %d bytes to internal clipboard", len(m.internalClipboard))
+	if err := m.writeClipboard(content); err != nil {
+		return false, err
 	}
 
 	cursorBefore := m.editor.GetCursor()

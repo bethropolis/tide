@@ -29,9 +29,9 @@ type EditorAPI interface {
 	// Use with caution! Ensure plugins don't corrupt state.
 	InsertText(pos types.Position, text []byte) error
 	DeleteRange(start, end types.Position) error
-	SaveBuffer(filePath ...string) error                                                                  // Save buffer to file with optional path
-	Replace(pattern, replacement string, global, caseInsensitive bool) (int, error)                       // Replace on current line
-	ReplaceAll(pattern, replacement string, caseInsensitive bool) (int, error)                            // :%s – replace across entire buffer
+	SaveBuffer(filePath ...string) error                                                                   // Save buffer to file with optional path
+	Replace(pattern, replacement string, global, caseInsensitive bool) (int, error)                        // Replace on current line
+	ReplaceAll(pattern, replacement string, caseInsensitive bool) (int, error)                             // :%s – replace across entire buffer
 	ReplaceInRange(pattern, replacement string, startLine, endLine int, caseInsensitive bool) (int, error) // :'<,'>s – replace within line range
 
 	// --- Cursor & Viewport ---
@@ -69,6 +69,10 @@ type EditorAPI interface {
 	PrevBuffer()
 	CloseBuffer() error
 	ForceCloseBuffer()
+	ListBuffers() []string // One display entry per open buffer
+
+	// --- Search ---
+	ClearHighlights() // Clear active search highlights (:nohlsearch)
 
 	// --- Configuration ---
 	// GetPluginConfigValue retrieves a configuration value for a specific plugin.

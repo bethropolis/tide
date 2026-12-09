@@ -226,15 +226,19 @@ func RegisterAppCommands(api plugin.EditorAPI, themeAPI ThemeAPI) {
 
 	// :nohlsearch / :noh - Clear search highlights
 	nohlsearchCmdFunc := func(args []string) error {
-		// This is handled by the editor's ClearHighlights
-		// We need to access the editor through the API
+		api.ClearHighlights()
 		api.SetStatusMessage("Highlights cleared")
 		return nil
 	}
 
-	// :buffers / :ls - List buffers
+	// :buffers / :ls - List open buffers ("*" = modified, ">" = current)
 	buffersCmdFunc := func(args []string) error {
-		api.SetStatusMessage("Buffer list not yet implemented")
+		list := api.ListBuffers()
+		if len(list) == 0 {
+			api.SetStatusMessage("No buffers open")
+			return nil
+		}
+		api.SetStatusMessage("%s", strings.Join(list, "  "))
 		return nil
 	}
 
