@@ -10,9 +10,8 @@ import (
 	"github.com/bethropolis/tide/internal/logger"
 )
 
-
 var (
-	Version   = "v0.1.1" 
+	Version   = "v1.4.0"
 	Commit    = "n/a"
 	BuildDate = "n/a"
 )
@@ -86,7 +85,6 @@ func main() {
 	logger.Infof("Tide editor finished.")
 	os.Exit(0) // Explicit exit
 }
-
 
 func printVersion() {
 	fmt.Printf("Tide Editor\n")
