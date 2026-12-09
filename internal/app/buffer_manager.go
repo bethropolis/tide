@@ -18,13 +18,17 @@ func (a *App) getActiveEditor() *core.Editor {
 	return a.editors[a.activeEditorIndex]
 }
 
-func (a *App) createEditor(filePath string) *core.Editor {
+// createEditor loads filePath into a new Editor. A missing file is not an
+// error (it becomes a new buffer bound to that path); any other load
+// failure is returned so callers can surface it instead of silently
+// starting empty. Highlighting is left to highlightAsync, which runs in
+// the background.
+func (a *App) createEditor(filePath string) (*core.Editor, error) {
 	buf := buffer.NewPieceTable()
 
 	if filePath != "" {
-		err := buf.Load(filePath)
-		if err != nil && !os.IsNotExist(err) {
-			logger.Warnf("Warning: error loading file '%s': %v", filePath, err)
+		if err := buf.Load(filePath); err != nil && !os.IsNotExist(err) {
+			return nil, fmt.Errorf("failed to open file '%s': %w", filePath, err)
 		}
 	}
 
@@ -33,18 +37,35 @@ func (a *App) createEditor(filePath string) *core.Editor {
 	// to call MarkAllDirty() + requestRedraw().
 	editor := core.NewEditor(buf, a.highlighterService, a.eventManager)
 
-	lang, queryBytes := a.highlighterService.GetLanguage(filePath)
-	if lang != nil {
-		initialCtx := context.Background()
-		initialHighlights, initialTree, _ := a.highlighterService.HighlightBuffer(initialCtx, buf.Bytes(), lang, queryBytes, nil)
-		if hm := editor.GetHighlightManager(); hm != nil {
-			hm.UpdateHighlights(initialHighlights, initialTree)
-		}
-	}
-
 	w, h := a.tuiManager.Size()
 	editor.SetViewSize(w, h-config.StatusBarHeight)
-	return editor
+	return editor, nil
+}
+
+// highlightAsync runs the initial syntax-highlight pass for an editor in a
+// background goroutine, then marks it dirty and requests a redraw.
+func (a *App) highlightAsync(ed *core.Editor, filePath string) {
+	lang, queryBytes := a.highlighterService.GetLanguage(filePath)
+	if lang == nil {
+		if hm := ed.GetHighlightManager(); hm != nil {
+			hm.ClearHighlights()
+		}
+		return
+	}
+
+	content := ed.GetBuffer().Bytes() // snapshot; avoids racing edits
+	go func() {
+		highlights, tree, err := a.highlighterService.HighlightBuffer(context.Background(), content, lang, queryBytes, nil)
+		if err != nil {
+			logger.Warnf("App: Initial async highlighting failed for '%s': %v", filePath, err)
+			return
+		}
+		if hm := ed.GetHighlightManager(); hm != nil {
+			hm.UpdateHighlights(highlights, tree)
+		}
+		ed.MarkAllDirty()
+		a.requestRedraw()
+	}()
 }
 
 // OpenFile opens a file in a new buffer or switches to it if already open
@@ -63,7 +84,14 @@ func (a *App) OpenFile(filePath string) {
 	}
 
 	// Create new editor
-	newEd := a.createEditor(filePath)
+	newEd, err := a.createEditor(filePath)
+	if err != nil {
+		logger.Errorf("Failed to open file: %v", err)
+		a.statusBar.SetTemporaryMessage("Failed to open %s", filePath)
+		a.requestRedraw()
+		return
+	}
+	a.highlightAsync(newEd, filePath)
 	a.editors = append(a.editors, newEd)
 	a.activeEditorIndex = len(a.editors) - 1
 	if a.modeHandler != nil {

@@ -2,16 +2,13 @@
 package app
 
 import (
-	"context"
-	"errors"
 	"fmt"
 	"os"
-	"time"
 
-	"github.com/bethropolis/tide/internal/buffer"
 	"github.com/bethropolis/tide/internal/commands"
 	"github.com/bethropolis/tide/internal/config"
 	"github.com/bethropolis/tide/internal/core"
+	"github.com/bethropolis/tide/internal/core/history"
 	"github.com/bethropolis/tide/internal/event"
 	"github.com/bethropolis/tide/internal/highlighter"
 	"github.com/bethropolis/tide/internal/input"
@@ -38,8 +35,8 @@ type App struct {
 	highlighterService *highlighter.Highlighter
 	activeTheme        *theme.Theme
 	themeManager       *theme.Manager
-	fuzzyFinder        *tui.FuzzyFinder // Overlay
-	picker             *tui.Picker     // Generic plugin-reusable overlay
+	fuzzyFinder        *tui.FuzzyFinder       // Overlay
+	picker             *tui.Picker            // Generic plugin-reusable overlay
 	completion         *tui.CompletionOverlay // Identifier completion suggestion popup
 
 	// Channels managed by the App
@@ -53,17 +50,6 @@ func NewApp(filePath string) (*App, error) {
 	tuiManager, err := tui.New()
 	if err != nil {
 		return nil, fmt.Errorf("TUI initialization failed: %w", err)
-	}
-
-	buf := buffer.NewPieceTable()
-	var _ buffer.Buffer = buf
-
-	loadErr := buf.Load(filePath)
-	if loadErr != nil && !errors.Is(loadErr, os.ErrNotExist) {
-		logger.Errorf("Critical error: failed to load file '%s': %v", filePath, loadErr)
-		// Close TUI before returning error since we initialized it
-		tuiManager.Close()
-		return nil, fmt.Errorf("failed to open file '%s': %w", filePath, loadErr)
 	}
 
 	appInstance := &App{
@@ -100,15 +86,47 @@ func NewApp(filePath string) (*App, error) {
 			start := types.Position{Line: cursor.Line, Col: prefixStart}
 			end := types.Position{Line: cursor.Line, Col: cursor.Col}
 
+			// Replace the typed prefix with the completion as one undo step.
+			deleted := []byte(buf.GetText(start, end))
+			histMgr := ed.GetHistoryManager()
+			if histMgr != nil {
+				histMgr.BeginTransaction()
+			}
 			if _, err := buf.Delete(start, end); err != nil {
+				if histMgr != nil {
+					histMgr.EndTransaction(cursor)
+				}
 				return
+			}
+			if histMgr != nil && len(deleted) > 0 {
+				histMgr.RecordChange(history.Change{
+					Type:          history.DeleteAction,
+					Text:          deleted,
+					StartPosition: start,
+					EndPosition:   end,
+					CursorBefore:  cursor,
+				})
 			}
 			editInfo, err := buf.Insert(start, []byte(item.InsertText))
 			if err != nil {
+				if histMgr != nil {
+					histMgr.EndTransaction(cursor)
+				}
 				return
 			}
+			cursorAfter := types.Position{Line: cursor.Line, Col: prefixStart + len([]rune(item.InsertText))}
+			if histMgr != nil {
+				histMgr.RecordChange(history.Change{
+					Type:          history.InsertAction,
+					Text:          []byte(item.InsertText),
+					StartPosition: start,
+					EndPosition:   cursorAfter,
+					CursorBefore:  start,
+				})
+				histMgr.EndTransaction(cursor)
+			}
 
-			cursor.Col = prefixStart + len([]rune(item.InsertText))
+			cursor.Col = cursorAfter.Col
 			ed.SetCursor(cursor)
 
 			appInstance.eventManager.Dispatch(event.TypeBufferModified, event.BufferModifiedData{Edit: editInfo})
@@ -121,7 +139,12 @@ func NewApp(filePath string) (*App, error) {
 	highlighterSvc := highlighter.NewHighlighter()
 	appInstance.highlighterService = highlighterSvc
 
-	editor := appInstance.createEditor(filePath)
+	editor, err := appInstance.createEditor(filePath)
+	if err != nil {
+		logger.Errorf("Failed to create editor: %v", err)
+		tuiManager.Close()
+		return nil, err
+	}
 	appInstance.editors = append(appInstance.editors, editor)
 	appInstance.activeEditorIndex = 0
 
@@ -208,47 +231,9 @@ func NewApp(filePath string) (*App, error) {
 	width, height := tuiManager.Size()
 	editor.SetViewSize(width, height-config.StatusBarHeight)
 
-	logger.DebugTagf("highlight", "App: Beginning initial asynchronous syntax highlight process...")
-	lang, queryBytes := appInstance.highlighterService.GetLanguage(filePath)
-	if lang != nil {
-		logger.DebugTagf("highlight", "App: Language detected for '%s', proceeding with highlighting", filePath)
-
-		bufContent := buf.Bytes() // capture bytes to avoid race and block
-		go func() {
-			logger.DebugTagf("highlight", "App: Calling highlighter.HighlightBuffer asynchronously...")
-			startTime := time.Now()
-			// Background context
-			initialCtx := context.Background()
-			initialHighlights, initialTree, err := appInstance.highlighterService.HighlightBuffer(initialCtx, bufContent, lang, queryBytes, nil)
-			duration := time.Since(startTime)
-
-			if err != nil {
-				logger.Warnf("App: Initial async highlighting failed: %v", err)
-			} else {
-				highlightCount := 0
-				for _, ranges := range initialHighlights {
-					highlightCount += len(ranges)
-				}
-				logger.DebugTagf("highlight", "App: Initial async highlighting complete in %v. Found %d highlight ranges across %d lines.",
-					duration, highlightCount, len(initialHighlights))
-
-				// Update core highlight manager and trigger a redraw
-				if hm := editor.GetHighlightManager(); hm != nil {
-					hm.UpdateHighlights(initialHighlights, initialTree)
-					logger.DebugTagf("highlight", "App: Core highlight manager state updated successfully. Requesting redraw.")
-					editor.MarkAllDirty()
-					appInstance.requestRedraw()
-				} else {
-					logger.Warnf("App: Highlight manager is nil after async highlight.")
-				}
-			}
-		}()
-	} else {
-		logger.DebugTagf("highlight", "App: No language detected for initial highlight of '%s'", filePath)
-		if hm := editor.GetHighlightManager(); hm != nil {
-			hm.ClearHighlights()
-		}
-	}
+	// Initial highlighting runs in the background (see highlightAsync);
+	// createEditor no longer parses synchronously on the launch path.
+	appInstance.highlightAsync(editor, filePath)
 
 	return appInstance, nil
 }
