@@ -68,7 +68,7 @@ type ModeHandler struct {
 
 	// Dot-repeat state
 	lastInsertActions []input.ActionEvent // recorded insert-mode actions for . repeat
-	recordingInsert  bool                // true while in insert mode, recording actions
+	recordingInsert   bool                // true while in insert mode, recording actions
 
 	// Mouse drag state
 	mouseDragging  bool
@@ -228,7 +228,7 @@ func (mh *ModeHandler) HandleKeyEvent(ev *tcell.EventKey) bool {
 	// Dispatch raw key event first
 	mh.eventManager.Dispatch(event.TypeKeyPressed, event.KeyPressedData{KeyEvent: ev})
 
-	actionEvent := mh.inputProcessor.ProcessEvent(ev) // Get base action
+	actionEvent := mh.inputProcessor.ProcessEvent(ev, mh.modeKeyName()) // Get base action
 
 	var actionProcessed bool
 	needsRedraw := false
@@ -317,6 +317,26 @@ func (mh *ModeHandler) RegisterCommand(name string, cmdFunc plugin.CommandFunc) 
 // GetCurrentMode returns the current input mode.
 func (mh *ModeHandler) GetCurrentMode() InputMode {
 	return mh.currentMode
+}
+
+// modeKeyName returns the config keybindings section name for the current
+// mode. Visual Block has no section of its own in config.toml, so it shares
+// the "visual" overrides.
+func (mh *ModeHandler) modeKeyName() string {
+	switch mh.currentMode {
+	case ModeInsert:
+		return "insert"
+	case ModeCommand:
+		return "command"
+	case ModeFind:
+		return "find"
+	case ModeVisual, ModeVisualBlock:
+		return "visual"
+	case ModeVisualLine:
+		return "visual_line"
+	default:
+		return "normal"
+	}
 }
 
 // GetCurrentModeString returns the current input mode as a user-friendly string.

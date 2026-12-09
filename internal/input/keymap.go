@@ -23,6 +23,22 @@ type ModKeymap map[tcell.ModMask]Keymap // For keys combined with modifiers (Ctr
 // LeaderSequenceMap maps the key following the leader to an action
 type LeaderSequenceMap map[rune]Action // For keys that follow the leader key
 
+// keyBindingSet is one layer of key mappings (global defaults, or the
+// user overrides for a single mode).
+type keyBindingSet struct {
+	keymap     Keymap
+	runeKeymap RuneKeymap
+	modKeymap  ModKeymap
+}
+
+func newKeyBindingSet() *keyBindingSet {
+	return &keyBindingSet{
+		keymap:     make(Keymap),
+		runeKeymap: make(RuneKeymap),
+		modKeymap:  make(ModKeymap),
+	}
+}
+
 // InputProcessor translates tcell events into ActionEvents.
 type InputProcessor struct {
 	keymap     Keymap
@@ -30,17 +46,22 @@ type InputProcessor struct {
 	modKeymap  ModKeymap
 	leaderMap  LeaderSequenceMap // Maps keys following the leader
 	leaderKey  rune              // Configurable leader key
-	// TODO: Add state for multi-key sequences (e.g., leader keys)
+
+	// modeBindings holds user overrides per mode ("normal", "insert", ...).
+	// An entry overrides the global defaults for that mode only; modes
+	// without an entry fall through to the defaults.
+	modeBindings map[string]*keyBindingSet
 }
 
 // NewInputProcessor creates a processor with default keybindings.
 func NewInputProcessor() *InputProcessor {
 	p := &InputProcessor{
-		keymap:     make(Keymap),
-		runeKeymap: make(RuneKeymap),
-		modKeymap:  make(ModKeymap),
-		leaderMap:  make(LeaderSequenceMap),
-		leaderKey:  DefaultLeaderKey, // Use default leader key
+		keymap:       make(Keymap),
+		runeKeymap:   make(RuneKeymap),
+		modKeymap:    make(ModKeymap),
+		leaderMap:    make(LeaderSequenceMap),
+		leaderKey:    DefaultLeaderKey, // Use default leader key
+		modeBindings: make(map[string]*keyBindingSet),
 	}
 	p.loadDefaultBindings()
 	return p
@@ -95,10 +116,10 @@ func (p *InputProcessor) loadDefaultBindings() {
 }
 
 // setModeBinding parses a key string → action name pair and installs the
-// result into the correct mode layer. The mode name matches the fields of
-// config.KeybindConfig ("normal", "insert", "command", "find", "visual",
-// "visual_line").
-func (p *InputProcessor) setModeBinding(_ string, keyStr, actionName string) error {
+// result into the override layer for the given mode. The mode name matches
+// the fields of config.KeybindConfig ("normal", "insert", "command",
+// "find", "visual", "visual_line"). Bindings are only visible in that mode.
+func (p *InputProcessor) setModeBinding(mode, keyStr, actionName string) error {
 	ks, err := ParseKeyString(keyStr)
 	if err != nil {
 		return fmt.Errorf("invalid key %q: %w", keyStr, err)
@@ -108,40 +129,67 @@ func (p *InputProcessor) setModeBinding(_ string, keyStr, actionName string) err
 		return fmt.Errorf("unknown action %q", actionName)
 	}
 
+	set, ok := p.modeBindings[mode]
+	if !ok {
+		set = newKeyBindingSet()
+		p.modeBindings[mode] = set
+	}
+
+	// ParseKeyString reports plain ctrl+letter as KeyCtrlX with no modifier
+	// mask, while the default bindings key those under ModCtrl. Normalize so
+	// user bindings land in the same layer ProcessEvent consults.
+	mod := ks.Mod
+	if mod == 0 && ks.Key >= tcell.KeyCtrlA && ks.Key <= tcell.KeyCtrlZ {
+		mod = tcell.ModCtrl
+	}
+
 	// Place into the appropriate map based on key/run/mod composition.
-	if ks.Key == tcell.KeyRune && ks.Mod == 0 {
-		p.runeKeymap[ks.Rune] = action
+	if ks.Key == tcell.KeyRune && mod == 0 {
+		set.runeKeymap[ks.Rune] = action
 		return nil
 	}
-	if ks.Mod != 0 {
-		if p.modKeymap[ks.Mod] == nil {
-			p.modKeymap[ks.Mod] = make(Keymap)
+	if mod != 0 {
+		if set.modKeymap[mod] == nil {
+			set.modKeymap[mod] = make(Keymap)
 		}
-		p.modKeymap[ks.Mod][ks.Key] = action
+		set.modKeymap[mod][ks.Key] = action
 		return nil
 	}
-	p.keymap[ks.Key] = action
+	set.keymap[ks.Key] = action
 	return nil
 }
 
 // LoadUserBindings clears all overridable maps, re-applies defaults, then
-// applies each binding from cfg. Returns an error if any binding fails to
-// parse; partial updates are preserved for those that succeeded.
+// applies each binding from cfg into its per-mode override layer. Returns an
+// error if any binding fails to parse; partial updates are preserved for
+// those that succeeded.
 func (p *InputProcessor) LoadUserBindings(cfg *config.KeybindConfig) error {
 	// Rebuild defaults as a clean base.
 	p.keymap = make(Keymap)
 	p.runeKeymap = make(RuneKeymap)
 	p.modKeymap = make(ModKeymap)
 	p.leaderMap = make(LeaderSequenceMap)
+	p.modeBindings = make(map[string]*keyBindingSet)
 	p.loadDefaultBindings()
 
 	if cfg == nil {
 		return nil
 	}
 
-	for _, mode := range []map[string]string{cfg.Normal, cfg.Insert, cfg.Command, cfg.Find, cfg.Visual, cfg.VisualLine} {
-		for keyStr, actionName := range mode {
-			if err := p.setModeBinding("", keyStr, actionName); err != nil {
+	modes := []struct {
+		name     string
+		bindings map[string]string
+	}{
+		{"normal", cfg.Normal},
+		{"insert", cfg.Insert},
+		{"command", cfg.Command},
+		{"find", cfg.Find},
+		{"visual", cfg.Visual},
+		{"visual_line", cfg.VisualLine},
+	}
+	for _, m := range modes {
+		for keyStr, actionName := range m.bindings {
+			if err := p.setModeBinding(m.name, keyStr, actionName); err != nil {
 				return err
 			}
 		}
@@ -150,14 +198,25 @@ func (p *InputProcessor) LoadUserBindings(cfg *config.KeybindConfig) error {
 	return nil
 }
 
-// ProcessEvent takes a tcell key event and returns the corresponding ActionEvent.
-func (p *InputProcessor) ProcessEvent(ev *tcell.EventKey) ActionEvent {
+// ProcessEvent takes a tcell key event and returns the corresponding
+// ActionEvent. Mode names the current editor mode ("normal", "insert", ...)
+// so per-mode user overrides are consulted before the global defaults;
+// keys absent from the mode's overrides fall through to the defaults.
+func (p *InputProcessor) ProcessEvent(ev *tcell.EventKey, mode string) ActionEvent {
 	key := ev.Key()
 	mod := ev.Modifiers()
 	runeVal := ev.Rune()
+	overrides := p.modeBindings[mode] // may be nil
 
 	// 1. Check Modifier + Key combinations (Ctrl+S, etc.) - Keep this
 	if mod&tcell.ModCtrl != 0 || mod&tcell.ModAlt != 0 { // Check Ctrl or Alt explicitly
+		if overrides != nil {
+			if modKeyMap, modOk := overrides.modKeymap[mod]; modOk {
+				if action, keyOk := modKeyMap[key]; keyOk {
+					return ActionEvent{Action: action}
+				}
+			}
+		}
 		if modKeyMap, modOk := p.modKeymap[mod]; modOk {
 			if action, keyOk := modKeyMap[key]; keyOk {
 				return ActionEvent{Action: action} // Return action WITH modifier info implicitly handled
@@ -172,6 +231,11 @@ func (p *InputProcessor) ProcessEvent(ev *tcell.EventKey) ActionEvent {
 
 	// 2. Check simple Key mappings (Arrows, PgUp/Dn, Home, End, Del, Esc...)
 	// We *don't* filter out ModShift here anymore. Let the action handler decide based on Shift.
+	if overrides != nil {
+		if action, ok := overrides.keymap[key]; ok {
+			return ActionEvent{Action: action}
+		}
+	}
 	if action, ok := p.keymap[key]; ok {
 		// Pass the original event (including modifiers like Shift)
 		// The action handler (ModeHandler) will check ev.Modifiers()
@@ -182,6 +246,11 @@ func (p *InputProcessor) ProcessEvent(ev *tcell.EventKey) ActionEvent {
 	// Note: We don't check for ModNone here because Shift might be applied
 	// for uppercase letters or symbols (like ':'). Ctrl and Alt are handled above.
 	if key == tcell.KeyRune {
+		if overrides != nil {
+			if action, ok := overrides.runeKeymap[runeVal]; ok {
+				return ActionEvent{Action: action, Rune: runeVal}
+			}
+		}
 		if action, ok := p.runeKeymap[runeVal]; ok {
 			return ActionEvent{Action: action, Rune: runeVal}
 		}
