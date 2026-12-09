@@ -1,0 +1,17 @@
+[package]
+name = "tide-walker-ignore"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "tide_walker_ignore"
+path = "src/lib.rs"
+
+[dependencies]
+tide_walker_api = { workspace = true }
+ignore = { workspace = true }
+
+[lints]
+workspace = true

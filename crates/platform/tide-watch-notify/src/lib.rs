@@ -1,0 +1,361 @@
+//! Filesystem watching backed by the `notify` crate.
+//!
+//! Translates `notify` events into Tide-owned
+//! [`tide_watch_api::WatchEvent`]s and delivers them over a
+//! `std::sync::mpsc` channel; backend types never escape this crate.
+//! The event callback must not panic: mapping is total, access events are
+//! dropped, and a disconnected receiver simply ends delivery.
+#![forbid(unsafe_code)]
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::Sender;
+
+// Anonymous import: brings `notify::Watcher` methods into scope for the
+// concrete backend type without clashing with `tide_watch_api::Watcher`.
+use notify::Watcher as _;
+use tide_watch_api::{WatchError, WatchEvent, WatchKind, WatchReceiver, Watcher};
+
+fn failed<E: std::fmt::Display>(e: E) -> WatchError {
+    WatchError::Failed(e.to_string())
+}
+
+/// Maps a `notify` event onto a Tide [`WatchEvent`], or `None` when the
+/// event carries no change worth reporting (currently: access events).
+fn map_event(event: &notify::Event) -> Option<WatchEvent> {
+    use notify::{
+        EventKind,
+        event::{ModifyKind, RenameMode},
+    };
+
+    // A rescan notice means earlier events may have been missed; surface
+    // it as `Other` so consumers re-read the watched tree instead of
+    // trusting incremental state.
+    if event.need_rescan() {
+        return Some(WatchEvent::new(WatchKind::Other, event.paths.clone()));
+    }
+
+    let kind = match event.kind {
+        EventKind::Create(_) => WatchKind::Created,
+        EventKind::Modify(ModifyKind::Name(RenameMode::To))
+        | EventKind::Modify(ModifyKind::Name(RenameMode::From))
+        | EventKind::Modify(ModifyKind::Name(RenameMode::Both))
+        | EventKind::Modify(ModifyKind::Name(RenameMode::Any))
+        | EventKind::Modify(ModifyKind::Name(RenameMode::Other)) => WatchKind::Renamed,
+        // Data/metadata changes, and modifications whose detail the
+        // backend did not classify, are all "changed".
+        EventKind::Modify(_) => WatchKind::Changed,
+        EventKind::Remove(_) => WatchKind::Removed,
+        // Reads/opens/closes are noise for a change watcher.
+        EventKind::Access(_) => return None,
+        EventKind::Any | EventKind::Other => WatchKind::Other,
+    };
+
+    Some(WatchEvent::new(kind, event.paths.clone()))
+}
+
+/// A `notify`-backed filesystem watcher.
+///
+/// Dropping the watcher stops all watching. The receiver end of the event
+/// channel is owned by the caller.
+pub struct NotifyWatcher {
+    inner: notify::RecommendedWatcher,
+    watched: HashSet<PathBuf>,
+}
+
+impl NotifyWatcher {
+    /// Creates a watcher delivering events to `sender`.
+    pub fn new(sender: Sender<WatchEvent>) -> Result<Self, WatchError> {
+        let inner = notify::recommended_watcher(move |result| {
+            // Must not panic: backend callbacks run on notify's threads.
+            if let Ok(event) = result
+                && let Some(mapped) = map_event(&event)
+            {
+                // A dropped receiver just ends delivery.
+                let _ = sender.send(mapped);
+            }
+        })
+        .map_err(failed)?;
+
+        Ok(Self {
+            inner,
+            watched: HashSet::new(),
+        })
+    }
+
+    /// Creates a watcher together with its event receiver.
+    pub fn with_channel() -> Result<(Self, WatchReceiver), WatchError> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        Ok((Self::new(sender)?, receiver))
+    }
+
+    /// Paths currently passed to [`Watcher::watch`] and not yet
+    /// [`Watcher::unwatch`]ed, in unspecified order.
+    #[must_use]
+    pub fn watched_paths(&self) -> Vec<PathBuf> {
+        self.watched.iter().cloned().collect()
+    }
+}
+
+impl Watcher for NotifyWatcher {
+    fn watch(&mut self, path: &Path, recursive: bool) -> Result<(), WatchError> {
+        let mode = if recursive {
+            notify::RecursiveMode::Recursive
+        } else {
+            notify::RecursiveMode::NonRecursive
+        };
+        self.inner.watch(path, mode).map_err(failed)?;
+        self.watched.insert(path.to_path_buf());
+        Ok(())
+    }
+
+    fn unwatch(&mut self, path: &Path) -> Result<(), WatchError> {
+        match self.inner.unwatch(path) {
+            Ok(()) => {
+                self.watched.remove(path);
+                Ok(())
+            }
+            Err(e) if matches!(e.kind, notify::ErrorKind::WatchNotFound) => {
+                Err(WatchError::NotWatching(path.to_path_buf()))
+            }
+            Err(e) => Err(failed(e)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    // --- Pure event-mapping tests (no filesystem access) ---
+
+    fn notify_event(kind: notify::EventKind, paths: &[&str]) -> notify::Event {
+        let mut event = notify::Event::new(kind);
+        for path in paths {
+            event = event.add_path(PathBuf::from(path));
+        }
+        event
+    }
+
+    #[test]
+    fn maps_create_modify_remove_and_rename_kinds() {
+        use notify::event::{
+            CreateKind, DataChange, MetadataKind, ModifyKind, RemoveKind, RenameMode,
+        };
+
+        let cases = [
+            (
+                notify::EventKind::Create(CreateKind::File),
+                WatchKind::Created,
+            ),
+            (
+                notify::EventKind::Modify(ModifyKind::Data(DataChange::Content)),
+                WatchKind::Changed,
+            ),
+            (
+                notify::EventKind::Modify(ModifyKind::Metadata(MetadataKind::Permissions)),
+                WatchKind::Changed,
+            ),
+            (
+                notify::EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
+                WatchKind::Renamed,
+            ),
+            (
+                notify::EventKind::Modify(ModifyKind::Name(RenameMode::To)),
+                WatchKind::Renamed,
+            ),
+            (
+                notify::EventKind::Remove(RemoveKind::File),
+                WatchKind::Removed,
+            ),
+            (notify::EventKind::Any, WatchKind::Other),
+            (notify::EventKind::Other, WatchKind::Other),
+        ];
+
+        for (index, (kind, expected)) in cases.into_iter().enumerate() {
+            let paths = [format!("p{index}")];
+            let event = notify_event(kind, &[paths[0].as_str()]);
+            let mapped = map_event(&event).expect("event should map");
+            assert_eq!(mapped.kind, expected, "case {index}");
+            assert_eq!(mapped.paths, vec![PathBuf::from(&paths[0])], "case {index}");
+        }
+    }
+
+    #[test]
+    fn access_events_are_dropped_and_rescan_maps_to_other() {
+        use notify::{
+            EventKind,
+            event::{AccessKind, AccessMode, Flag},
+        };
+
+        let access = notify_event(
+            EventKind::Access(AccessKind::Close(AccessMode::Write)),
+            &["watched.md"],
+        );
+        assert_eq!(map_event(&access), None);
+
+        let rescan = notify_event(EventKind::Any, &[]).set_flag(Flag::Rescan);
+        let mapped = map_event(&rescan).expect("rescan should map");
+        assert_eq!(mapped.kind, WatchKind::Other);
+    }
+
+    // --- Filesystem integration tests ---
+
+    /// A unique temp directory removed on drop. Std-only helper so this
+    /// crate needs no extra (non-workspace) test dependency.
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            for attempt in 0..100u32 {
+                let path = std::env::temp_dir().join(format!(
+                    "tide-watch-notify-{label}-{}-{nanos}-{attempt}",
+                    std::process::id()
+                ));
+                match fs::create_dir(&path) {
+                    Ok(()) => return Self { path },
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("create temp dir {}: {e}", path.display()),
+                }
+            }
+            panic!("could not create a unique temp dir for {label}");
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn creating_and_modifying_a_file_delivers_an_event() {
+        let dir = TempDir::new("create-modify");
+        let (mut watcher, receiver) = NotifyWatcher::with_channel().expect("watcher");
+        watcher.watch(dir.path(), true).expect("watch temp dir");
+
+        let target = dir.path().join("note.md");
+
+        // Retry-tolerant: rewrite the file until an event naming it
+        // arrives, so backend latency/startup races cannot flake the
+        // test. Generous overall deadline.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut writes = 0u32;
+        let event = loop {
+            writes += 1;
+            let body = format!("draft {writes}\n");
+            if writes == 1 {
+                fs::write(&target, &body).expect("create file");
+            } else {
+                fs::write(&target, &body).expect("modify file");
+            }
+
+            match receiver.recv_timeout(Duration::from_millis(500)) {
+                Ok(event) if event.includes(&target) => {
+                    assert!(
+                        matches!(
+                            event.kind,
+                            WatchKind::Created | WatchKind::Changed | WatchKind::Renamed
+                        ),
+                        "unexpected kind for first event about the file: {:?}",
+                        event.kind
+                    );
+                    break event;
+                }
+                Ok(_) => {} // Unrelated/noise event; keep waiting.
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    panic!("watch channel disconnected after {writes} writes")
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no event for {} within 15s",
+                target.display()
+            );
+        };
+
+        assert!(event.includes(&target));
+        watcher.unwatch(dir.path()).expect("unwatch temp dir");
+    }
+
+    #[test]
+    fn removing_a_file_delivers_an_event() {
+        let dir = TempDir::new("remove");
+        let target = dir.path().join("gone.md");
+        fs::write(&target, "bye\n").expect("seed file");
+
+        let (mut watcher, receiver) = NotifyWatcher::with_channel().expect("watcher");
+        watcher.watch(dir.path(), true).expect("watch temp dir");
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut removed = false;
+        loop {
+            if !removed {
+                let _ = fs::remove_file(&target);
+                removed = true;
+            }
+            match receiver.recv_timeout(Duration::from_millis(500)) {
+                Ok(event) if event.includes(&target) && event.kind == WatchKind::Removed => {
+                    break;
+                }
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => {
+                    // Re-remove in case the first removal raced watch setup.
+                    let _ = fs::remove_file(&target);
+                }
+                Err(RecvTimeoutError::Disconnected) => panic!("watch channel disconnected"),
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no Removed event for {} within 15s",
+                target.display()
+            );
+        }
+
+        watcher.stop_watching(dir.path()).expect("stop watching");
+        assert!(watcher.watched_paths().is_empty());
+    }
+
+    #[test]
+    fn watch_errors_are_tide_errors() {
+        let dir = TempDir::new("errors");
+        let (mut watcher, _receiver) = NotifyWatcher::with_channel().expect("watcher");
+
+        // Watching a missing path fails with the Tide error type.
+        let missing = dir.path().join("missing");
+        match watcher.watch(&missing, true) {
+            Err(WatchError::Failed(message)) => assert!(!message.is_empty()),
+            other => panic!("expected WatchError::Failed, got {other:?}"),
+        }
+
+        // Unwatching a path that was never watched is NotWatching.
+        assert_eq!(
+            watcher.unwatch(&missing),
+            Err(WatchError::NotWatching(missing.clone()))
+        );
+
+        // A successfully watched path can be stop_watching'd exactly once.
+        watcher.watch(dir.path(), false).expect("watch temp dir");
+        assert_eq!(watcher.watched_paths(), vec![dir.path().to_path_buf()]);
+        watcher.stop_watching(dir.path()).expect("stop watching");
+        assert!(watcher.watched_paths().is_empty());
+        assert_eq!(
+            watcher.stop_watching(dir.path()),
+            Err(WatchError::NotWatching(dir.path().to_path_buf()))
+        );
+    }
+}

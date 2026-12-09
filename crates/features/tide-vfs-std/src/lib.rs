@@ -1,0 +1,199 @@
+//! tide-vfs-std: [`std::fs`]-backed [`VirtualFileSystem`].
+//!
+//! Provider (`std::fs`) types and errors stay inside this crate; callers
+//! only see the [`tide_vfs_api`] contract.
+
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::path::Path;
+
+use tide_vfs_api::{DirEntry, FileKind, Metadata, VfsError, VirtualFileSystem};
+
+/// A [`VirtualFileSystem`] backed by the local filesystem via [`std::fs`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct StdFileSystem;
+
+impl StdFileSystem {
+    /// Creates a new `StdFileSystem`.
+    #[must_use]
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+fn kind_of(file_type: std::fs::FileType) -> FileKind {
+    if file_type.is_dir() {
+        FileKind::Directory
+    } else if file_type.is_file() {
+        FileKind::File
+    } else if file_type.is_symlink() {
+        FileKind::Symlink
+    } else {
+        FileKind::Other
+    }
+}
+
+impl VirtualFileSystem for StdFileSystem {
+    fn read_file(&self, path: &Path) -> Result<Vec<u8>, VfsError> {
+        // Follow symlinks for the directory check so a symlink to a file
+        // is readable, while a directory is reported as NotAFile.
+        let metadata = fs::metadata(path).map_err(|e| VfsError::from_io(path, e))?;
+        if metadata.is_dir() {
+            return Err(VfsError::NotAFile {
+                path: path.to_path_buf(),
+            });
+        }
+        fs::read(path).map_err(|e| VfsError::from_io(path, e))
+    }
+
+    fn list_dir(&self, path: &Path) -> Result<Vec<DirEntry>, VfsError> {
+        let metadata = fs::metadata(path).map_err(|e| VfsError::from_io(path, e))?;
+        if !metadata.is_dir() {
+            return Err(VfsError::NotADirectory {
+                path: path.to_path_buf(),
+            });
+        }
+        let read_dir = fs::read_dir(path).map_err(|e| VfsError::from_io(path, e))?;
+        let mut entries = Vec::new();
+        for entry in read_dir {
+            let entry = entry.map_err(|e| VfsError::from_io(path, e))?;
+            let file_type = entry
+                .file_type()
+                .map_err(|e| VfsError::from_io(entry.path(), e))?;
+            entries.push(DirEntry {
+                name: entry.file_name(),
+                path: entry.path(),
+                kind: kind_of(file_type),
+            });
+        }
+        // Deterministic order for this implementation (callers must not
+        // rely on it; see the trait docs).
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(entries)
+    }
+
+    fn metadata(&self, path: &Path) -> Result<Metadata, VfsError> {
+        // symlink_metadata: report the link itself, not its target.
+        let metadata = fs::symlink_metadata(path).map_err(|e| VfsError::from_io(path, e))?;
+        Ok(Metadata {
+            path: path.to_path_buf(),
+            kind: kind_of(metadata.file_type()),
+            len: metadata.len(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// Unique temp directory, removed on drop.
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let path = std::env::temp_dir().join(format!(
+                "tide-vfs-std-test-{label}-{}-{nanos}-{n}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn missing_file_is_not_found() {
+        let fs = StdFileSystem::new();
+        let dir = TempDir::new("missing");
+        let missing = dir.path.join("does-not-exist.txt");
+
+        let err = fs.read_file(&missing).expect_err("missing read must fail");
+        assert!(matches!(err, VfsError::NotFound { .. }), "got {err:?}");
+        assert_eq!(err.path(), missing.as_path());
+        assert!(!fs.exists(&missing));
+
+        let err = fs
+            .metadata(&missing)
+            .expect_err("missing metadata must fail");
+        assert!(matches!(err, VfsError::NotFound { .. }), "got {err:?}");
+    }
+
+    #[test]
+    fn read_list_and_metadata() {
+        let fs = StdFileSystem::new();
+        let dir = TempDir::new("basic");
+        fs::create_dir(dir.path.join("sub")).expect("mkdir");
+        fs::write(dir.path.join("a.txt"), b"hello").expect("write a");
+        fs::write(dir.path.join("sub").join("b.txt"), b"world").expect("write b");
+
+        assert_eq!(
+            fs.read_file(&dir.path.join("a.txt")).expect("read a"),
+            b"hello"
+        );
+        assert_eq!(
+            fs.read_to_string(&dir.path.join("a.txt"))
+                .expect("read a str"),
+            "hello"
+        );
+
+        let meta = fs.metadata(&dir.path.join("a.txt")).expect("meta a");
+        assert!(meta.is_file());
+        assert_eq!(meta.len, 5);
+        let meta = fs.metadata(&dir.path.join("sub")).expect("meta sub");
+        assert!(meta.is_dir());
+        assert!(fs.exists(&dir.path.join("sub")));
+
+        let mut entries = fs.list_dir(&dir.path).expect("list");
+        entries.sort_by(|x, y| x.name.cmp(&y.name));
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].name, "a.txt");
+        assert!(entries[0].is_file());
+        assert_eq!(entries[1].name, "sub");
+        assert!(entries[1].is_dir());
+    }
+
+    #[test]
+    fn type_mismatch_errors() {
+        let fs = StdFileSystem::new();
+        let dir = TempDir::new("mismatch");
+        fs::create_dir(dir.path.join("sub")).expect("mkdir");
+        fs::write(dir.path.join("a.txt"), b"x").expect("write");
+
+        let err = fs
+            .read_file(&dir.path.join("sub"))
+            .expect_err("reading a dir must fail");
+        assert!(matches!(err, VfsError::NotAFile { .. }), "got {err:?}");
+
+        let err = fs
+            .list_dir(&dir.path.join("a.txt"))
+            .expect_err("listing a file must fail");
+        assert!(matches!(err, VfsError::NotADirectory { .. }), "got {err:?}");
+    }
+
+    #[test]
+    fn invalid_utf8_is_reported() {
+        let fs = StdFileSystem::new();
+        let dir = TempDir::new("utf8");
+        let bad = dir.path.join("bad.bin");
+        fs::write(&bad, [0xff, 0xfe]).expect("write bad");
+        let err = fs.read_to_string(&bad).expect_err("must fail");
+        assert!(matches!(err, VfsError::InvalidUtf8 { .. }), "got {err:?}");
+    }
+}

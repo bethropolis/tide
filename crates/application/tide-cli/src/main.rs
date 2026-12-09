@@ -20,22 +20,21 @@ struct TideCli {
 /// Renders a usage-rs parse outcome (help / version / failure) and returns
 /// the process exit code: 0 for help and version, 2 for parse failures.
 fn report_cli_error(err: &usage_rs::Error<'_, '_>, argv: &[&std::ffi::OsStr]) -> i32 {
-    use usage_rs::Cli as _;
     match err {
         usage_rs::Error::Help { cmd, long } => {
-            if let Some(text) = usage_rs::help::render(&TideCli::spec(), cmd, *long) {
+            if let Some(text) = usage_rs::help::render(TideCli::spec(), cmd, *long) {
                 print!("{text}");
             }
             0
         }
         usage_rs::Error::HelpAll { cmd } => {
-            if let Some(text) = usage_rs::help::render_all(&TideCli::spec(), cmd) {
+            if let Some(text) = usage_rs::help::render_all(TideCli::spec(), cmd) {
                 print!("{text}");
             }
             0
         }
         usage_rs::Error::MissingArgsHelp { cmd } => {
-            if let Some(text) = usage_rs::help::render(&TideCli::spec(), cmd, false) {
+            if let Some(text) = usage_rs::help::render(TideCli::spec(), cmd, false) {
                 print!("{text}");
             }
             0
@@ -45,7 +44,7 @@ fn report_cli_error(err: &usage_rs::Error<'_, '_>, argv: &[&std::ffi::OsStr]) ->
             0
         }
         other => {
-            eprint!("{}", usage_rs::render_failure(&TideCli::spec(), argv, other));
+            eprint!("{}", usage_rs::render_failure(TideCli::spec(), argv, other));
             2
         }
     }

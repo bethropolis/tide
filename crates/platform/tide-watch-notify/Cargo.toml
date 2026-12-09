@@ -1,0 +1,17 @@
+[package]
+name = "tide-watch-notify"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "tide_watch_notify"
+path = "src/lib.rs"
+
+[dependencies]
+tide_watch_api = { workspace = true }
+notify = { workspace = true }
+
+[lints]
+workspace = true

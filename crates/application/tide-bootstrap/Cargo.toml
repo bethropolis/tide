@@ -16,6 +16,16 @@ tide_markdown_pulldown = { workspace = true }
 tide_terminal_api = { workspace = true }
 tide_terminal_crossterm = { workspace = true }
 tide_render_ratatui = { workspace = true }
+tide_search_nucleo = { workspace = true }
+tide_syntax_syntect = { workspace = true }
+tide_vfs_std = { workspace = true }
+tide_walker_ignore = { workspace = true }
+tide_watch_api = { workspace = true }
+tide_watch_notify = { workspace = true }
+tide_clipboard_api = { workspace = true }
+tide_clipboard_arboard = { workspace = true }
+tide_config_toml = { workspace = true }
+tide_plugin_host = { workspace = true }
 tide_theme = { workspace = true }
 ratatui = { workspace = true }
 

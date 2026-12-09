@@ -1,0 +1,17 @@
+[package]
+name = "tide-explorer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "tide_explorer"
+path = "src/lib.rs"
+
+[dependencies]
+tide_vfs_api = { workspace = true }
+tide_walker_api = { workspace = true }
+
+[lints]
+workspace = true

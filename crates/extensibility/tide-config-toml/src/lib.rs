@@ -1,0 +1,357 @@
+//! TOML persistence for [`tide_config_model::Config`].
+//!
+//! - [`load`] reads a partial document: missing keys fall back to
+//!   [`tide_config_model::Config::default`] values (serde defaults), and a
+//!   missing file yields defaults rather than an error.
+//! - Loaded configurations are validated; invalid values (see
+//!   `tide-config-model`) are an error, never silently reset.
+//! - [`save`] / [`render`] preserve unknown keys and comments already in
+//!   the file by editing the document in place with `toml_edit`, updating
+//!   only the known keys. An existing file that does not parse is an error
+//!   and is left untouched.
+//!
+//! Writes are a plain truncating write, not an atomic rename; see the
+//! crate README for limitations.
+
+#![forbid(unsafe_code)]
+
+use std::io;
+use std::path::{Path, PathBuf};
+
+pub use tide_config_model::{
+    Config, ConfigError, DEFAULT_LOG_LEVEL, DEFAULT_SCROLL_OFF, DEFAULT_TAB_WIDTH, DEFAULT_THEME,
+    EditorConfig, MAX_TAB_WIDTH,
+};
+
+/// Errors returned by TOML load/save operations.
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigTomlError {
+    /// Reading or writing the file failed.
+    #[error("config io error at {path}: {source}")]
+    Io {
+        /// Path that was being read or written.
+        path: PathBuf,
+        /// Underlying I/O error.
+        source: io::Error,
+    },
+    /// The document at `path` is not valid TOML (or not valid config shape).
+    #[error("failed to parse config at {path}: {source}")]
+    Parse {
+        /// Path that was parsed.
+        path: PathBuf,
+        /// Underlying parse error.
+        source: toml::de::Error,
+    },
+    /// A string document is not valid TOML (or not valid config shape).
+    #[error("failed to parse config: {0}")]
+    ParseStr(#[from] toml::de::Error),
+    /// The existing document passed to [`render`] is not valid TOML; saving
+    /// refuses to clobber it.
+    #[error("failed to parse existing config document: {0}")]
+    ExistingParse(toml_edit::TomlError),
+    /// The configuration failed validation (see `tide-config-model`).
+    #[error("invalid config: {0}")]
+    Invalid(#[from] ConfigError),
+    /// A validated value cannot be represented in TOML (defensive; validated
+    /// ranges make this unreachable in practice).
+    #[error("config value out of range for {field}: {value}")]
+    ValueOutOfRange {
+        /// Field that could not be represented.
+        field: &'static str,
+        /// Offending value.
+        value: usize,
+    },
+}
+
+impl ConfigTomlError {
+    fn io(path: &Path, source: io::Error) -> Self {
+        Self::Io {
+            path: path.to_path_buf(),
+            source,
+        }
+    }
+}
+
+/// Loads configuration from `path`.
+///
+/// A missing file is **not** an error and yields [`Config::default()`].
+/// A present but partial file merges over the defaults. Invalid TOML,
+/// other I/O failures, and validation failures are errors.
+///
+/// # Errors
+///
+/// See [`ConfigTomlError`].
+pub fn load(path: &Path) -> Result<Config, ConfigTomlError> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => load_from_str(&text).map_err(|err| match err {
+            ConfigTomlError::ParseStr(source) => ConfigTomlError::Parse {
+                path: path.to_path_buf(),
+                source,
+            },
+            other => other,
+        }),
+        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(Config::default()),
+        Err(source) => Err(ConfigTomlError::io(path, source)),
+    }
+}
+
+/// Loads configuration from a TOML string, merging missing keys over the
+/// defaults and validating the result.
+///
+/// # Errors
+///
+/// Returns [`ConfigTomlError::ParseStr`] for malformed TOML and
+/// [`ConfigTomlError::Invalid`] for values failing validation.
+pub fn load_from_str(text: &str) -> Result<Config, ConfigTomlError> {
+    let config: Config = toml::from_str(text)?;
+    config.validate()?;
+    Ok(config)
+}
+
+/// Saves `config` to `path`, preserving unknown keys (and comments) already
+/// present in the file.
+///
+/// The parent directory must exist. If the file exists but does not parse,
+/// saving fails and the file is left untouched.
+///
+/// # Errors
+///
+/// Returns [`ConfigTomlError::Invalid`] if `config` fails validation, and
+/// [`ConfigTomlError::Io`] / [`ConfigTomlError::ExistingParse`] otherwise.
+pub fn save(path: &Path, config: &Config) -> Result<(), ConfigTomlError> {
+    let existing = match std::fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(source) if source.kind() == io::ErrorKind::NotFound => None,
+        Err(source) => return Err(ConfigTomlError::io(path, source)),
+    };
+    let rendered = render(config, existing.as_deref())?;
+    std::fs::write(path, rendered).map_err(|source| ConfigTomlError::io(path, source))
+}
+
+/// Renders `config` as TOML text, starting from `existing` (if any) so
+/// unknown keys and comments survive a save round-trip.
+///
+/// Only the known keys (`theme`, `log_level`, `editor.tab_width`,
+/// `editor.scroll_off`) are written; everything else in `existing` is kept
+/// verbatim by `toml_edit`.
+///
+/// # Errors
+///
+/// Returns [`ConfigTomlError::Invalid`] if `config` fails validation and
+/// [`ConfigTomlError::ExistingParse`] if `existing` is not valid TOML.
+pub fn render(config: &Config, existing: Option<&str>) -> Result<String, ConfigTomlError> {
+    config.validate()?;
+
+    let mut document = match existing {
+        Some(text) if !text.trim().is_empty() => text
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(ConfigTomlError::ExistingParse)?,
+        _ => toml_edit::DocumentMut::new(),
+    };
+
+    let tab_width =
+        i64::try_from(config.editor.tab_width).map_err(|_| ConfigTomlError::ValueOutOfRange {
+            field: "editor.tab_width",
+            value: config.editor.tab_width,
+        })?;
+    let scroll_off =
+        i64::try_from(config.editor.scroll_off).map_err(|_| ConfigTomlError::ValueOutOfRange {
+            field: "editor.scroll_off",
+            value: config.editor.scroll_off,
+        })?;
+
+    document["theme"] = toml_edit::value(config.theme.clone());
+    document["log_level"] = toml_edit::value(config.log_level.clone());
+    document["editor"]["tab_width"] = toml_edit::value(tab_width);
+    document["editor"]["scroll_off"] = toml_edit::value(scroll_off);
+
+    Ok(document.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!(
+            "tide-config-toml-test-{label}-{}-{nanos}",
+            std::process::id()
+        ))
+    }
+
+    fn custom_config() -> Config {
+        Config {
+            editor: EditorConfig {
+                tab_width: 2,
+                scroll_off: 5,
+            },
+            theme: "solarized-dark".to_owned(),
+            log_level: "debug".to_owned(),
+        }
+    }
+
+    #[test]
+    fn missing_file_loads_defaults() {
+        let dir = unique_temp_dir("missing");
+        let loaded = load(&dir.join("nope.toml"));
+        assert!(matches!(loaded, Ok(ref c) if *c == Config::default()));
+    }
+
+    #[test]
+    fn partial_file_merges_over_defaults() {
+        let config = load_from_str("theme = \"gruvbox\"\n").expect("partial parses");
+        assert_eq!(config.theme, "gruvbox");
+        assert_eq!(config.editor.tab_width, 4);
+        assert_eq!(config.editor.scroll_off, 3);
+        assert_eq!(config.log_level, "info");
+    }
+
+    #[test]
+    fn partial_editor_table_merges_over_defaults() {
+        let config = load_from_str("[editor]\ntab_width = 8\n").expect("partial editor parses");
+        assert_eq!(config.editor.tab_width, 8);
+        assert_eq!(config.editor.scroll_off, 3);
+    }
+
+    #[test]
+    fn empty_document_loads_defaults() {
+        assert_eq!(load_from_str("").expect("empty parses"), Config::default());
+        assert_eq!(
+            load_from_str("\n# only a comment\n").expect("comment parses"),
+            Config::default()
+        );
+    }
+
+    #[test]
+    fn invalid_toml_is_an_error() {
+        let err = load_from_str("theme = [unclosed\n").expect_err("must fail");
+        assert!(matches!(err, ConfigTomlError::ParseStr(_)), "{err:?}");
+    }
+
+    #[test]
+    fn invalid_toml_at_path_reports_path() {
+        let dir = unique_temp_dir("invalid");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "tab_width == 2\n= oops [\n").expect("write fixture");
+        let err = load(&path).expect_err("must fail");
+        assert!(
+            matches!(&err, ConfigTomlError::Parse { path: p, .. } if *p == path),
+            "{err:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validation_failure_is_an_error_not_a_reset() {
+        let err = load_from_str("[editor]\ntab_width = 0\n").expect_err("must fail");
+        assert!(
+            matches!(
+                err,
+                ConfigTomlError::Invalid(ConfigError::InvalidTabWidth { value: 0 })
+            ),
+            "{err:?}"
+        );
+        let err = load_from_str("theme = \"\"\n").expect_err("must fail");
+        assert!(
+            matches!(err, ConfigTomlError::Invalid(ConfigError::EmptyTheme)),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn render_writes_known_keys_for_new_document() {
+        let text = render(&custom_config(), None).expect("renders");
+        let loaded = load_from_str(&text).expect("rendered parses");
+        assert_eq!(loaded, custom_config());
+    }
+
+    #[test]
+    fn render_preserves_unknown_keys_and_comments() {
+        let existing = "# my config\ntheme = \"old\"\n\n[custom]\nanswer = 42\n";
+        let text = render(&custom_config(), Some(existing)).expect("renders");
+        assert!(text.contains("# my config"), "comment lost:\n{text}");
+        assert!(text.contains("[custom]"), "unknown table lost:\n{text}");
+        assert!(text.contains("answer = 42"), "unknown key lost:\n{text}");
+        let loaded = load_from_str(&text).expect("rendered parses");
+        assert_eq!(loaded, custom_config());
+    }
+
+    #[test]
+    fn render_rejects_unparseable_existing_document() {
+        let err =
+            render(&custom_config(), Some("[editor\ntab_width = [\n")).expect_err("must fail");
+        assert!(matches!(err, ConfigTomlError::ExistingParse(_)), "{err:?}");
+    }
+
+    #[test]
+    fn render_refuses_invalid_config() {
+        let bad = Config {
+            editor: EditorConfig {
+                tab_width: 0,
+                ..EditorConfig::default()
+            },
+            ..Config::default()
+        };
+        let err = render(&bad, None).expect_err("must fail");
+        assert!(
+            matches!(
+                err,
+                ConfigTomlError::Invalid(ConfigError::InvalidTabWidth { value: 0 })
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn save_and_load_round_trip_through_disk() {
+        let dir = unique_temp_dir("roundtrip");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("config.toml");
+        let config = custom_config();
+
+        save(&path, &config).expect("save new");
+        assert_eq!(load(&path).expect("load saved"), config);
+
+        // Second save over an edited file keeps the unknown key.
+        let edited = std::fs::read_to_string(&path).expect("read saved");
+        std::fs::write(&path, format!("{edited}\n[extra]\nflag = true\n"))
+            .expect("add unknown key");
+        let updated = Config {
+            theme: "nord".to_owned(),
+            ..config.clone()
+        };
+        save(&path, &updated).expect("save over existing");
+        let text = std::fs::read_to_string(&path).expect("read updated");
+        assert!(text.contains("flag = true"), "unknown key lost:\n{text}");
+        assert_eq!(load(&path).expect("load updated"), updated);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_refuses_to_clobber_unparseable_file() {
+        let dir = unique_temp_dir("clobber");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("config.toml");
+        let garbage = "this is [ not toml";
+        std::fs::write(&path, garbage).expect("write fixture");
+        assert!(save(&path, &custom_config()).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read fixture back"),
+            garbage
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn defaults_round_trip() {
+        let text = render(&Config::default(), None).expect("renders defaults");
+        assert_eq!(load_from_str(&text).expect("parses"), Config::default());
+    }
+}

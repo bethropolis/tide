@@ -1,0 +1,17 @@
+[package]
+name = "tide-search-nucleo"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "tide_search_nucleo"
+path = "src/lib.rs"
+
+[dependencies]
+tide_search_api = { workspace = true }
+nucleo = { workspace = true }
+
+[lints]
+workspace = true

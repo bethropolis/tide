@@ -1,0 +1,16 @@
+[package]
+name = "tide-vfs-std"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "tide_vfs_std"
+path = "src/lib.rs"
+
+[dependencies]
+tide_vfs_api = { workspace = true }
+
+[lints]
+workspace = true

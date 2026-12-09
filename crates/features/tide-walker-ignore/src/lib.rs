@@ -1,0 +1,259 @@
+//! tide-walker-ignore: [`ignore`]-crate-backed [`Walker`].
+//!
+//! Honours `.gitignore` (and `.ignore` / `.git/info/exclude`) files found
+//! under the walk root. Unlike ripgrep's default, a `.git` directory is
+//! *not* required for `.gitignore` rules to apply (`require_git(false)`),
+//! which makes the walker usable on plain folders. Parent-directory and
+//! global gitignore files are intentionally not consulted, so results
+//! depend only on the tree under the root.
+//!
+//! Provider (`ignore`) types and errors stay inside this crate; callers
+//! only see the [`tide_walker_api`] contract.
+
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::path::Path;
+
+use tide_walker_api::{WalkEntry, WalkError, WalkOptions, Walker};
+
+/// A [`Walker`] backed by the `ignore` crate.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct IgnoreWalker;
+
+impl IgnoreWalker {
+    /// Creates a new `IgnoreWalker`.
+    #[must_use]
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+fn map_ignore_error(root: &Path, err: ignore::Error) -> WalkError {
+    let path = match &err {
+        ignore::Error::WithPath { path, .. } => path.clone(),
+        ignore::Error::Loop { child, .. } => child.clone(),
+        _ => root.to_path_buf(),
+    };
+    let message = err.to_string();
+    match err.into_io_error() {
+        Some(io_err) => WalkError::from_io(path, io_err),
+        None => WalkError::Other {
+            path: Some(path),
+            message,
+        },
+    }
+}
+
+impl Walker for IgnoreWalker {
+    fn walk(&self, root: &Path, options: &WalkOptions) -> Result<Vec<WalkEntry>, WalkError> {
+        // Follow symlinks for the root itself: a symlinked directory is a
+        // sensible walk root even when follow_links is off for children.
+        let root_metadata = fs::metadata(root).map_err(|e| WalkError::from_io(root, e))?;
+
+        if options.max_entries == Some(0) {
+            return Ok(Vec::new());
+        }
+        if !root_metadata.is_dir() {
+            // Single-file root: yield it as the only entry (depth 0).
+            return Ok(vec![WalkEntry {
+                path: root.to_path_buf(),
+                depth: 0,
+                is_dir: false,
+            }]);
+        }
+
+        let mut builder = ignore::WalkBuilder::new(root);
+        builder
+            .max_depth(options.max_depth)
+            .follow_links(options.follow_links)
+            .hidden(!options.include_hidden)
+            .git_ignore(true)
+            .git_global(false)
+            .git_exclude(true)
+            .ignore(true)
+            .parents(false)
+            .require_git(false)
+            .sort_by_file_path(|a, b| a.cmp(b));
+
+        let mut entries = Vec::new();
+        for result in builder.build() {
+            let entry = result.map_err(|e| map_ignore_error(root, e))?;
+            if let Some(err) = entry.error()
+                && !err.is_partial()
+            {
+                // Soft (partial) ignore-file errors do not abort the
+                // walk; anything else does.
+                return Err(map_ignore_error(root, err.clone()));
+            }
+            let depth = entry.depth();
+            if depth == 0 {
+                continue; // the root itself is never yielded
+            }
+            let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
+            entries.push(WalkEntry {
+                path: entry.into_path(),
+                depth,
+                is_dir,
+            });
+            if let Some(max) = options.max_entries
+                && entries.len() >= max
+            {
+                break;
+            }
+        }
+        Ok(entries)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let path = std::env::temp_dir().join(format!(
+                "tide-walker-ignore-test-{label}-{}-{nanos}-{n}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn rel_paths(root: &Path, entries: &[WalkEntry]) -> Vec<String> {
+        let mut out: Vec<String> = entries
+            .iter()
+            .map(|e| {
+                e.path
+                    .strip_prefix(root)
+                    .expect("entry under root")
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// Fixture:
+    /// ```text
+    /// keep.txt
+    /// ignored.txt        (.gitignore)
+    /// app.log            (.gitignore: *.log)
+    /// .hidden.txt
+    /// src/main.rs
+    /// src/notes.log      (.gitignore: *.log)
+    /// ignored_dir/secret.txt  (.gitignore: ignored_dir/)
+    /// ```
+    fn fixture(label: &str) -> TempDir {
+        let dir = TempDir::new(label);
+        fs::write(
+            dir.path.join(".gitignore"),
+            "ignored.txt\n*.log\nignored_dir/\n",
+        )
+        .expect("write gitignore");
+        fs::write(dir.path.join("keep.txt"), b"keep").expect("write keep");
+        fs::write(dir.path.join("ignored.txt"), b"x").expect("write ignored");
+        fs::write(dir.path.join("app.log"), b"x").expect("write log");
+        fs::write(dir.path.join(".hidden.txt"), b"x").expect("write hidden");
+        fs::create_dir(dir.path.join("src")).expect("mkdir src");
+        fs::write(dir.path.join("src").join("main.rs"), b"fn main() {}").expect("write main");
+        fs::write(dir.path.join("src").join("notes.log"), b"x").expect("write notes");
+        fs::create_dir(dir.path.join("ignored_dir")).expect("mkdir ignored");
+        fs::write(dir.path.join("ignored_dir").join("secret.txt"), b"x").expect("write secret");
+        dir
+    }
+
+    #[test]
+    fn respects_gitignore() {
+        let walker = IgnoreWalker::new();
+        let dir = fixture("gitignore");
+        let entries = walker
+            .walk(&dir.path, &WalkOptions::default())
+            .expect("walk");
+        let rel = rel_paths(&dir.path, &entries);
+        // .gitignore itself is hidden (dotfile) and excluded by default;
+        // ignored files/dirs/logs are excluded by .gitignore rules.
+        assert_eq!(rel, vec!["keep.txt", "src", "src/main.rs"]);
+        // Depths: direct children are 1.
+        for e in &entries {
+            if e.path.ends_with("keep.txt") || e.path.ends_with("src") {
+                assert_eq!(e.depth, 1, "entry {:?}", e.path);
+            }
+            if e.path.ends_with("main.rs") {
+                assert_eq!(e.depth, 2);
+                assert!(!e.is_dir);
+            }
+        }
+    }
+
+    #[test]
+    fn include_hidden_shows_dotfiles_but_not_ignored() {
+        let walker = IgnoreWalker::new();
+        let dir = fixture("hidden");
+        let entries = walker
+            .walk(&dir.path, &WalkOptions::default().with_include_hidden(true))
+            .expect("walk");
+        let rel = rel_paths(&dir.path, &entries);
+        assert!(rel.contains(&".hidden.txt".to_string()), "got {rel:?}");
+        assert!(rel.contains(&".gitignore".to_string()), "got {rel:?}");
+        assert!(!rel.contains(&"ignored.txt".to_string()), "got {rel:?}");
+        assert!(!rel.iter().any(|p| p.starts_with("ignored_dir")));
+    }
+
+    #[test]
+    fn max_depth_and_max_entries() {
+        let walker = IgnoreWalker::new();
+        let dir = fixture("limits");
+
+        let shallow = walker
+            .walk(&dir.path, &WalkOptions::default().with_max_depth(Some(1)))
+            .expect("walk shallow");
+        assert_eq!(rel_paths(&dir.path, &shallow), vec!["keep.txt", "src"]);
+
+        let none = walker
+            .walk(&dir.path, &WalkOptions::default().with_max_depth(Some(0)))
+            .expect("walk depth 0");
+        assert!(none.is_empty());
+
+        let limited = walker
+            .walk(&dir.path, &WalkOptions::default().with_max_entries(Some(2)))
+            .expect("walk limited");
+        assert_eq!(limited.len(), 2);
+
+        let zero = walker
+            .walk(&dir.path, &WalkOptions::default().with_max_entries(Some(0)))
+            .expect("walk zero");
+        assert!(zero.is_empty());
+    }
+
+    #[test]
+    fn missing_root_is_root_not_found() {
+        let walker = IgnoreWalker::new();
+        let dir = TempDir::new("missing");
+        let missing = dir.path.join("no-such-dir");
+        let err = walker
+            .walk(&missing, &WalkOptions::default())
+            .expect_err("must fail");
+        assert!(matches!(err, WalkError::RootNotFound { .. }), "got {err:?}");
+    }
+}
