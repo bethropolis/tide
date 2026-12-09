@@ -14,10 +14,10 @@ import (
 
 // Config holds the application's combined configuration.
 type Config struct {
-	Logger    logger.Config                     `toml:"logger"`    // Embed logger config under [logger] table
-	Editor    EditorConfig                      `toml:"editor"`    // Editor-specific settings
-	Keybinds  KeybindConfig                     `toml:"keybindings"` // User-defined keybindings under [keybindings]
-	Plugins   map[string]map[string]interface{} `toml:"plugins"`   // Holds plugin configurations
+	Logger   logger.Config                     `toml:"logger"`      // Embed logger config under [logger] table
+	Editor   EditorConfig                      `toml:"editor"`      // Editor-specific settings
+	Keybinds KeybindConfig                     `toml:"keybindings"` // User-defined keybindings under [keybindings]
+	Plugins  map[string]map[string]interface{} `toml:"plugins"`     // Holds plugin configurations
 }
 
 // EditorConfig holds editor-specific settings.
@@ -31,12 +31,12 @@ type EditorConfig struct {
 // KeybindConfig holds user-defined keybindings per editor mode.
 // Each mode contains a map of key-combination string → action name.
 type KeybindConfig struct {
-	Normal      map[string]string `toml:"normal"`
-	Insert      map[string]string `toml:"insert"`
-	Command     map[string]string `toml:"command"`
-	Find        map[string]string `toml:"find"`
-	Visual      map[string]string `toml:"visual"`
-	VisualLine  map[string]string `toml:"visual_line"`
+	Normal     map[string]string `toml:"normal"`
+	Insert     map[string]string `toml:"insert"`
+	Command    map[string]string `toml:"command"`
+	Find       map[string]string `toml:"find"`
+	Visual     map[string]string `toml:"visual"`
+	VisualLine map[string]string `toml:"visual_line"`
 }
 
 var (
@@ -59,25 +59,29 @@ func NewDefaultConfig() *Config {
 			SystemClipboard: SystemClipboard,
 			StatusBarHeight: StatusBarHeight, // Initialize with the constant value
 		},
-		Keybinds: KeybindConfig{},                                  // No default overrides — normal defaults come from input package
+		Keybinds: KeybindConfig{},                         // No default overrides — normal defaults come from input package
 		Plugins:  make(map[string]map[string]interface{}), // Initialize Plugins map
 	}
 }
 
 // loadFromFile attempts to load configuration from a TOML file.
-// It returns the loaded config and an error (nil if file not found or loaded successfully).
-func loadFromFile(filePath string, verbose bool) (*Config, error) {
+// It returns the loaded config, the set of dotted key paths present in the
+// file (e.g. "editor.scroll_off"), and an error (nil if the file is missing
+// or loaded successfully). Presence matters for fields whose zero value is a
+// legitimate setting, such as scroll_off = 0.
+func loadFromFile(filePath string, verbose bool) (*Config, map[string]bool, error) {
 	cfg := &Config{} // Start empty, we'll merge later
+	present := make(map[string]bool)
 	_, err := os.Stat(filePath)
 	if os.IsNotExist(err) {
 		if verbose {
 			logger.Debugf("Config file not found: %s", filePath)
 		}
-		return cfg, nil // File not found is not an error here
+		return cfg, present, nil // File not found is not an error here
 	}
 	if err != nil {
 		// Other error stating the file
-		return cfg, fmt.Errorf("error checking config file '%s': %w", filePath, err)
+		return cfg, present, fmt.Errorf("error checking config file '%s': %w", filePath, err)
 	}
 
 	if verbose {
@@ -85,7 +89,10 @@ func loadFromFile(filePath string, verbose bool) (*Config, error) {
 	}
 	metadata, err := toml.DecodeFile(filePath, cfg)
 	if err != nil {
-		return cfg, fmt.Errorf("failed to parse config file '%s': %w", filePath, err)
+		return cfg, present, fmt.Errorf("failed to parse config file '%s': %w", filePath, err)
+	}
+	for _, keyPath := range metadata.Keys() {
+		present[strings.Join(keyPath, ".")] = true
 	}
 	if len(metadata.Undecoded()) > 0 && verbose {
 		logger.Warnf("Config file '%s': Unrecognized keys: %v", filePath, metadata.Undecoded())
@@ -103,7 +110,7 @@ func loadFromFile(filePath string, verbose bool) (*Config, error) {
 		cfg.Plugins = lowerPlugins // Replace with lowercase keys
 	}
 
-	return cfg, nil
+	return cfg, present, nil
 }
 
 // validate checks config values and resets invalid ones to defaults.
@@ -152,7 +159,7 @@ func LoadConfig(configFilePath string, flags *Flags) (*Config, error) {
 
 		// Load from file if path is determined
 		if effectivePath != "" {
-			fileCfg, err := loadFromFile(effectivePath, verbose)
+			fileCfg, present, err := loadFromFile(effectivePath, verbose)
 			if err != nil {
 				// Store error to return later (can't log yet)
 				loadErr = err
@@ -166,11 +173,24 @@ func LoadConfig(configFilePath string, flags *Flags) (*Config, error) {
 				if fileCfg.Editor.TabWidth > 0 {
 					cfg.Editor.TabWidth = fileCfg.Editor.TabWidth
 				}
-				if fileCfg.Editor.ScrollOff >= 0 {
+				// scroll_off = 0 is legitimate, so gate on presence, not value.
+				if present["editor.scroll_off"] {
 					cfg.Editor.ScrollOff = fileCfg.Editor.ScrollOff
 				}
-				// Apply boolean values from config file
-				cfg.Editor.SystemClipboard = fileCfg.Editor.SystemClipboard
+				if present["editor.system_clipboard"] {
+					cfg.Editor.SystemClipboard = fileCfg.Editor.SystemClipboard
+				}
+
+				// User keybindings and plugin settings live outside
+				// [logger]/[editor]; copy them over or they are silently lost.
+				if len(fileCfg.Keybinds.Normal) > 0 || len(fileCfg.Keybinds.Insert) > 0 ||
+					len(fileCfg.Keybinds.Command) > 0 || len(fileCfg.Keybinds.Find) > 0 ||
+					len(fileCfg.Keybinds.Visual) > 0 || len(fileCfg.Keybinds.VisualLine) > 0 {
+					cfg.Keybinds = fileCfg.Keybinds
+				}
+				if len(fileCfg.Plugins) > 0 {
+					cfg.Plugins = fileCfg.Plugins
+				}
 			}
 		}
 
@@ -185,12 +205,8 @@ func LoadConfig(configFilePath string, flags *Flags) (*Config, error) {
 		loadedConfig = cfg // Store globally
 	})
 
-
 	return loadedConfig, loadErr
 }
-
-
-
 
 // Get returns the loaded application configuration. Panics if LoadConfig wasn't called.
 func Get() *Config {
