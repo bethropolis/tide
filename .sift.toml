@@ -1,0 +1,40 @@
+# Sift configuration for the Tide editor (Rust workspace).
+
+default_profile = "full"
+
+[sift]
+style = "xml"
+output = "codebase.xml"
+budget = 400000
+compress_mode = "full"
+smart_filter = false
+ignore_hidden = false
+ignore_git = true
+secret_scan = true
+fallback_mode = "signatures"
+fallback_threshold = 0.9
+ignore = [
+  "**/*.md",
+  "!/README.md",
+  "!/AGENTS.md",
+  "target/**",
+  "bin/**",
+  "codebase.xml",
+  "tide-scaffold.zip",
+  "coverage.out",
+  "coverage.html",
+]
+
+[profiles.full]
+style = "xml"
+output = "codebase.xml"
+budget = 400000
+compress_mode = "full"
+smart_filter = false
+prompt = """Tide is a lightweight, Markdown-first terminal text editor/workspace in Rust (edition 2024, toolchain 1.100.0). The Go implementation is frozen on branch v1 (v1.4.0); this dev branch is the Rust rewrite.
+
+Architecture (see docs/architecture/project-architecture.md and AGENTS.md, the source of truth): 37-crate Cargo workspace grouped application/core/markdown/features/platform/extensibility. Provider independence is mandatory: tide-buffer-api hides crop (tide-buffer-crop), tide-markdown-api hides pulldown-cmark GFM (tide-markdown-pulldown), tide-syntax-api hides syntect, tide-render-model/tide-theme are framework-free (tide-render-ratatui adapts to Ratatui), tide-terminal-api hides crossterm (tide-terminal-crossterm). tide-bootstrap is the only composition root; domain crates never depend on provider crates and provider types never leak into public APIs. tide-app is generic over TextBuffer + MarkdownParser with conventional non-modal keys (type/arrows/backspace/delete, Ctrl+S save, Ctrl+Q quit, Ctrl+Z/Y undo/redo). tide-cli uses usage-rs.
+
+Foundational rules: the crop text buffer is the canonical source; parse/layout/render are derived data tagged with the buffer Revision they were computed from (stale results must be discarded). Three coordinate systems are never conflated: UTF-8 byte SourceRanges (tide-types/tide-text), grapheme indexes (tide-text, unicode-segmentation), terminal cells (tide-layout/tide-hit-test, unicode-width). Hybrid Markdown editing: the block containing the cursor is laid out from source (syntax revealed), other blocks from plain text with per-grapheme source mapping (tide-document grapheme_sources), so edits always target source ranges, never reconstructed text. Threads + crossbeam channels only; no Tokio, no LSP, no plugin runtime yet (tide-plugin-api/host are contracts).
+
+Dependency versions are centralised in the root Cargo.toml (latest majors; usage-rs 7 kept by owner preference). Integrator owns root manifests/Cargo.lock/CI; agents own single crate directories. Tests: per-crate unit tests, provider conformance in adapters, GFM fixtures under tests/fixtures/markdown, headless TestBackend vertical-slice test in tide-bootstrap. Verify claims against source; flag missing evidence instead of inventing behavior."""

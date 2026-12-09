@@ -17,10 +17,47 @@ struct TideCli {
     file: Option<PathBuf>,
 }
 
+/// Renders a usage-rs parse outcome (help / version / failure) and returns
+/// the process exit code: 0 for help and version, 2 for parse failures.
+fn report_cli_error(err: &usage_rs::Error<'_, '_>, argv: &[&std::ffi::OsStr]) -> i32 {
+    use usage_rs::Cli as _;
+    match err {
+        usage_rs::Error::Help { cmd, long } => {
+            if let Some(text) = usage_rs::help::render(&TideCli::spec(), cmd, *long) {
+                print!("{text}");
+            }
+            0
+        }
+        usage_rs::Error::HelpAll { cmd } => {
+            if let Some(text) = usage_rs::help::render_all(&TideCli::spec(), cmd) {
+                print!("{text}");
+            }
+            0
+        }
+        usage_rs::Error::MissingArgsHelp { cmd } => {
+            if let Some(text) = usage_rs::help::render(&TideCli::spec(), cmd, false) {
+                print!("{text}");
+            }
+            0
+        }
+        usage_rs::Error::Version { .. } => {
+            println!("tide {}", env!("CARGO_PKG_VERSION"));
+            0
+        }
+        other => {
+            eprint!("{}", usage_rs::render_failure(&TideCli::spec(), argv, other));
+            2
+        }
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let arg_refs: Vec<&std::ffi::OsStr> = argv.iter().map(|a| a.as_os_str()).collect();
-    let cli = TideCli::parse_from(&arg_refs).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let cli = match TideCli::parse_from(&arg_refs) {
+        Ok(cli) => cli,
+        Err(err) => std::process::exit(report_cli_error(&err, &arg_refs)),
+    };
     let path = cli.file;
 
     let mut terminal = build_terminal().context("failed to initialise terminal")?;
