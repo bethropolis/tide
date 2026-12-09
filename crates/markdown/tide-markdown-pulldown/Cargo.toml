@@ -1,0 +1,19 @@
+[package]
+name = "tide-markdown-pulldown"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "tide_markdown_pulldown"
+path = "src/lib.rs"
+
+[dependencies]
+tide_markdown_api = { workspace = true }
+tide_document = { workspace = true }
+unicode_segmentation = { workspace = true }
+pulldown_cmark = { workspace = true }
+
+[lints]
+workspace = true

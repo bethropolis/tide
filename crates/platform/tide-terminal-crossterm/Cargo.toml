@@ -1,0 +1,18 @@
+[package]
+name = "tide-terminal-crossterm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "tide_terminal_crossterm"
+path = "src/lib.rs"
+
+[dependencies]
+tide_terminal_api = { workspace = true }
+crossterm = { workspace = true }
+ratatui = { workspace = true }
+
+[lints]
+workspace = true

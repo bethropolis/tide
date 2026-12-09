@@ -1,0 +1,24 @@
+[package]
+name = "tide-hit-test"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "tide_hit_test"
+path = "src/lib.rs"
+
+[dependencies]
+tide_types = { workspace = true }
+tide_text = { workspace = true }
+tide_render_model = { workspace = true }
+unicode_segmentation = { workspace = true }
+
+[dev-dependencies]
+tide_layout = { workspace = true }
+tide_markdown_pulldown = { workspace = true }
+tide_markdown_api = { workspace = true }
+
+[lints]
+workspace = true

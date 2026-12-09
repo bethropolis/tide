@@ -1,0 +1,26 @@
+[package]
+name = "tide-layout"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "tide_layout"
+path = "src/lib.rs"
+
+[dependencies]
+tide_document = { workspace = true }
+tide_text = { workspace = true }
+tide_render_model = { workspace = true }
+tide_types = { workspace = true }
+unicode_segmentation = { workspace = true }
+
+[dev-dependencies]
+tide_markdown_pulldown = { workspace = true }
+tide_markdown_api = { workspace = true }
+tide_buffer_crop = { workspace = true }
+tide_buffer_api = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,30 @@
+[package]
+name = "tide-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "tide_app"
+path = "src/lib.rs"
+
+[dependencies]
+tide_types = { workspace = true }
+tide_text = { workspace = true }
+tide_buffer_api = { workspace = true }
+tide_document = { workspace = true }
+tide_history = { workspace = true }
+tide_layout = { workspace = true }
+tide_hit_test = { workspace = true }
+tide_markdown_api = { workspace = true }
+tide_render_model = { workspace = true }
+tide_terminal_api = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tide_buffer_crop = { workspace = true }
+tide_markdown_pulldown = { workspace = true }
+
+[lints]
+workspace = true

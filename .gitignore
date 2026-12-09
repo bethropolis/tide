@@ -1,44 +1,12 @@
-# If you prefer the allow list template instead of the deny list, see community template:
-# https://github.com/github/gitignore/blob/main/community/Golang/Go.AllowList.gitignore
-#
-# Binaries for programs and plugins
-*.exe
-*.exe~
-*.dll
-*.so
-*.dylib
+/target
+/dist
+*.swp
+*.tmp
+.DS_Store
 
-# Test binary, built with `go test -c`
-*.test
-
-# Output of the go coverage tool, specifically when used with LiteIDE
-*.out
-
-# Dependency directories (remove the comment below to include it)
-# vendor/
-
-# Go workspace file
-go.work
-go.work.sum
-
-# env file
-.env
-
-# test files
-guide.md
-
-# log files
+# Local/generated Tide artefacts
+codebase.xml
+codebase.md
 *.log
-
-# tide build
-/tide
-
-# tide cache
-tide_cache
-test.md
-fix.md
-theme.toml
-*.txt
 config.toml
-progress.md
-bin/
+tide-scaffold.zip

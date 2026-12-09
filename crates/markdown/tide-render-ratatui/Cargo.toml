@@ -1,0 +1,21 @@
+[package]
+name = "tide-render-ratatui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "tide_render_ratatui"
+path = "src/lib.rs"
+
+[dependencies]
+tide_render_model = { workspace = true }
+tide_theme = { workspace = true }
+ratatui = { workspace = true }
+
+[dev-dependencies]
+tide_types = { workspace = true }
+
+[lints]
+workspace = true

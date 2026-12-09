@@ -1,0 +1,20 @@
+[package]
+name = "tide-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "tide"
+path = "src/main.rs"
+
+[dependencies]
+tide_app = { workspace = true }
+tide_bootstrap = { workspace = true }
+tide_terminal_api = { workspace = true }
+anyhow = { workspace = true }
+usage_rs = { workspace = true }
+
+[lints]
+workspace = true

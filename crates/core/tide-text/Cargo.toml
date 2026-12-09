@@ -1,0 +1,18 @@
+[package]
+name = "tide-text"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "tide_text"
+path = "src/lib.rs"
+
+[dependencies]
+tide_types = { workspace = true }
+unicode_segmentation = { workspace = true }
+unicode_width = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,20 @@
+[package]
+name = "tide-history"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "tide_history"
+path = "src/lib.rs"
+
+[dependencies]
+tide_buffer_api = { workspace = true }
+tide_types = { workspace = true }
+
+[dev-dependencies]
+tide_buffer_crop = { workspace = true }
+
+[lints]
+workspace = true

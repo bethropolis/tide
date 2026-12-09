@@ -1,0 +1,17 @@
+[package]
+name = "tide-render-model"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "tide_render_model"
+path = "src/lib.rs"
+
+[dependencies]
+tide_types = { workspace = true }
+unicode_segmentation = { workspace = true }
+
+[lints]
+workspace = true

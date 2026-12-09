@@ -1,0 +1,113 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/application/tide-cli",
+    "crates/application/tide-app",
+    "crates/application/tide-bootstrap",
+    "crates/core/tide-types",
+    "crates/core/tide-text",
+    "crates/core/tide-buffer-api",
+    "crates/core/tide-buffer-crop",
+    "crates/core/tide-history",
+    "crates/core/tide-document",
+    "crates/core/tide-workspace",
+    "crates/core/tide-session",
+    "crates/markdown/tide-markdown-api",
+    "crates/markdown/tide-markdown-pulldown",
+    "crates/markdown/tide-layout",
+    "crates/markdown/tide-hit-test",
+    "crates/markdown/tide-render-model",
+    "crates/markdown/tide-theme",
+    "crates/markdown/tide-render-ratatui",
+    "crates/features/tide-vfs-api",
+    "crates/features/tide-vfs-std",
+    "crates/features/tide-walker-api",
+    "crates/features/tide-walker-ignore",
+    "crates/features/tide-explorer",
+    "crates/features/tide-search-api",
+    "crates/features/tide-search-nucleo",
+    "crates/features/tide-syntax-api",
+    "crates/features/tide-syntax-syntect",
+    "crates/platform/tide-terminal-api",
+    "crates/platform/tide-terminal-crossterm",
+    "crates/platform/tide-watch-api",
+    "crates/platform/tide-watch-notify",
+    "crates/platform/tide-clipboard-api",
+    "crates/platform/tide-clipboard-arboard",
+    "crates/extensibility/tide-config-model",
+    "crates/extensibility/tide-config-toml",
+    "crates/extensibility/tide-plugin-api",
+    "crates/extensibility/tide-plugin-host",
+]
+default-members = ["crates/application/tide-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.0"
+license = "MIT"
+
+[workspace.dependencies]
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
+crossterm = "0.29"
+crop = "0.4.3"
+pulldown_cmark = { package = "pulldown-cmark", version = "0.13.6" }
+syntect = { version = "5.3.0", default-features = false, features = ["parsing", "regex-fancy", "default-syntaxes", "dump-load"] }
+ignore = "0.4"
+nucleo = "0.5"
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+toml_edit = "0.25"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+crossbeam_channel = { package = "crossbeam-channel", version = "0.5" }
+notify = "9"
+arboard = "3"
+usage_rs = { package = "usage-rs", version = "7" }
+unicode_segmentation = { package = "unicode-segmentation", version = "1.14" }
+unicode_width = { package = "unicode-width", version = "0.2" }
+tide_cli = { package = "tide-cli", path = "crates/application/tide-cli" }
+tide_app = { package = "tide-app", path = "crates/application/tide-app" }
+tide_bootstrap = { package = "tide-bootstrap", path = "crates/application/tide-bootstrap" }
+tide_types = { package = "tide-types", path = "crates/core/tide-types" }
+tide_text = { package = "tide-text", path = "crates/core/tide-text" }
+tide_buffer_api = { package = "tide-buffer-api", path = "crates/core/tide-buffer-api" }
+tide_buffer_crop = { package = "tide-buffer-crop", path = "crates/core/tide-buffer-crop" }
+tide_history = { package = "tide-history", path = "crates/core/tide-history" }
+tide_document = { package = "tide-document", path = "crates/core/tide-document" }
+tide_workspace = { package = "tide-workspace", path = "crates/core/tide-workspace" }
+tide_session = { package = "tide-session", path = "crates/core/tide-session" }
+tide_markdown_api = { package = "tide-markdown-api", path = "crates/markdown/tide-markdown-api" }
+tide_markdown_pulldown = { package = "tide-markdown-pulldown", path = "crates/markdown/tide-markdown-pulldown" }
+tide_layout = { package = "tide-layout", path = "crates/markdown/tide-layout" }
+tide_hit_test = { package = "tide-hit-test", path = "crates/markdown/tide-hit-test" }
+tide_render_model = { package = "tide-render-model", path = "crates/markdown/tide-render-model" }
+tide_theme = { package = "tide-theme", path = "crates/markdown/tide-theme" }
+tide_render_ratatui = { package = "tide-render-ratatui", path = "crates/markdown/tide-render-ratatui" }
+tide_vfs_api = { package = "tide-vfs-api", path = "crates/features/tide-vfs-api" }
+tide_vfs_std = { package = "tide-vfs-std", path = "crates/features/tide-vfs-std" }
+tide_walker_api = { package = "tide-walker-api", path = "crates/features/tide-walker-api" }
+tide_walker_ignore = { package = "tide-walker-ignore", path = "crates/features/tide-walker-ignore" }
+tide_explorer = { package = "tide-explorer", path = "crates/features/tide-explorer" }
+tide_search_api = { package = "tide-search-api", path = "crates/features/tide-search-api" }
+tide_search_nucleo = { package = "tide-search-nucleo", path = "crates/features/tide-search-nucleo" }
+tide_syntax_api = { package = "tide-syntax-api", path = "crates/features/tide-syntax-api" }
+tide_syntax_syntect = { package = "tide-syntax-syntect", path = "crates/features/tide-syntax-syntect" }
+tide_terminal_api = { package = "tide-terminal-api", path = "crates/platform/tide-terminal-api" }
+tide_terminal_crossterm = { package = "tide-terminal-crossterm", path = "crates/platform/tide-terminal-crossterm" }
+tide_watch_api = { package = "tide-watch-api", path = "crates/platform/tide-watch-api" }
+tide_watch_notify = { package = "tide-watch-notify", path = "crates/platform/tide-watch-notify" }
+tide_clipboard_api = { package = "tide-clipboard-api", path = "crates/platform/tide-clipboard-api" }
+tide_clipboard_arboard = { package = "tide-clipboard-arboard", path = "crates/platform/tide-clipboard-arboard" }
+tide_config_model = { package = "tide-config-model", path = "crates/extensibility/tide-config-model" }
+tide_config_toml = { package = "tide-config-toml", path = "crates/extensibility/tide-config-toml" }
+tide_plugin_api = { package = "tide-plugin-api", path = "crates/extensibility/tide-plugin-api" }
+tide_plugin_host = { package = "tide-plugin-host", path = "crates/extensibility/tide-plugin-host" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = "warn"
