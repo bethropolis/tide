@@ -143,13 +143,14 @@ func Init(cfg Config) {
 }
 
 // Ensure logger is initialized with default config if Init wasn't called.
+// Init owns the sync.Once; wrapping it in another Once here deadlocks,
+// because Once is not reentrant and Init's Do would wait on itself.
 func ensureInitialized() {
-	initOnce.Do(func() {
-		// Initialize with default settings if Init() wasn't called explicitly
-		defaultConfig := NewConfig()
-		fmt.Fprintln(os.Stderr, "WARN: Logger not explicitly initialized, using defaults (Level: Info)")
-		Init(defaultConfig)
-	})
+	if defaultLogger != nil {
+		return
+	}
+	fmt.Fprintln(os.Stderr, "WARN: Logger not explicitly initialized, using defaults (Level: Info)")
+	Init(NewConfig())
 }
 
 // logAtLevel creates and logs a record at the specified level, capturing the correct caller source.
