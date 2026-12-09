@@ -14,6 +14,21 @@ import (
 	"github.com/rivo/uniseg"
 )
 
+// configuredTabWidth returns the user-configured tab width, falling back
+// to the default. Drawing must agree with cursor movement, which reads
+// editor.tab_width from config — using the constant here desyncs the
+// rendered tab stops from where the cursor lands.
+func configuredTabWidth() int {
+	tabWidth := config.Get().Editor.TabWidth
+	if tabWidth <= 0 {
+		tabWidth = config.DefaultTabWidth
+	}
+	if tabWidth <= 0 {
+		tabWidth = 8 // Absolute fallback
+	}
+	return tabWidth
+}
+
 func calculateVisualColumn(line []byte, runeIndex int, tabWidth int) int {
 	if runeIndex <= 0 {
 		return 0
@@ -103,6 +118,11 @@ func DrawBuffer(tuiManager *TUI, editor *core.Editor, activeTheme *theme.Theme) 
 	// Get selection info
 	selStart, selEnd, selectionActive := editor.GetSelection()
 	linewiseSelection := editor.IsLinewise()
+	blockwiseSelection := editor.IsBlockwise()
+	blockStartLine, blockEndLine, blockStartCol, blockEndCol := -1, -1, -1, -1
+	if blockwiseSelection {
+		blockStartLine, blockEndLine, blockStartCol, blockEndCol = editor.GetBlockRange()
+	}
 
 	// Get search highlights
 	searchHighlights := editor.GetFindManager().GetHighlights()
@@ -111,11 +131,8 @@ func DrawBuffer(tuiManager *TUI, editor *core.Editor, activeTheme *theme.Theme) 
 	gutterWidth := config.GutterWidth(lineCount, width)
 	logger.DebugTagf("draw", "DrawBuffer Calc: lineCount=%d -> gutterWidth=%d", lineCount, gutterWidth)
 
-	// Configure tab width
-	tabWidth := config.DefaultTabWidth
-	if tabWidth <= 0 {
-		tabWidth = 8 // Fallback
-	}
+	// Configure tab width from user config (matches cursor movement).
+	tabWidth := configuredTabWidth()
 
 	// --- Draw Loop ---
 	for screenY := 0; screenY < height; screenY++ {
@@ -218,10 +235,15 @@ func DrawBuffer(tuiManager *TUI, editor *core.Editor, activeTheme *theme.Theme) 
 			// Apply selection style (takes precedence over both syntax and search)
 			if selectionActive {
 				inSelection := false
-				if linewiseSelection {
+				switch {
+				case linewiseSelection:
 					// Line-wise: entire line is selected if its line index is in range
 					inSelection = currentPos.Line >= selStart.Line && currentPos.Line <= selEnd.Line
-				} else {
+				case blockwiseSelection:
+					// Block-wise: rectangle of lines × columns (end col inclusive)
+					inSelection = currentPos.Line >= blockStartLine && currentPos.Line <= blockEndLine &&
+						currentRuneIndex >= blockStartCol && currentRuneIndex <= blockEndCol
+				default:
 					inSelection = isPositionWithin(currentPos, selStart, selEnd)
 				}
 				if inSelection {
@@ -315,11 +337,8 @@ func DrawCursor(tuiManager *TUI, editor *core.Editor) {
 	width, height := tuiManager.Size()
 	gutterWidth := config.GutterWidth(lineCount, width)
 
-	// Configurable Tab Width
-	tabWidth := config.DefaultTabWidth
-	if tabWidth <= 0 {
-		tabWidth = 8 // Fallback
-	}
+	// Configurable Tab Width (matches cursor movement)
+	tabWidth := configuredTabWidth()
 
 	// Get current line to calculate visual offset
 	lineBytes, err := editor.GetBuffer().Line(cursor.Line)

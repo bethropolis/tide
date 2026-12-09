@@ -2,6 +2,7 @@
 package tui
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/bethropolis/tide/internal/theme"
@@ -114,6 +115,15 @@ func (p *Picker) HandleKeyEvent(ev *tcell.EventKey) bool {
 	return true
 }
 
+// countLabel renders the "current/total" indicator for the title row, or
+// "" when nothing is selected.
+func (p *Picker) countLabel() string {
+	if len(p.Filtered) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%d/%d", p.SelectedIndex+1, len(p.Filtered))
+}
+
 // applyFilter narrows Items → Filtered by case-insensitive prefix match on
 // Label and resets SelectedIndex to 0.
 func (p *Picker) applyFilter() {
@@ -162,10 +172,7 @@ func (p *Picker) Draw(screen tcell.Screen, th *theme.Theme, screenW, screenH int
 
 	// Title row: show title + count indicator
 	titleStr := p.Title
-	countStr := ""
-	if len(p.Filtered) > 0 {
-		countStr = string(rune(p.SelectedIndex+1)) + "/" + string(rune(len(p.Filtered)))
-	}
+	countStr := p.countLabel()
 	DrawText(screen, x+2, y, boxW-4, titleStr, style.Bold(true))
 	if countStr != "" {
 		DrawText(screen, x+boxW-1-len(countStr)-1, y, len(countStr)+1, " "+countStr, style.Dim(true))
