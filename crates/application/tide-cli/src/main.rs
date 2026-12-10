@@ -13,7 +13,7 @@ use usage_rs::Cli;
 #[derive(Debug, Cli)]
 #[usage(bin = "tide", version = env!("CARGO_PKG_VERSION"))]
 struct TideCli {
-    /// Markdown file to open.
+    /// Markdown file or directory to open.
     #[usage(arg, value_hint = usage_rs::ValueHint::FilePath)]
     file: Option<PathBuf>,
 
@@ -275,11 +275,18 @@ fn run(
                 // Any path in the watched directory (not just the
                 // current file) may have been created/deleted/renamed,
                 // so rebuild the explorer tree + palette file list
-                // from the current file's parent and apply them,
-                // preserving expansion/selection (see
-                // `App::refresh_explorer_and_files`). A failed rebuild
-                // (`None`) is non-fatal: the old lists are kept.
-                let root = tide_bootstrap::explorer_root(Some(&current));
+                // and apply them, preserving expansion/selection (see
+                // `App::refresh_explorer_and_files`). The existing
+                // tree's root is the startup root (cwd / directory /
+                // file-parent chosen at launch) and is preserved
+                // across refreshes — only when no tree is wired does
+                // the refresh fall back to the current file's parent.
+                // A failed rebuild (`None`) is non-fatal: the old
+                // lists are kept.
+                let root = app
+                    .explorer_tree()
+                    .map(|tree| tree.root().to_path_buf())
+                    .unwrap_or_else(|| tide_bootstrap::explorer_root(Some(&current)));
                 if let Some((tree, files)) = tide_bootstrap::rebuild_explorer_and_files(&root) {
                     app.refresh_explorer_and_files(tree, files);
                 }

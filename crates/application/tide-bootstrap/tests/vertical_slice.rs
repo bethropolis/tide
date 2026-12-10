@@ -74,3 +74,46 @@ fn open_render_edit_save_round_trip() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn directory_argument_opens_empty_unbound_buffer_rooted_there() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!(
+        "tide-bootstrap-test-directory-arg-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    std::fs::write(dir.join("note.md"), "# Note\n").expect("seed note");
+
+    // A directory argument must not be read as a file (regression:
+    // it used to fail startup with an "Is a directory" I/O error).
+    // It roots the explorer at that directory and opens an empty,
+    // unbound buffer.
+    let app = build_app(Some(dir.clone()), 80, 24).expect("build app for directory argument");
+    assert!(
+        app.path().is_none(),
+        "directory argument must leave the buffer unbound: {:?}",
+        app.path()
+    );
+    assert_eq!(
+        app.buffer_text(),
+        "",
+        "directory argument opens an empty buffer"
+    );
+
+    let view = app.view();
+    let sidebar = &view.overlay.sidebar;
+    assert!(
+        sidebar.iter().any(|line| line.contains("note.md")),
+        "sidebar must contain the seeded file: {sidebar:?}"
+    );
+    assert_eq!(
+        app.explorer_tree().map(|tree| tree.root()),
+        Some(dir.as_path()),
+        "explorer root must be the directory argument"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
