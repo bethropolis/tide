@@ -239,5 +239,94 @@ mod tests {
         fs::write(&bad, [0xff, 0xfe]).expect("write bad");
         let err = fs.read_to_string(&bad).expect_err("must fail");
         assert!(matches!(err, VfsError::InvalidUtf8 { .. }), "got {err:?}");
+        assert_eq!(err.path(), bad.as_path());
+    }
+
+    #[test]
+    fn write_file_binary_and_empty_round_trip_and_truncate() {
+        let fs = StdFileSystem::new();
+        let dir = TempDir::new("binary");
+        let path = dir.path.join("blob.bin");
+
+        let bytes: Vec<u8> = (0u16..=255)
+            .map(|b| u8::try_from(b).expect("byte"))
+            .collect();
+        fs.write_file(&path, &bytes).expect("write binary");
+        assert_eq!(fs.read_file(&path).expect("read binary"), bytes);
+        assert_eq!(fs.metadata(&path).expect("meta").len, 256);
+
+        // An empty write truncates an existing file to zero bytes.
+        fs.write_file(&path, b"").expect("truncate empty");
+        assert!(fs.read_file(&path).expect("read empty").is_empty());
+        assert_eq!(fs.metadata(&path).expect("meta empty").len, 0);
+        assert!(fs.exists(&path));
+    }
+
+    #[test]
+    fn write_to_string_default_propagates_write_errors() {
+        let fs = StdFileSystem::new();
+        let dir = TempDir::new("write-str-err");
+        fs::create_dir(dir.path.join("sub")).expect("mkdir");
+
+        // `write_to_string` is the trait default over `write_file`, so it
+        // must surface the same NotFound / NotAFile mapping.
+        let missing_parent = dir.path.join("nope").join("f.txt");
+        let err = fs
+            .write_to_string(&missing_parent, "x")
+            .expect_err("missing parent must fail");
+        assert!(matches!(err, VfsError::NotFound { .. }), "got {err:?}");
+        assert_eq!(err.path(), missing_parent.as_path());
+
+        let err = fs
+            .write_to_string(&dir.path.join("sub"), "x")
+            .expect_err("writing a directory as text must fail");
+        assert!(matches!(err, VfsError::NotAFile { .. }), "got {err:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_metadata_list_and_read_follow_the_link_where_documented() {
+        let fs = StdFileSystem::new();
+        let dir = TempDir::new("symlink");
+        fs::write(dir.path.join("real.txt"), b"target").expect("write real");
+        std::os::unix::fs::symlink(dir.path.join("real.txt"), dir.path.join("link.txt"))
+            .expect("symlink file");
+        std::os::unix::fs::symlink(
+            dir.path.join("absent-target"),
+            dir.path.join("dangling.txt"),
+        )
+        .expect("dangling symlink");
+
+        // metadata uses symlink_metadata: it reports the link itself.
+        let meta = fs.metadata(&dir.path.join("link.txt")).expect("meta link");
+        assert!(meta.is_symlink(), "{meta:?}");
+        assert!(!meta.is_file() && !meta.is_dir());
+
+        // read_file follows the link to the target's contents.
+        assert_eq!(
+            fs.read_file(&dir.path.join("link.txt"))
+                .expect("read via link"),
+            b"target"
+        );
+
+        // A dangling symlink still exists as a link (metadata succeeds).
+        let dangling = fs
+            .metadata(&dir.path.join("dangling.txt"))
+            .expect("meta dangling");
+        assert!(dangling.is_symlink());
+        assert!(fs.exists(&dir.path.join("dangling.txt")));
+
+        // list_dir reports symlink entries as Symlink, not their target kind.
+        let entries = fs.list_dir(&dir.path).expect("list");
+        let link = entries
+            .iter()
+            .find(|e| e.name == "link.txt")
+            .expect("link entry");
+        assert!(link.is_symlink() && !link.is_file(), "{link:?}");
+        let real = entries
+            .iter()
+            .find(|e| e.name == "real.txt")
+            .expect("real entry");
+        assert!(real.is_file() && !real.is_symlink(), "{real:?}");
     }
 }

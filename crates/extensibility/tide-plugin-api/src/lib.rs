@@ -895,4 +895,96 @@ mod tests {
         assert_eq!(EventKind::BufferOpened.as_str(), "buffer_opened");
         assert_eq!(EventKind::BufferSaved.to_string(), "buffer_saved");
     }
+
+    #[test]
+    fn required_capabilities_are_sorted_and_deduplicated_across_commands() {
+        let contributions = PluginContributions {
+            commands: vec![
+                CommandContribution::new("a.late", "Late")
+                    .requiring_capability(Capability::RunCommand),
+                CommandContribution::new("a.free", "Free"),
+                CommandContribution::new("a.early", "Early")
+                    .requiring_capability(Capability::ReadBuffer),
+                CommandContribution::new("a.late2", "Late 2")
+                    .requiring_capability(Capability::RunCommand),
+            ],
+            ..PluginContributions::default()
+        };
+        // Declaration order is Capability's Ord: ReadBuffer < RunCommand.
+        assert_eq!(
+            contributions.required_capabilities(),
+            vec![Capability::ReadBuffer, Capability::RunCommand]
+        );
+        assert_eq!(
+            contributions
+                .commands_requiring(Capability::RunCommand)
+                .map(|c| c.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a.late", "a.late2"]
+        );
+        assert_eq!(
+            contributions
+                .commands_requiring(Capability::WriteBuffer)
+                .count(),
+            0
+        );
+        assert!(
+            PluginContributions::default()
+                .required_capabilities()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn parsers_reject_case_variants_and_whitespace_and_display_round_trips() {
+        // Stable names are exact: other casings / padding do not parse.
+        for bad in [
+            "ReadBuffer",
+            "readbuffer",
+            " read_buffer",
+            "read_buffer ",
+            "",
+        ] {
+            assert!(
+                matches!(
+                    Capability::from_str(bad),
+                    Err(PluginApiError::UnknownCapability { .. })
+                ),
+                "{bad:?}"
+            );
+        }
+        for bad in ["BufferSaved", "buffer_saved ", " buffer_saved", ""] {
+            assert!(
+                matches!(
+                    EventKind::from_str(bad),
+                    Err(PluginApiError::UnknownEventKind { .. })
+                ),
+                "{bad:?}"
+            );
+        }
+        // Display matches as_str for every capability and event kind.
+        for capability in Capability::ALL {
+            assert_eq!(capability.to_string(), capability.as_str());
+        }
+        for event in EventKind::ALL {
+            assert_eq!(event.to_string(), event.as_str());
+        }
+        // Id/version Display and FromStr agree with the constructors.
+        let id = PluginId::new("com.example.x").expect("id");
+        assert_eq!(id.to_string(), "com.example.x");
+        assert_eq!("com.example.x".parse::<PluginId>().expect("parse"), id);
+        assert_eq!(
+            "bad id!".parse::<PluginId>(),
+            Err(PluginApiError::InvalidPluginId {
+                value: "bad id!".to_owned()
+            })
+        );
+        let version = PluginVersion::new("2.0.0").expect("version");
+        assert_eq!(version.to_string(), "2.0.0");
+        assert_eq!("2.0.0".parse::<PluginVersion>().expect("parse"), version);
+        assert_eq!(
+            "  ".parse::<PluginVersion>(),
+            Err(PluginApiError::EmptyPluginVersion)
+        );
+    }
 }

@@ -381,6 +381,90 @@ mod tests {
     }
 
     #[test]
+    fn maps_remaining_rename_modes_and_modify_kinds() {
+        use notify::event::{CreateKind, ModifyKind, RemoveKind, RenameMode};
+
+        let cases = [
+            (
+                notify::EventKind::Create(CreateKind::Folder),
+                WatchKind::Created,
+            ),
+            (
+                notify::EventKind::Modify(ModifyKind::Name(RenameMode::From)),
+                WatchKind::Renamed,
+            ),
+            (
+                notify::EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
+                WatchKind::Renamed,
+            ),
+            (
+                notify::EventKind::Modify(ModifyKind::Name(RenameMode::Other)),
+                WatchKind::Renamed,
+            ),
+            (
+                notify::EventKind::Modify(ModifyKind::Any),
+                WatchKind::Changed,
+            ),
+            (
+                notify::EventKind::Modify(ModifyKind::Other),
+                WatchKind::Changed,
+            ),
+            (
+                notify::EventKind::Remove(RemoveKind::Folder),
+                WatchKind::Removed,
+            ),
+        ];
+        for (index, (kind, expected)) in cases.into_iter().enumerate() {
+            let path = format!("p{index}");
+            let event = notify_event(kind, &[path.as_str()]);
+            let mapped = map_event(&event).expect("event should map");
+            assert_eq!(mapped.kind, expected, "case {index}");
+            assert_eq!(mapped.primary_path(), Some(Path::new(&path)));
+        }
+    }
+
+    #[test]
+    fn rescan_overrides_kind_but_keeps_paths_and_any_preserves_paths() {
+        use notify::event::Flag;
+
+        // A rescan flag wins over the underlying kind, but any paths
+        // the backend attached are preserved.
+        let rescan_create = notify_event(
+            notify::EventKind::Create(notify::event::CreateKind::File),
+            &["watched.md"],
+        )
+        .set_flag(Flag::Rescan);
+        let mapped = map_event(&rescan_create).expect("rescan should map");
+        assert_eq!(mapped.kind, WatchKind::Other);
+        assert_eq!(mapped.paths, vec![PathBuf::from("watched.md")]);
+
+        // Multi-path events keep every path in order (rename pairs).
+        let rename = notify_event(
+            notify::EventKind::Modify(notify::event::ModifyKind::Name(
+                notify::event::RenameMode::Both,
+            )),
+            &["old.md", "new.md"],
+        );
+        let mapped = map_event(&rename).expect("rename should map");
+        assert_eq!(mapped.kind, WatchKind::Renamed);
+        assert_eq!(
+            mapped.paths,
+            vec![PathBuf::from("old.md"), PathBuf::from("new.md")]
+        );
+        assert_eq!(mapped.primary_path(), Some(Path::new("old.md")));
+
+        // Access events are dropped in every access variant spot-checked.
+        use notify::event::{AccessKind, AccessMode};
+        for kind in [
+            notify::EventKind::Access(AccessKind::Read),
+            notify::EventKind::Access(AccessKind::Open(AccessMode::Any)),
+            notify::EventKind::Access(AccessKind::Close(AccessMode::Read)),
+        ] {
+            assert_eq!(map_event(&notify_event(kind, &["a.md"])), None);
+        }
+    }
+
+    #[test]
     fn watch_errors_are_tide_errors() {
         let dir = TempDir::new("errors");
         let (mut watcher, _receiver) = NotifyWatcher::with_channel().expect("watcher");

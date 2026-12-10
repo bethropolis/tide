@@ -523,4 +523,80 @@ mod tests {
         let text = render(&Config::default(), None).expect("renders defaults");
         assert_eq!(load_from_str(&text).expect("parses"), Config::default());
     }
+
+    #[test]
+    fn load_merged_over_present_file_merges_over_base_and_reports_parse_path() {
+        let dir = unique_temp_dir("merged-present");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let base = Config {
+            editor: EditorConfig {
+                tab_width: 8,
+                scroll_off: 7,
+            },
+            theme: "base-theme".to_owned(),
+            log_level: "warn".to_owned(),
+        };
+
+        // Present file: only the named top-level key is replaced.
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "log_level = \"trace\"\nunknown_key = 1\n").expect("write fixture");
+        let merged = load_merged_over(&path, &base).expect("merged over base");
+        assert_eq!(merged.log_level, "trace");
+        assert_eq!(merged.theme, "base-theme");
+        assert_eq!(merged.editor.tab_width, 8);
+        assert_eq!(merged.editor.scroll_off, 7);
+
+        // Malformed file via the path loader reports Parse with the path.
+        std::fs::write(&path, "log_level = [\n").expect("write bad fixture");
+        let err = load_merged_over(&path, &base).expect_err("must fail");
+        assert!(
+            matches!(&err, ConfigTomlError::Parse { path: p, .. } if *p == path),
+            "{err:?}"
+        );
+
+        // Invalid value via the path loader is Invalid, not a Parse.
+        std::fs::write(&path, "theme = \"\"\n").expect("write invalid fixture");
+        let err = load_merged_over(&path, &base).expect_err("must fail");
+        assert!(
+            matches!(err, ConfigTomlError::Invalid(ConfigError::EmptyTheme)),
+            "{err:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_preserves_unknown_keys_nested_in_editor_table() {
+        let existing = "[editor]\ntab_width = 2\ncustom_editor_key = true\n\n[other]\nx = 1\n";
+        let text = render(&custom_config(), Some(existing)).expect("renders");
+        assert!(
+            text.contains("custom_editor_key = true"),
+            "nested unknown editor key lost:\n{text}"
+        );
+        assert!(text.contains("x = 1"), "unknown table lost:\n{text}");
+        // Known editor keys were updated to the rendered config's values.
+        let loaded = load_from_str(&text).expect("rendered parses");
+        assert_eq!(loaded, custom_config());
+        assert!(text.contains("tab_width = 2"), "{text}");
+        assert!(text.contains("scroll_off = 5"), "{text}");
+    }
+
+    #[test]
+    fn render_with_whitespace_only_existing_is_a_fresh_document() {
+        for existing in ["", "   ", "\n# just a comment\n"] {
+            let text = render(&custom_config(), Some(existing)).expect("renders");
+            assert_eq!(load_from_str(&text).expect("parses"), custom_config());
+        }
+    }
+
+    #[test]
+    fn save_into_missing_parent_directory_is_an_io_error_with_path() {
+        let dir = unique_temp_dir("save-missing-parent");
+        let path = dir.join("no-such-dir").join("config.toml");
+        let err = save(&path, &custom_config()).expect_err("must fail");
+        assert!(
+            matches!(&err, ConfigTomlError::Io { path: p, .. } if *p == path),
+            "{err:?}"
+        );
+        assert!(!path.exists());
+    }
 }

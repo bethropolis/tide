@@ -441,4 +441,120 @@ mod tests {
         assert!(err.to_string().contains("tab_width"));
         assert!(err.to_string().contains('0'));
     }
+
+    #[test]
+    fn editor_overlay_apply_to_only_replaces_set_fields() {
+        let base = EditorConfig {
+            tab_width: 8,
+            scroll_off: 9,
+        };
+        assert_eq!(
+            EditorConfigOverlay::default().apply_to(&base),
+            base,
+            "empty overlay is the identity"
+        );
+        assert!(EditorConfigOverlay::default().is_empty());
+        assert_eq!(
+            EditorConfigOverlay {
+                tab_width: None,
+                scroll_off: Some(1)
+            }
+            .apply_to(&base),
+            EditorConfig {
+                tab_width: 8,
+                scroll_off: 1
+            }
+        );
+        assert_eq!(
+            EditorConfigOverlay {
+                tab_width: Some(3),
+                scroll_off: None
+            }
+            .apply_to(&base),
+            EditorConfig {
+                tab_width: 3,
+                scroll_off: 9
+            }
+        );
+        assert_eq!(
+            EditorConfigOverlay {
+                tab_width: Some(2),
+                scroll_off: Some(0)
+            }
+            .apply_to(&base),
+            EditorConfig {
+                tab_width: 2,
+                scroll_off: 0
+            },
+            "scroll_off = 0 is a meaningful set value, not unset"
+        );
+        // apply_to never mutates the base.
+        assert_eq!(
+            base,
+            EditorConfig {
+                tab_width: 8,
+                scroll_off: 9
+            }
+        );
+    }
+
+    #[test]
+    fn overlay_edge_cases_empty_editor_and_log_level_only_problems() {
+        // An editor overlay with nothing set counts as empty at the
+        // top level and merges as the identity.
+        let overlay = ConfigOverlay {
+            editor: Some(EditorConfigOverlay::default()),
+            ..ConfigOverlay::default()
+        };
+        assert!(overlay.is_empty());
+        assert_eq!(overlay.apply_to(&Config::default()), Config::default());
+
+        // A set-but-empty log_level is the one overlay branch not
+        // covered elsewhere; editor-set values pass when valid.
+        let bad_log = ConfigOverlay {
+            log_level: Some("  ".to_owned()),
+            ..ConfigOverlay::default()
+        };
+        assert_eq!(bad_log.validate(), Err(ConfigError::EmptyLogLevel));
+        assert!(!bad_log.is_empty());
+        let good = ConfigOverlay {
+            editor: Some(EditorConfigOverlay {
+                tab_width: Some(MAX_TAB_WIDTH),
+                scroll_off: Some(0),
+            }),
+            log_level: Some("trace".to_owned()),
+            ..ConfigOverlay::default()
+        };
+        assert_eq!(good.validate(), Ok(()));
+
+        // problems() reports each single-field failure on its own, in
+        // editor/theme/log-level order, without inventing extras.
+        let only_theme = Config {
+            theme: " ".to_owned(),
+            ..Config::default()
+        };
+        assert_eq!(only_theme.problems(), vec![ConfigError::EmptyTheme]);
+        let only_tab = Config {
+            editor: EditorConfig {
+                tab_width: MAX_TAB_WIDTH + 5,
+                scroll_off: 3,
+            },
+            ..Config::default()
+        };
+        assert_eq!(
+            only_tab.problems(),
+            vec![ConfigError::InvalidTabWidth {
+                value: MAX_TAB_WIDTH + 5
+            }]
+        );
+        let theme_and_log = Config {
+            theme: String::new(),
+            log_level: String::new(),
+            ..Config::default()
+        };
+        assert_eq!(
+            theme_and_log.problems(),
+            vec![ConfigError::EmptyTheme, ConfigError::EmptyLogLevel]
+        );
+    }
 }
