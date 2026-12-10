@@ -138,6 +138,7 @@ impl RenderModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tide_types::ByteOffset;
 
     #[test]
     fn span_source_and_line_grapheme_pairs() {
@@ -146,21 +147,58 @@ mod tests {
             "abc",
             "text",
             vec![
-                SourceRange { start: 10, end: 11 },
-                SourceRange { start: 11, end: 13 },
-                SourceRange { start: 20, end: 21 },
+                SourceRange {
+                    start: ByteOffset(10),
+                    end: ByteOffset(11),
+                },
+                SourceRange {
+                    start: ByteOffset(11),
+                    end: ByteOffset(13),
+                },
+                SourceRange {
+                    start: ByteOffset(20),
+                    end: ByteOffset(21),
+                },
             ],
         );
-        assert_eq!(span.source(), SourceRange::try_new(10, 21));
+        assert_eq!(
+            span.source(),
+            SourceRange::try_new(ByteOffset(10), ByteOffset(21))
+        );
         assert_eq!(span.source().expect("source").len(), 11);
 
         // Only 'x' mapped: 'y' is skipped by graphemes().
-        let partial = Span::with_sources("xy", "text", vec![SourceRange { start: 30, end: 31 }]);
+        let partial = Span::with_sources(
+            "xy",
+            "text",
+            vec![SourceRange {
+                start: ByteOffset(30),
+                end: ByteOffset(31),
+            }],
+        );
         let line = Line::with_spans(vec![span, partial]);
         let pairs: Vec<(&str, SourceRange)> = line.graphemes().collect();
         assert_eq!(pairs.len(), 4, "unmapped 'y' is skipped: {pairs:?}");
-        assert_eq!(pairs[0], ("a", SourceRange { start: 10, end: 11 }));
-        assert_eq!(pairs[3], ("x", SourceRange { start: 30, end: 31 }));
+        assert_eq!(
+            pairs[0],
+            (
+                "a",
+                SourceRange {
+                    start: ByteOffset(10),
+                    end: ByteOffset(11)
+                }
+            )
+        );
+        assert_eq!(
+            pairs[3],
+            (
+                "x",
+                SourceRange {
+                    start: ByteOffset(30),
+                    end: ByteOffset(31)
+                }
+            )
+        );
         assert_eq!(line.text(), "abcxy");
         assert!(!line.is_empty());
         assert!(Line::new().is_empty());
