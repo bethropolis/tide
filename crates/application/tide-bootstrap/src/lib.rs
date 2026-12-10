@@ -84,7 +84,10 @@ pub fn build_app_with_config(
         .with_syntax_highlighter(Arc::new(syntax_highlighter()))
         .with_fuzzy_matcher(Arc::new(fuzzy_matcher()));
     let app = match rebuild_explorer_and_files(&root) {
-        Some((tree, files)) => app.with_explorer(tree).with_files(files),
+        Some((tree, files)) => app
+            .with_explorer(tree)
+            .with_explorer_open(true)
+            .with_files(files),
         None => app,
     };
     // Apply the restored session last: its view state for the bound

@@ -418,7 +418,7 @@ update it when wiring changes, and keep claims greppable in source.
 | Feature | Where |
 |---|---|
 | Editing, undo/redo, selection (keyboard + mouse) | `tide-app` (`action_for`, `handle_key`, `handle_mouse`) |
-| Explorer sidebar (`Ctrl+E`, Left/Right/Enter collapse/expand/toggle) | `tide-app` + `tide-explorer` `ExpansionState`; tree built in `tide-bootstrap::explorer_and_files` |
+| Explorer sidebar (open by default at startup, `Ctrl+E` toggles, Left/Right/Enter collapse/expand/toggle) | `tide-app` (`with_explorer` + `with_explorer_open`) + `tide-explorer` `ExpansionState`; tree built in `tide-bootstrap::build_explorer_and_files` and rebuilt on watcher events |
 | Fuzzy palette (`Ctrl+P`, scrolling window) | `tide-app` (`PaletteState`, `ensure_palette_selection_visible`) + `tide-search-nucleo`; file list from the same startup walk |
 | Mouse click/drag/wheel | `tide-terminal-crossterm` (`EnableMouseCapture`, event mapping) → `tide-app::handle_mouse` |
 | System clipboard with internal-yank fallback | `tide-clipboard-arboard` via `tide-bootstrap::build_app_with_config` (`ArboardClipboard::probe` + `choose_clipboard`); `tide-app::{copy_or_cut, paste_source}` |

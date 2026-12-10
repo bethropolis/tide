@@ -487,6 +487,16 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         self
     }
 
+    /// Sets whether the explorer sidebar starts visible (builder
+    /// style). The composition root opens it by default when a tree
+    /// was built, so the editor launches with the sidebar showing;
+    /// `Ctrl+E` toggles it from there.
+    #[must_use]
+    pub fn with_explorer_open(mut self, open: bool) -> Self {
+        self.show_explorer = open;
+        self
+    }
+
     /// Current explorer expand/collapse state.
     #[must_use]
     pub fn explorer_expansion(&self) -> &ExpansionState {
@@ -2391,6 +2401,22 @@ mod tests {
         );
         assert!(!app.is_explorer_open());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explorer_can_start_open_with_explorer_open() {
+        let root = PathBuf::from("/root");
+        let tree = tide_explorer::ExplorerTree::build(
+            root.clone(),
+            [(root.join("a.txt"), false), (root.join("b.txt"), false)],
+        );
+        let mut app = make_app("start").with_explorer(tree).with_explorer_open(true);
+        assert!(app.is_explorer_open());
+        assert_eq!(app.view().overlay.sidebar, vec!["a.txt", "b.txt"]);
+        // Ctrl+E toggles it closed from the startup-open state.
+        app.handle_event(ctrl_key('e')).expect("close explorer");
+        assert!(!app.is_explorer_open());
+        assert!(app.view().overlay.sidebar.is_empty());
     }
 
     #[test]

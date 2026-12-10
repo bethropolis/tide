@@ -130,11 +130,12 @@ Conventional, non-modal editing, except while the fuzzy palette is open
 
 ### Explorer sidebar — Ctrl+E toggles
 
-Built at startup from the opened file's parent directory (or the current
-directory), via the `ignore`-backed walker with a single-level filesystem
-fallback, and rebuilt whenever the file watcher reports a change in that
-directory (collapsed/expanded state and selection are preserved; new
-directories start expanded). Directories start expanded.
+Open by default at startup (toggle anytime with `Ctrl+E`). Built from the
+opened file's parent directory (or the current directory), via the
+`ignore`-backed walker with a single-level filesystem fallback, and rebuilt
+whenever the file watcher reports a change in that directory
+(collapsed/expanded state and selection are preserved; new directories
+start expanded). Directories start expanded.
 
 | Key | Action (while sidebar open) |
 |---|---|
