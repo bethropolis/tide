@@ -609,4 +609,173 @@ mod tests {
         );
         assert_eq!(index.line_of_byte(3), 1);
     }
+
+    #[test]
+    fn line_index_crlf_only_and_blank_line_edges() {
+        // CRLF alone: the terminator belongs to line 0, and a final
+        // empty line starts at EOF.
+        let crlf = LineIndex::from_text("\r\n");
+        assert_eq!(crlf.len(), 2);
+        assert_eq!(crlf.line_count(), 2);
+        assert_eq!(crlf.line_of_byte(0), 0, "'\\r' belongs to line 0");
+        assert_eq!(crlf.line_of_byte(1), 0, "'\\n' belongs to line 0");
+        assert_eq!(crlf.line_of_byte(2), 1);
+        assert_eq!(crlf.byte_of_line(1), 2);
+        assert_eq!(crlf.line_range(0), SourceRange { start: 0, end: 2 });
+        assert_eq!(
+            crlf.line_content_range(0),
+            SourceRange { start: 0, end: 0 },
+            "content excludes the whole CRLF terminator"
+        );
+        assert_eq!(crlf.line_content_range(1), SourceRange { start: 2, end: 2 });
+
+        // Consecutive LF-only terminators produce an empty middle line.
+        let blanks = LineIndex::from_text("\n\n");
+        assert_eq!(blanks.line_count(), 3);
+        assert_eq!(blanks.line_of_byte(0), 0);
+        assert_eq!(blanks.line_of_byte(1), 1);
+        assert_eq!(blanks.line_of_byte(2), 2);
+        assert_eq!(blanks.line_range(1), SourceRange { start: 1, end: 2 });
+        assert!(blanks.line_content_range(1).is_empty());
+
+        // A lone CR is not a terminator: content keeps it verbatim.
+        let lone_cr = LineIndex::from_text("\r");
+        assert_eq!(lone_cr.line_count(), 1);
+        assert_eq!(
+            lone_cr.line_content_range(0),
+            SourceRange { start: 0, end: 1 }
+        );
+
+        // CRLF blank line in the middle: content range is empty
+        // between the two terminators.
+        let text = "a\r\n\r\nb";
+        let mixed = LineIndex::from_text(text);
+        assert_eq!(mixed.line_count(), 3);
+        let middle = mixed.line_content_range(1);
+        assert_eq!(&text[middle.start..middle.end], "");
+        assert_eq!(middle, SourceRange { start: 3, end: 3 });
+        assert_eq!(
+            &text[mixed.line_range(1).start..mixed.line_range(1).end],
+            "\r\n"
+        );
+    }
+
+    #[test]
+    fn blocks_overlapping_excludes_touching_and_empty_ranges() {
+        let doc = sample_document(); // blocks [0,4] and [5,9]
+        let sources = |range: SourceRange| {
+            doc.blocks_overlapping(range)
+                .map(|block| block.source)
+                .collect::<Vec<_>>()
+        };
+        // Ends exactly at the second block's start: first only.
+        assert_eq!(
+            sources(SourceRange { start: 3, end: 5 }),
+            [SourceRange { start: 0, end: 4 }]
+        );
+        // Starts exactly at the first block's end: second only.
+        assert_eq!(
+            sources(SourceRange { start: 4, end: 6 }),
+            [SourceRange { start: 5, end: 9 }]
+        );
+        // Touches the second block's end exactly: nothing.
+        assert!(sources(SourceRange { start: 9, end: 20 }).is_empty());
+        // A range covering both blocks (and the gap) returns both.
+        assert_eq!(sources(SourceRange { start: 0, end: 9 }).len(), 2);
+        // Empty ranges overlap nothing, even strictly inside a block
+        // (half-open `overlaps` semantics, unlike containment queries).
+        assert!(sources(SourceRange { start: 1, end: 1 }).is_empty());
+        assert!(sources(SourceRange::point(0)).is_empty());
+        assert!(sources(SourceRange::point(7)).is_empty());
+    }
+
+    #[test]
+    fn block_index_at_byte_gaps_and_inclusive_ends() {
+        let mut doc = Document::new(Revision::INITIAL);
+        doc.blocks = vec![
+            Block::new(BlockKind::Paragraph, SourceRange { start: 0, end: 2 }),
+            Block::new(BlockKind::Paragraph, SourceRange { start: 10, end: 12 }),
+        ];
+        // Interior of the 3..10 gap belongs to neither block.
+        assert_eq!(doc.block_index_at_byte(3), None);
+        assert_eq!(doc.block_index_at_byte(9), None);
+        assert_eq!(doc.block_at_byte(5), None);
+        // Starts and (inclusive) ends belong to their block.
+        assert_eq!(doc.block_index_at_byte(0), Some(0));
+        assert_eq!(doc.block_index_at_byte(2), Some(0), "end-inclusive");
+        assert_eq!(doc.block_index_at_byte(10), Some(1));
+        assert_eq!(doc.block_index_at_byte(12), Some(1), "end-inclusive");
+        assert_eq!(doc.block_index_at_byte(13), None);
+
+        let empty = Document::new(Revision::INITIAL);
+        assert_eq!(empty.block_index_at_byte(0), None);
+        assert_eq!(empty.block_at_byte(0), None);
+        assert!(
+            empty
+                .blocks_overlapping(SourceRange { start: 0, end: 10 })
+                .next()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn grapheme_sources_consistent_empty_and_too_many_sources() {
+        // An empty document is trivially consistent.
+        assert!(Document::new(Revision::INITIAL).grapheme_sources_consistent());
+
+        // Empty text with a stray source range is inconsistent.
+        let mut doc = Document::new(Revision::INITIAL);
+        let mut block = Block::new(BlockKind::Paragraph, SourceRange { start: 0, end: 2 });
+        block.grapheme_sources = vec![SourceRange::point(0)];
+        doc.blocks = vec![block];
+        assert!(!doc.grapheme_sources_consistent());
+
+        // More sources than graphemes is inconsistent in the other
+        // direction from the popped-source case above.
+        let mut doc = sample_document();
+        doc.blocks[0].grapheme_sources.push(SourceRange::point(2));
+        assert!(!doc.grapheme_sources_consistent());
+    }
+
+    #[test]
+    fn dirty_tracker_reset_and_resave_transitions() {
+        let mut tracker = DirtyTracker::new(Revision(5));
+        assert!(!tracker.is_dirty(Revision(5)));
+        assert!(
+            tracker.is_dirty(Revision(4)),
+            "earlier revision differs too"
+        );
+        tracker.mark_saved(Revision(5));
+        assert!(!tracker.is_dirty(Revision(5)), "re-saving same revision");
+        tracker.mark_saved(Revision(6));
+        assert!(!tracker.is_dirty(Revision(6)));
+        assert!(
+            tracker.is_dirty(Revision(5)),
+            "previous saved revision now dirty"
+        );
+        tracker.reset(Revision(10));
+        assert_eq!(tracker.saved_revision(), Revision(10));
+        assert!(!tracker.is_dirty(Revision(10)));
+        assert!(tracker.is_dirty(Revision(6)));
+        // Saving an older revision (e.g. undo-to-disk) re-baselines again.
+        tracker.mark_saved(Revision(3));
+        assert!(!tracker.is_dirty(Revision(3)));
+        assert!(tracker.is_dirty(Revision(10)));
+    }
+
+    #[test]
+    fn empty_block_grapheme_helpers_rest_at_source_end() {
+        let block = Block::new(BlockKind::Paragraph, SourceRange { start: 7, end: 9 });
+        assert_eq!(block.grapheme_count(), 0);
+        assert_eq!(block.grapheme_source(0), None);
+        assert_eq!(
+            block.byte_of_grapheme(0),
+            9,
+            "empty block rests at its source end"
+        );
+        assert_eq!(block.byte_of_grapheme(99), 9);
+        assert_eq!(block.grapheme_at_byte(7), None);
+        assert_eq!(block.grapheme_at_byte(9), None);
+        assert_eq!(block.text_byte_of_grapheme(0), 0);
+    }
 }

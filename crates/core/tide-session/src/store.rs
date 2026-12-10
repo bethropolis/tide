@@ -535,4 +535,106 @@ mod tests {
             Some(SESSION_FILE_NAME)
         );
     }
+
+    #[test]
+    fn malformed_toml_wrong_types_and_missing_view_path() {
+        for bad in [
+            "mru = 42\n",
+            "open = \"/a\"\n",
+            "open = [1, 2]\n",
+            "active = [\"/a\"]\n",
+            "views = 42\n",
+            "[[views]]\npath = \"/a\"\ncursor_byte = -1\n",
+            "[[views]]\npath = \"/a\"\nanchor_byte = \"x\"\n",
+            "[[views]]\npath = \"/a\"\nscroll_line = 1.5\n",
+            // `path` has no serde default on a view entry.
+            "[[views]]\ncursor_byte = 1\n",
+        ] {
+            let err = SessionSnapshot::from_toml_str(bad).expect_err("must fail");
+            assert!(
+                matches!(err, SessionTomlError::Parse(_)),
+                "{bad:?} -> {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_fields_view_entry_defaults() {
+        // Only `path` is required on a view entry; the rest default.
+        let parsed = SessionSnapshot::from_toml_str("[[views]]\npath = \"/a\"\n")
+            .expect("path-only view parses");
+        assert_eq!(parsed.views.len(), 1);
+        let view = &parsed.views[0];
+        assert_eq!(view.path, PathBuf::from("/a"));
+        assert_eq!(view.cursor_byte, 0);
+        assert_eq!(view.anchor_byte, None);
+        assert_eq!(view.scroll_line, 0);
+
+        // A snapshot with only `mru` set defaults every other field.
+        let parsed = SessionSnapshot::from_toml_str("mru = [\"/a\"]\n").expect("mru-only parses");
+        assert!(parsed.open.is_empty());
+        assert_eq!(parsed.mru, [PathBuf::from("/a")]);
+        assert_eq!(parsed.active, None);
+        assert!(parsed.views.is_empty());
+    }
+
+    #[test]
+    fn save_to_nonexistent_nested_dir_creates_parents() {
+        let dir = unique_temp_dir("deep-nested");
+        let path = dir.join("a").join("b").join("c").join("session.toml");
+        let snapshot = rich_snapshot();
+
+        save_session(&path, &snapshot).expect("save creates all parents");
+        assert!(path.parent().expect("parent").is_dir());
+        assert_eq!(load_session(&path).expect("load"), Some(snapshot));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_restored_malformed_file_errors_with_path() {
+        let dir = unique_temp_dir("restored-malformed");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("session.toml");
+        std::fs::write(&path, "open = 42\n").expect("write fixture");
+
+        let err = load_restored_session(&path).expect_err("must fail");
+        assert!(
+            matches!(&err, SessionStoreError::Parse { path: p, .. } if *p == path),
+            "{err:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_path_serialize_is_typed_error_no_panic() {
+        use std::os::unix::ffi::OsStringExt;
+
+        // A path TOML strings cannot represent must fail with the
+        // typed Serialize variant, never a panic or lossy rewrite.
+        let snapshot = SessionSnapshot {
+            open: vec![PathBuf::from(std::ffi::OsString::from_vec(vec![0xFF]))],
+            ..SessionSnapshot::default()
+        };
+        let err = snapshot
+            .to_toml_string()
+            .expect_err("non-UTF-8 path cannot serialize");
+        assert!(
+            matches!(err, SessionTomlError::Serialize(_)),
+            "unexpected error: {err:?}"
+        );
+
+        // save_session surfaces the same typed error wrapped as
+        // SessionStoreError::Toml and creates no file.
+        let dir = unique_temp_dir("nonutf8");
+        let path = dir.join("session.toml");
+        let err = save_session(&path, &snapshot).expect_err("save must fail");
+        assert!(
+            matches!(err, SessionStoreError::Toml(SessionTomlError::Serialize(_))),
+            "unexpected error: {err:?}"
+        );
+        assert!(!path.exists(), "failed save leaves no file behind");
+    }
 }
