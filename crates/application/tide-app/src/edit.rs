@@ -9,6 +9,7 @@ use tide_document::{Block, TaskState};
 use tide_history::History;
 use tide_hit_test::{CellPosition, position_of_source, source_at};
 use tide_markdown_api::MarkdownParser;
+use tide_types::ByteOffset;
 
 use crate::App;
 use crate::types::{Action, AppError};
@@ -57,8 +58,8 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// callers reset history themselves).
     pub(crate) fn replace_buffer_contents(&mut self, text: &str) -> Result<(), AppError> {
         let range = SourceRange {
-            start: 0,
-            end: self.buffer.byte_len(),
+            start: ByteOffset::ZERO,
+            end: ByteOffset(self.buffer.byte_len()),
         };
         self.buffer.replace(range, text)?;
         Ok(())
@@ -170,8 +171,10 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         self.document
             .blocks
             .iter()
-            .find(|block| block.source.start <= self.cursor && self.cursor < block.source.end)
-            .or_else(|| self.document.block_at_byte(self.cursor))
+            .find(|block| {
+                block.source.start.get() <= self.cursor && self.cursor < block.source.end.get()
+            })
+            .or_else(|| self.document.block_at_byte(ByteOffset(self.cursor)))
     }
 
     /// Toggles the GFM task marker of the block containing the cursor
@@ -215,7 +218,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                 return None;
             }
             let source = self.buffer.text();
-            let current = source.get(marker.start..marker.end)?;
+            let current = source.get(marker.to_std_range())?;
             if !valid_source.contains(&current) {
                 return None;
             }
@@ -225,8 +228,12 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             self.status = "No task at cursor".to_owned();
             return Ok(Action::Redraw);
         };
-        self.history
-            .replace(&mut self.buffer, marker, replacement, self.cursor)?;
+        self.history.replace(
+            &mut self.buffer,
+            marker,
+            replacement,
+            ByteOffset(self.cursor),
+        )?;
         self.refresh()?;
         self.status = match task {
             TaskState::Checked => "Task unchecked".to_owned(),
@@ -243,8 +250,10 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         block
             .inlines
             .iter()
-            .filter(|span| span.destination.is_some() && span.source.contains(self.cursor))
-            .min_by_key(|span| span.source.end.saturating_sub(span.source.start))
+            .filter(|span| {
+                span.destination.is_some() && span.source.contains(ByteOffset(self.cursor))
+            })
+            .min_by_key(|span| span.source.len())
             .and_then(|span| span.destination.clone())
     }
 
@@ -273,8 +282,9 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
 
     /// Deletes the current selection as one undoable edit.
     pub(crate) fn delete_selection(&mut self, range: SourceRange) -> Result<(), AppError> {
-        self.history.delete(&mut self.buffer, range, self.cursor)?;
-        self.cursor = range.start;
+        self.history
+            .delete(&mut self.buffer, range, ByteOffset(self.cursor))?;
+        self.cursor = range.start.get();
         self.selection_anchor = None;
         self.refresh()
     }
@@ -286,12 +296,13 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         if let Some(range) = self.selection() {
             // Typing/pasting over a selection replaces it atomically.
             self.history
-                .replace(&mut self.buffer, range, text, self.cursor)?;
-            self.cursor = range.start + text.len();
+                .replace(&mut self.buffer, range, text, ByteOffset(self.cursor))?;
+            self.cursor = range.start.get() + text.len();
             self.selection_anchor = None;
         } else {
             let at = self.cursor;
-            self.history.insert(&mut self.buffer, at, text, at)?;
+            self.history
+                .insert(&mut self.buffer, ByteOffset(at), text, ByteOffset(at))?;
             self.cursor = at + text.len();
             self.selection_anchor = None;
         }

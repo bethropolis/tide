@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use tide_buffer_api::TextBuffer;
 use tide_markdown_api::MarkdownParser;
-use tide_render_model::visible_window;
+use tide_render_model::{PaletteBox, palette_box, visible_window};
 use tide_search_api::FuzzyMatcher;
 use tide_terminal_api::{KeyCode, KeyEvent};
 use tide_text::prev_grapheme_boundary;
@@ -94,59 +94,59 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         self.ensure_palette_selection_visible();
     }
 
-    /// Item rows the palette box can show: the renderer's box fills
-    /// the body height for long lists, minus borders (2) and the
-    /// prompt line (1). At least 1 so very short terminals still work.
+    /// Item rows the palette box can show at maximum height: the
+    /// shared [`palette_box`] grown to fill the body (an unbounded
+    /// item count saturates the height at the body), minus border
+    /// and prompt rows when bordered. At least 1 so very short
+    /// terminals still page by one.
     pub(crate) fn palette_visible_rows(&self) -> usize {
-        self.body_rows().saturating_sub(3).max(1)
+        palette_box(usize::from(self.width), self.body_rows(), usize::MAX)
+            .capacity()
+            .max(1)
     }
 
-    /// Palette box geometry as `(x, y, width, height)` in terminal
-    /// cells, mirroring the centred box drawn by the Ratatui renderer
-    /// (`draw_palette` in `tide-render-ratatui`, over the full frame):
-    /// ~60% of the width, height grown from ~40% of the body to fit
-    /// prompt + items + borders, capped at the body height. Keep the
-    /// two in sync; the click tests pin this geometry for a 40x10
-    /// terminal against the same numbers the renderer produces.
-    pub(crate) fn palette_box_geometry(&self, item_count: usize) -> (usize, usize, usize, usize) {
-        let body = self.body_rows();
-        let width = (usize::from(self.width) * 60 / 100)
-            .max(1)
-            .min(usize::from(self.width).max(1));
-        let height = ((body * 40) / 100)
-            .max(item_count + 3)
-            .max(1)
-            .min(body.max(1));
-        let x = usize::from(self.width).saturating_sub(width) / 2;
-        let y = body.saturating_sub(height) / 2;
-        (x, y, width, height)
+    /// Palette box for `item_count` candidates, via the shared
+    /// `tide_render_model::palette_box` the renderer draws with, so
+    /// hit-testing and pixels cannot drift.
+    pub(crate) fn palette_box(&self, item_count: usize) -> PaletteBox {
+        palette_box(usize::from(self.width), self.body_rows(), item_count)
     }
 
     /// Index into the palette's `filtered` list drawn at the terminal
-    /// cell `(column, row)`, if any. Rows are counted from the box
-    /// top: border (0), prompt (1), then the visible item window
-    /// (the same `visible_window` slice the renderer draws).
+    /// cell `(column, row)`, if any, using the shared [`PaletteBox`]:
+    /// the column must be inside the box, and the row must be one of
+    /// the drawn item rows (`first_item_row()` up to the bottom
+    /// border, or the box bottom when borderless). The window is the
+    /// same `visible_window` slice the renderer draws, at the box's
+    /// `capacity()`.
     pub(crate) fn palette_item_at(&self, column: usize, row: usize) -> Option<usize> {
         let state = self.palette.as_ref()?;
         if state.filtered.is_empty() {
             return None;
         }
-        let (x, y, width, height) = self.palette_box_geometry(state.filtered.len());
-        if !(x..x + width).contains(&column) {
+        let bx = self.palette_box(state.filtered.len());
+        if !bx.contains_column(column) {
             return None;
         }
-        // Only rows strictly inside the box, above the bottom border.
-        if row < y + 2 || row >= y + height.saturating_sub(1) {
+        let first = bx.first_item_row();
+        // Exclusive last row: bottom border excluded when bordered,
+        // box bottom (excluded) when borderless. For a borderless
+        // 1-row box (prompt only) first == last, so nothing hits.
+        let last = if bx.bordered() {
+            bx.y + bx.height.saturating_sub(1)
+        } else {
+            bx.y + bx.height
+        };
+        if row < first || row >= last {
             return None;
         }
-        let capacity = height.saturating_sub(3);
         let (start, end) = visible_window(
             state.filtered.len(),
             state.selected,
             state.scroll_offset,
-            capacity,
+            bx.capacity(),
         );
-        let index = start + (row - (y + 2));
+        let index = start + (row - first);
         (index < end).then_some(index)
     }
 
@@ -246,7 +246,8 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             KeyCode::Backspace => {
                 if let Some(state) = &mut self.palette {
                     let query = state.query.clone();
-                    let end = prev_grapheme_boundary(&query, query.len());
+                    let end =
+                        prev_grapheme_boundary(&query, tide_types::ByteOffset(query.len())).get();
                     state.query.truncate(end);
                 }
                 self.recompute_palette(true);

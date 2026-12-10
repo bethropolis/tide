@@ -55,20 +55,18 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     }
 
     /// Width in cells of the explorer sidebar column as drawn by the
-    /// renderer (a third of the terminal width, clamped to 1..=28 and
-    /// never the whole width); 0 when no sidebar is shown. Mouse
-    /// columns left of this belong to the sidebar; body columns are
-    /// offset by it.
+    /// renderer; 0 when no sidebar is shown. Mouse columns left of
+    /// this belong to the sidebar; body columns are offset by it.
+    ///
+    /// The formula itself lives in
+    /// `tide_render_model::sidebar_width` (shared with the renderer so
+    /// hit-testing and drawing cannot drift); this wrapper only
+    /// supplies the app's visibility state. Note the shared formula
+    /// returns 0 for a 1-cell terminal (body-only), where the former
+    /// app-local copy returned 1.
     pub(crate) fn sidebar_width(&self) -> usize {
-        if !self.show_explorer {
-            return 0;
-        }
-        if self.visible_explorer_entries().is_empty() {
-            return 0;
-        }
-        let third = usize::from(self.width) / 3;
-        let wanted = third.clamp(1, 28);
-        wanted.min(usize::from(self.width).saturating_sub(1).max(1))
+        let visible = self.show_explorer && !self.visible_explorer_entries().is_empty();
+        tide_render_model::sidebar_width(usize::from(self.width), visible)
     }
 
     /// Attaches the file list offered by the fuzzy palette (builder

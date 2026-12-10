@@ -7,6 +7,7 @@ use tide_hit_test::{CellPosition, position_of_source, source_at};
 use tide_markdown_api::MarkdownParser;
 use tide_terminal_api::{KeyCode, KeyEvent, TerminalEvent};
 use tide_text::{next_grapheme_boundary, prev_grapheme_boundary};
+use tide_types::ByteOffset;
 
 use crate::App;
 use crate::types::{Action, AppError};
@@ -126,6 +127,15 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     }
 
     pub(crate) fn handle_key(&mut self, key: &KeyEvent) -> Result<Action, AppError> {
+        // KeyKind decision (wave 2): `Repeat` (terminal autorepeat) is
+        // handled exactly like `Press`, preserving the pre-wave-1
+        // behaviour where the backend conflated the two — holding a
+        // key down keeps typing/moving. Releases never reach this
+        // layer (the crossterm backend drops them; `KeyKind` has no
+        // release variant), so there is nothing to filter out here.
+        // Modal dispatch below sees repeats the same way, so palette
+        // and explorer autorepeat behaves like repeated presses too.
+        //
         // Modal overlays get first claim on keys: the palette captures
         // typing/arrows entirely; the explorer captures its navigation
         // keys (other keys fall through to normal editing).
@@ -162,7 +172,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             }
             EditorAction::Undo => {
                 if let Some(cursor) = self.history.undo(&mut self.buffer)? {
-                    self.cursor = cursor.min(self.buffer.byte_len());
+                    self.cursor = cursor.get().min(self.buffer.byte_len());
                     self.selection_anchor = None;
                     self.refresh()?;
                 }
@@ -170,7 +180,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             }
             EditorAction::Redo => {
                 if let Some(cursor) = self.history.redo(&mut self.buffer)? {
-                    self.cursor = cursor.min(self.buffer.byte_len());
+                    self.cursor = cursor.get().min(self.buffer.byte_len());
                     self.selection_anchor = None;
                     self.refresh()?;
                 }
@@ -200,15 +210,16 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                 if let Some(range) = self.selection() {
                     self.delete_selection(range)?;
                 } else {
-                    let start = prev_grapheme_boundary(&self.buffer.text(), self.cursor);
+                    let start =
+                        prev_grapheme_boundary(&self.buffer.text(), ByteOffset(self.cursor)).get();
                     if start < self.cursor {
                         self.history.delete(
                             &mut self.buffer,
                             SourceRange {
-                                start,
-                                end: self.cursor,
+                                start: ByteOffset(start),
+                                end: ByteOffset(self.cursor),
                             },
-                            self.cursor,
+                            ByteOffset(self.cursor),
                         )?;
                         self.cursor = start;
                         self.refresh()?;
@@ -220,15 +231,16 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                 if let Some(range) = self.selection() {
                     self.delete_selection(range)?;
                 } else {
-                    let end = next_grapheme_boundary(&self.buffer.text(), self.cursor);
+                    let end =
+                        next_grapheme_boundary(&self.buffer.text(), ByteOffset(self.cursor)).get();
                     if end > self.cursor {
                         self.history.delete(
                             &mut self.buffer,
                             SourceRange {
-                                start: self.cursor,
-                                end,
+                                start: ByteOffset(self.cursor),
+                                end: ByteOffset(end),
                             },
-                            self.cursor,
+                            ByteOffset(self.cursor),
                         )?;
                         self.refresh()?;
                     }
@@ -238,22 +250,24 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             EditorAction::MoveLeft(extend) => {
                 if !extend && let Some(range) = self.selection() {
                     // Plain Left collapses to the selection start.
-                    self.cursor = range.start;
+                    self.cursor = range.start.get();
                     self.selection_anchor = None;
                 } else {
                     self.prepare_move(extend);
-                    self.cursor = prev_grapheme_boundary(&self.buffer.text(), self.cursor);
+                    self.cursor =
+                        prev_grapheme_boundary(&self.buffer.text(), ByteOffset(self.cursor)).get();
                 }
                 self.after_cursor_move()
             }
             EditorAction::MoveRight(extend) => {
                 if !extend && let Some(range) = self.selection() {
                     // Plain Right collapses to the selection end.
-                    self.cursor = range.end;
+                    self.cursor = range.end.get();
                     self.selection_anchor = None;
                 } else {
                     self.prepare_move(extend);
-                    self.cursor = next_grapheme_boundary(&self.buffer.text(), self.cursor);
+                    self.cursor =
+                        next_grapheme_boundary(&self.buffer.text(), ByteOffset(self.cursor)).get();
                 }
                 self.after_cursor_move()
             }

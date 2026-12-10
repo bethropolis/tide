@@ -19,7 +19,7 @@ use tide_render_model::RenderModel;
 use tide_search_api::FuzzyMatcher;
 use tide_session::Session;
 use tide_syntax_api::SyntaxHighlighter;
-use tide_types::Revision;
+use tide_types::{ByteOffset, Revision};
 
 use crate::types::{AppError, PaletteState};
 
@@ -163,7 +163,10 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         let (start, end) = (anchor.min(self.cursor), anchor.max(self.cursor));
         let end = end.min(self.buffer.byte_len());
         let start = start.min(end);
-        (start < end).then_some(SourceRange { start, end })
+        (start < end).then_some(SourceRange {
+            start: ByteOffset(start),
+            end: ByteOffset(end),
+        })
     }
 
     /// Text covered by the current selection, or empty if there is none.

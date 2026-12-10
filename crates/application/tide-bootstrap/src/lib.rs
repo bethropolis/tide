@@ -158,7 +158,8 @@ fn choose_initial_path(
 /// probing the system backend (see [`choose_clipboard`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ClipboardChoice {
-    /// The system clipboard via arboard (`ArboardClipboard::probe` ok).
+    /// The system clipboard via arboard (`ArboardClipboard::new` ok;
+    /// construction is the probe since wave 1 removed `probe()`).
     Arboard,
     /// The in-process fallback (`MemoryClipboard`); used headless.
     Memory,
