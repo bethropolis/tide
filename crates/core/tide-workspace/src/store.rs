@@ -80,30 +80,6 @@ impl WorkspaceSnapshot {
     }
 }
 
-/// Serialises `snapshot` as a TOML string. See
-/// [`WorkspaceSnapshot::to_toml_string`].
-///
-/// # Errors
-///
-/// See [`WorkspaceSnapshot::to_toml_string`].
-pub fn workspace_snapshot_to_toml_string(
-    snapshot: &WorkspaceSnapshot,
-) -> Result<String, WorkspaceTomlError> {
-    snapshot.to_toml_string()
-}
-
-/// Parses a snapshot from a TOML string. See
-/// [`WorkspaceSnapshot::from_toml_str`].
-///
-/// # Errors
-///
-/// See [`WorkspaceSnapshot::from_toml_str`].
-pub fn workspace_snapshot_from_toml_str(
-    text: &str,
-) -> Result<WorkspaceSnapshot, WorkspaceTomlError> {
-    WorkspaceSnapshot::from_toml_str(text)
-}
-
 /// Saves `snapshot` to `path` atomically-ish: the parent directory is
 /// created if needed, the TOML is written to a temporary sibling
 /// file, then renamed over `path`.
@@ -174,11 +150,7 @@ pub fn resolve_config_dir(
     xdg_config_home: Option<PathBuf>,
     home: Option<PathBuf>,
 ) -> Option<PathBuf> {
-    if let Some(xdg) = xdg_config_home.filter(|p| !p.as_os_str().is_empty()) {
-        return Some(xdg);
-    }
-    home.filter(|p| !p.as_os_str().is_empty())
-        .map(|home| home.join(".config"))
+    tide_types::paths::resolve_config_dir(xdg_config_home, home)
 }
 
 /// Workspace path under an already-resolved config directory: pure.
@@ -186,10 +158,7 @@ pub fn resolve_config_dir(
 /// empty path) yields the `./.tide/workspace.toml` fallback.
 #[must_use]
 pub fn workspace_path_with_config_dir(config_dir: Option<&Path>) -> PathBuf {
-    match config_dir.filter(|p| !p.as_os_str().is_empty()) {
-        Some(dir) => dir.join("tide").join(WORKSPACE_FILE_NAME),
-        None => PathBuf::from(".tide").join(WORKSPACE_FILE_NAME),
-    }
+    tide_types::paths::config_file_path(config_dir, WORKSPACE_FILE_NAME)
 }
 
 /// The default workspace path: `$XDG_CONFIG_HOME/tide/workspace.toml`
@@ -263,13 +232,6 @@ mod tests {
         let text = snapshot.to_toml_string().expect("serializes");
         let parsed = WorkspaceSnapshot::from_toml_str(&text).expect("parses");
         assert_eq!(parsed, snapshot);
-        assert_eq!(
-            workspace_snapshot_from_toml_str(
-                &workspace_snapshot_to_toml_string(&snapshot).expect("ser")
-            )
-            .expect("parse"),
-            snapshot
-        );
         assert_eq!(
             Workspace::restore(parsed).roots(),
             snapshot.roots.as_slice()

@@ -10,6 +10,7 @@ name = "tide_text"
 path = "src/lib.rs"
 
 [dependencies]
+tide_types = { workspace = true }
 unicode_segmentation = { workspace = true }
 unicode_width = { workspace = true }
 
