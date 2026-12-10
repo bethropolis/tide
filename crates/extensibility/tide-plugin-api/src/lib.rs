@@ -1005,21 +1005,13 @@ mod tests {
             ..PluginContributions::default()
         };
         let problems = bad.problems();
-        assert!(
-            problems
-                .iter()
-                .any(|e| *e == PluginApiError::EmptyCommandId)
-        );
+        assert!(problems.contains(&PluginApiError::EmptyCommandId));
         assert!(
             problems
                 .iter()
                 .any(|e| matches!(e, PluginApiError::DuplicateCommandId { .. }))
         );
-        assert!(
-            problems
-                .iter()
-                .any(|e| *e == PluginApiError::EmptyKeymapKey)
-        );
+        assert!(problems.contains(&PluginApiError::EmptyKeymapKey));
         // validate() is still the first problem.
         assert_eq!(bad.validate(), Err(problems[0].clone()));
         assert_eq!(PluginApiError::EmptyPluginName.field(), "name");

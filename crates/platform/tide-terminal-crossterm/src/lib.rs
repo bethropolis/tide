@@ -64,10 +64,10 @@ impl CrosstermTerminal {
 fn restore(stdout: &mut Stdout) -> (Option<TerminalError>, bool) {
     let mut first: Option<TerminalError> = None;
     let mut step = |r: io::Result<()>| {
-        if first.is_none() {
-            if let Err(e) = r {
-                first = Some(err(e));
-            }
+        if first.is_none()
+            && let Err(e) = r
+        {
+            first = Some(err(e));
         }
     };
     step(

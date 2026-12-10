@@ -342,7 +342,7 @@ mod tests {
         assert_eq!(SourceRange::from(2..6), SourceRange::from_std_range(2..6));
         // Inverted std ranges saturate to empty at the start, never panic.
         assert_eq!(
-            SourceRange::from_std_range(6..2),
+            SourceRange::from_std_range(std::ops::Range { start: 6, end: 2 }),
             SourceRange::point_usize(6)
         );
         assert_eq!(
