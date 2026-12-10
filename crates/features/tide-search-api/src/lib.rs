@@ -7,6 +7,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::path::PathBuf;
+
 /// A single scored fuzzy-search result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FuzzyMatch {
@@ -62,10 +64,49 @@ pub trait FuzzyMatcher: Send + Sync {
         self.search(query, &borrowed)
     }
 
+    /// Searches filesystem `paths` by their lossy string form (for
+    /// example `"src/main.rs"`), so path separators are matched
+    /// literally and a query such as `"src/main"` finds nested files.
+    ///
+    /// Returned [`FuzzyMatch`] `index` values refer to `paths`, and
+    /// `matched_indices` are UTF-8 byte offsets into the *lossy*
+    /// string form of each path (non-UTF-8 components are replaced).
+    ///
+    /// This lives on the trait (with a default implementation over
+    /// [`search`](Self::search)) rather than on any provider type, so
+    /// every implementation — and callers holding a
+    /// `dyn FuzzyMatcher` — shares one path-search behaviour. The
+    /// concrete `&[PathBuf]` slice (rather than a generic
+    /// `AsRef<Path>` slice) keeps the trait object-safe.
+    fn search_paths(&self, query: &str, paths: &[PathBuf]) -> Vec<FuzzyMatch> {
+        let labels: Vec<String> = paths
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        self.search_owned(query, &labels)
+    }
+
     /// Returns only the best match, if any item matches.
     fn best_match(&self, query: &str, items: &[&str]) -> Option<FuzzyMatch> {
         self.search_limited(query, items, 1).into_iter().next()
     }
+}
+
+/// The unfiltered result set for an empty (or whitespace-only)
+/// query: every item in its original order, score `0`, no matched
+/// indices (see [`FuzzyMatcher::search`]).
+///
+/// Shared by implementations so the empty-query behaviour cannot
+/// drift between providers.
+#[must_use]
+pub fn unfiltered_matches(count: usize) -> Vec<FuzzyMatch> {
+    (0..count)
+        .map(|index| FuzzyMatch {
+            index,
+            score: 0,
+            matched_indices: Vec::new(),
+        })
+        .collect()
 }
 
 impl FuzzyMatch {
@@ -129,6 +170,25 @@ mod tests {
         assert!(m.best_match("zzz", &items).is_none());
         assert!(!best.is_unfiltered());
         assert!(FuzzyMatch::new(0, 0, Vec::new()).is_unfiltered());
+    }
+
+    #[test]
+    fn unfiltered_matches_and_default_search_paths() {
+        assert!(unfiltered_matches(0).is_empty());
+        let all = unfiltered_matches(3);
+        assert_eq!(
+            all.iter().map(|m| m.index).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+        assert!(all.iter().all(FuzzyMatch::is_unfiltered));
+
+        // The default `search_paths` works for any implementor over
+        // lossy path labels; indices refer to the path slice.
+        let m = StubMatcher;
+        let paths = [PathBuf::from("src/alpha.rs"), PathBuf::from("beta.rs")];
+        let got = m.search_paths("alph", &paths);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].index, 0);
     }
 
     #[test]

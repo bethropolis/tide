@@ -46,7 +46,7 @@ impl SyntaxHighlighter for SyntectHighlighter {
         }
         let set = syntax_set();
         let Some(syntax) = find_syntax(set, language_hint) else {
-            return vec![plain_span(source)];
+            return self.highlight_plain(source);
         };
 
         let mut parse_state = ParseState::new(syntax);
@@ -82,23 +82,27 @@ fn find_syntax<'a>(
         return None;
     }
     set.find_syntax_by_token(hint).or_else(|| {
-        let ext = hint.rsplit('.').next()?;
+        let ext = hint.rsplit('.').next().unwrap_or(hint);
         // Extension lookup, then a lower-cased retry so hints like
         // "MAIN.RS" still resolve (syntax file extensions are
         // conventionally lowercase in the bundled grammars).
         set.find_syntax_by_extension(ext)
             .or_else(|| set.find_syntax_by_extension(&ext.to_lowercase()))
+            .or_else(|| {
+                // Language-*name* hints ("RUST", "Python", "C++")
+                // that token/extension lookup missed: scan the
+                // bundled syntaxes case-insensitively by name and by
+                // file extension.
+                let base = hint.rsplit(['/', '\\']).next().unwrap_or(hint);
+                set.syntaxes().iter().find(|syntax| {
+                    syntax.name.eq_ignore_ascii_case(base)
+                        || syntax
+                            .file_extensions
+                            .iter()
+                            .any(|e| e.eq_ignore_ascii_case(base))
+                })
+            })
     })
-}
-
-fn plain_span(source: &str) -> HighlightedSpan {
-    HighlightedSpan::plain(
-        SourceRange {
-            start: 0,
-            end: source.len(),
-        },
-        source.to_string(),
-    )
 }
 
 /// Appends one merged span, extending the previous span when it is
@@ -115,11 +119,7 @@ fn push_span(spans: &mut Vec<HighlightedSpan>, range: SourceRange, style: &str, 
         last.text.push_str(text);
         return;
     }
-    spans.push(HighlightedSpan {
-        range,
-        style: style.to_string(),
-        text: text.to_string(),
-    });
+    spans.push(HighlightedSpan::new(range, style, text));
 }
 
 /// Turns one line's scope-change ops into spans. `ops` positions are
@@ -137,7 +137,7 @@ fn push_line_spans(
         let op_pos = ops[index].0;
         // Clamp to the line and down to a char boundary (syntect
         // positions are boundaries in practice; this is defensive).
-        let mut pos = op_pos.min(line.len());
+        let mut pos = op_pos.min(line.len()).max(segment_start);
         while pos > segment_start && !line.is_char_boundary(pos) {
             pos -= 1;
         }
@@ -230,6 +230,11 @@ fn semantic_style(scope: &str) -> Option<&'static str> {
     if scope.starts_with("string") {
         return Some(style::STRING);
     }
+    if scope.starts_with("constant.character.escape") {
+        // Escape sequences (`\n`, `\t`, ...) are scoped
+        // `constant.character.escape.*` but are string content.
+        return Some(style::STRING);
+    }
     if scope.starts_with("constant.numeric")
         || scope.contains(".numeric")
         || scope.ends_with(".numeric")
@@ -315,6 +320,7 @@ mod tests {
             ("string.quoted.double.rust", Some("string")),
             ("constant.numeric.integer.decimal.rust", Some("number")),
             ("constant.language.rust", Some("constant")),
+            ("constant.character.escape.rust", Some("string")),
             ("support.constant.rust", Some("constant")),
             (
                 "punctuation.definition.string.begin.rust",
@@ -495,6 +501,39 @@ mod tests {
                 "hint {hint:?} should highlight the comment too: {spans:?}"
             );
         }
+    }
+
+    #[test]
+    fn uppercase_language_name_hints_resolve() {
+        let highlighter = SyntectHighlighter::new();
+        // Bare language names (no extension) in any case.
+        let source = "pub fn f() {}\n";
+        for hint in ["RUST", "Rust", "rust"] {
+            let spans = highlighter.highlight(source, Some(hint));
+            let pub_span =
+                find_style(&spans, "pub").unwrap_or_else(|| panic!("hint {hint:?}: {spans:?}"));
+            assert_eq!(pub_span.style, "keyword", "hint {hint:?}");
+        }
+        let py = highlighter.highlight("# note\nx = 1\n", Some("PYTHON"));
+        assert!(
+            py.iter().any(|s| s.style == "comment"),
+            "PYTHON hint should highlight comments: {py:?}"
+        );
+    }
+
+    #[test]
+    fn escape_sequences_stay_string_style() {
+        let highlighter = SyntectHighlighter::new();
+        let source = "let s = \"a\\nb\\t\";\n";
+        let spans = highlighter.highlight(source, Some("rs"));
+        assert_partitions(source, &spans);
+        let string = spans
+            .iter()
+            .find(|s| s.text.contains("\\n"))
+            .unwrap_or_else(|| panic!("escape span in {spans:?}"));
+        assert_eq!(string.style, "string", "{spans:?}");
+        // Every emitted style name is a documented contract name.
+        assert!(spans.iter().all(|s| style::is_known(&s.style)), "{spans:?}");
     }
 
     #[test]

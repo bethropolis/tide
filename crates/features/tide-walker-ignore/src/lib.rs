@@ -15,7 +15,7 @@
 use std::fs;
 use std::path::Path;
 
-use tide_walker_api::{WalkEntry, WalkError, WalkOptions, WalkSort, Walker};
+use tide_walker_api::{FileKind, WalkEntry, WalkError, WalkOptions, WalkSort, Walker};
 
 /// A [`Walker`] backed by the `ignore` crate.
 #[derive(Debug, Default, Clone, Copy)]
@@ -38,10 +38,19 @@ fn map_ignore_error(root: &Path, err: ignore::Error) -> WalkError {
     let message = err.to_string();
     match err.into_io_error() {
         Some(io_err) => WalkError::from_io(path, io_err),
-        None => WalkError::Other {
-            path: Some(path),
-            message,
-        },
+        None => WalkError::Other { path, message },
+    }
+}
+
+fn kind_of(file_type: fs::FileType) -> FileKind {
+    if file_type.is_dir() {
+        FileKind::Directory
+    } else if file_type.is_file() {
+        FileKind::File
+    } else if file_type.is_symlink() {
+        FileKind::Symlink
+    } else {
+        FileKind::Other
     }
 }
 
@@ -55,11 +64,15 @@ impl Walker for IgnoreWalker {
             return Ok(Vec::new());
         }
         if !root_metadata.is_dir() {
-            // Single-file root: yield it as the only entry (depth 0).
+            // Single-file root: yield it as the only entry (depth 0),
+            // unless a zero max_depth excludes depth 0 itself.
+            if options.max_depth == Some(0) {
+                return Ok(Vec::new());
+            }
             return Ok(vec![WalkEntry {
                 path: root.to_path_buf(),
                 depth: 0,
-                is_dir: false,
+                kind: kind_of(root_metadata.file_type()),
             }]);
         }
 
@@ -98,11 +111,11 @@ impl Walker for IgnoreWalker {
             if depth == 0 {
                 continue; // the root itself is never yielded
             }
-            let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
+            let kind = entry.file_type().map_or(FileKind::Other, kind_of);
             entries.push(WalkEntry {
                 path: entry.into_path(),
                 depth,
-                is_dir,
+                kind,
             });
             if let Some(max) = options.max_entries
                 && entries.len() >= max
@@ -209,7 +222,7 @@ mod tests {
             }
             if e.path.ends_with("main.rs") {
                 assert_eq!(e.depth, 2);
-                assert!(!e.is_dir);
+                assert!(!e.is_dir());
             }
         }
     }
@@ -234,22 +247,22 @@ mod tests {
         let dir = fixture("limits");
 
         let shallow = walker
-            .walk(&dir.path, &WalkOptions::default().with_max_depth(Some(1)))
+            .walk(&dir.path, &WalkOptions::default().with_max_depth(1))
             .expect("walk shallow");
         assert_eq!(rel_paths(&dir.path, &shallow), vec!["keep.txt", "src"]);
 
         let none = walker
-            .walk(&dir.path, &WalkOptions::default().with_max_depth(Some(0)))
+            .walk(&dir.path, &WalkOptions::default().with_max_depth(0))
             .expect("walk depth 0");
         assert!(none.is_empty());
 
         let limited = walker
-            .walk(&dir.path, &WalkOptions::default().with_max_entries(Some(2)))
+            .walk(&dir.path, &WalkOptions::default().with_max_entries(2))
             .expect("walk limited");
         assert_eq!(limited.len(), 2);
 
         let zero = walker
-            .walk(&dir.path, &WalkOptions::default().with_max_entries(Some(0)))
+            .walk(&dir.path, &WalkOptions::default().with_max_entries(0))
             .expect("walk zero");
         assert!(zero.is_empty());
     }
@@ -334,6 +347,15 @@ mod tests {
             !descended_via_link,
             "must not descend through link: {no_follow:?}"
         );
+        // The link itself is reported as a symlink, not as a file.
+        let link = no_follow
+            .iter()
+            .find(|e| e.path.file_name().is_some_and(|n| n == "link"))
+            .expect("link entry");
+        assert!(
+            link.is_symlink() && !link.is_file() && !link.is_dir(),
+            "{link:?}"
+        );
 
         let follow = walker
             .walk(&dir.path, &WalkOptions::default().with_follow_links(true))
@@ -352,7 +374,7 @@ mod tests {
         let err = walker
             .walk(&missing, &WalkOptions::default())
             .expect_err("must fail");
-        assert!(matches!(err, WalkError::RootNotFound { .. }), "got {err:?}");
+        assert!(matches!(err, WalkError::NotFound { .. }), "got {err:?}");
     }
 
     #[test]
@@ -380,9 +402,9 @@ mod tests {
                 .to_string_lossy()
                 .replace('\\', "/");
             match rel.as_str() {
-                "src" => assert!(entry.is_dir && entry.depth == 1, "{rel}"),
-                "src/main.rs" => assert!(!entry.is_dir && entry.depth == 2, "{rel}"),
-                "keep.txt" => assert!(!entry.is_dir && entry.depth == 1, "{rel}"),
+                "src" => assert!(entry.is_dir() && entry.depth == 1, "{rel}"),
+                "src/main.rs" => assert!(!entry.is_dir() && entry.depth == 2, "{rel}"),
+                "keep.txt" => assert!(!entry.is_dir() && entry.depth == 1, "{rel}"),
                 other => panic!("unexpected entry {other}"),
             }
         }
@@ -398,7 +420,7 @@ mod tests {
                     &dir.path,
                     &WalkOptions::default()
                         .with_sort(WalkSort::PathDescending)
-                        .with_max_entries(Some(max)),
+                        .with_max_entries(max),
                 )
                 .expect("walk desc limited")
         };
@@ -440,11 +462,16 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].path, file);
         assert_eq!(entries[0].depth, 0);
-        assert!(!entries[0].is_dir);
+        assert!(!entries[0].is_dir());
         assert!(entries[0].is_file());
+        // max_depth = 0 excludes even the depth-0 file root.
+        let shallow = walker
+            .walk(&file, &WalkOptions::default().with_max_depth(0))
+            .expect("walk depth0 file");
+        assert!(shallow.is_empty(), "{shallow:?}");
         // max_entries = 0 still yields nothing, even for a file root.
         let none = walker
-            .walk(&file, &WalkOptions::default().with_max_entries(Some(0)))
+            .walk(&file, &WalkOptions::default().with_max_entries(0))
             .expect("walk zero");
         assert!(none.is_empty());
     }
