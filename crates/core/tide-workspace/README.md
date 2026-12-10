@@ -1,3 +1,8 @@
 # tide-workspace
 
-Scaffold for this Tide subsystem. See root `AGENTS.md` and `docs/architecture/`.
+Multi-root workspace model: a pure value type holding an
+insertion-ordered, de-duplicated list of root paths. No filesystem
+access in the model — dedup uses lexical `Path` equality, so symlinks
+or `..` segments are *not* resolved. The `store` module persists a
+snapshot as `workspace.toml`, but the app does not currently load or
+save it (no multi-root concept in the running editor yet).

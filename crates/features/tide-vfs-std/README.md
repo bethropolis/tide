@@ -1,3 +1,5 @@
 # tide-vfs-std
 
-Scaffold for this Tide subsystem. See root `AGENTS.md` and `docs/architecture/`.
+`std::fs`-backed `VirtualFileSystem` (`StdFileSystem`). Provider
+(`std::fs`) types and errors stay inside this crate; callers only see
+the `tide-vfs-api` contract.
