@@ -1,0 +1,307 @@
+//! Overlay data plus the *single* geometry/windowing implementation
+//! shared by the Ratatui renderer (drawing) and `tide-app`
+//! hit-testing (clicks). Formerly both sides re-derived sidebar width
+//! and palette-box placement with hand-copied formulas that had to be
+//! kept in sync by comment — and a pinned 40x10 test.
+
+/// Fuzzy-palette overlay state, as plain strings for the renderer.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PaletteData {
+    /// Current query text typed by the user.
+    pub query: String,
+    /// Candidate labels, best match first.
+    pub items: Vec<String>,
+    /// Index of the currently selected item.
+    pub selected: usize,
+    /// Index of the first visible item. Renderers must run it through
+    /// [`PaletteData::visible_window`] (which clamps and guarantees
+    /// the selection is shown) rather than slicing raw.
+    pub scroll_offset: usize,
+}
+
+impl PaletteData {
+    /// The `(start, end)` window of `items` to draw for `capacity`
+    /// visible rows. See [`visible_window`].
+    #[must_use]
+    pub fn visible_window(&self, capacity: usize) -> (usize, usize) {
+        visible_window(
+            self.items.len(),
+            self.selected,
+            self.scroll_offset,
+            capacity,
+        )
+    }
+
+    /// `selected` clamped into the item list (`0` when empty). The
+    /// renderer uses this for highlighting so an out-of-range
+    /// selection still highlights the item the window actually shows.
+    #[must_use]
+    pub fn clamped_selected(&self) -> usize {
+        self.selected.min(self.items.len().saturating_sub(1))
+    }
+}
+
+/// Transient UI overlays drawn on top of (or beside) the document body.
+///
+/// An empty `sidebar` means no sidebar is shown. `palette` is `Some`
+/// while the fuzzy file palette is open.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OverlayData {
+    /// Sidebar lines (already indented/formatted by the application).
+    pub sidebar: Vec<String>,
+    /// Index of the selected sidebar row.
+    pub sidebar_selected: usize,
+    /// Fuzzy palette, when open.
+    pub palette: Option<PaletteData>,
+}
+
+/// Computes the visible `(start, end)` slice of a list of
+/// `item_count` rows for `capacity` visible rows, keeping `selected`
+/// inside the window.
+///
+/// `scroll_offset` is clamped so the window never starts past the
+/// last full window, then adjusted so `selected` lies inside it.
+/// `capacity` is clamped to at least 1; an empty list yields `(0, 0)`.
+/// (Renamed from `palette_window`: the same rule now also windows the
+/// sidebar, which previously drew only its first rows and could hide
+/// the selected entry below the fold.)
+#[must_use]
+pub fn visible_window(
+    item_count: usize,
+    selected: usize,
+    scroll_offset: usize,
+    capacity: usize,
+) -> (usize, usize) {
+    if item_count == 0 {
+        return (0, 0);
+    }
+    let capacity = capacity.max(1);
+    let selected = selected.min(item_count - 1);
+    let last_start = item_count.saturating_sub(capacity);
+    let mut start = scroll_offset.min(last_start);
+    if selected < start {
+        start = selected;
+    } else if selected >= start + capacity {
+        start = selected + 1 - capacity;
+    }
+    let end = (start + capacity).min(item_count);
+    (start, end)
+}
+
+/// Width in cells of the explorer sidebar column: a third of the
+/// terminal width, clamped to `1..=28`, and never the whole width —
+/// except that a 1-cell terminal gets **no** sidebar (formerly it got
+/// a 1-cell sidebar and a 0-cell body). `0` when `visible` is false.
+#[must_use]
+pub const fn sidebar_width(terminal_width: usize, visible: bool) -> usize {
+    if !visible || terminal_width <= 1 {
+        return 0;
+    }
+    let third = terminal_width / 3;
+    let wanted = if third < 1 {
+        1
+    } else if third > 28 {
+        28
+    } else {
+        third
+    };
+    let max = terminal_width - 1;
+    if wanted < max { wanted } else { max }
+}
+
+/// Placement of the centred fuzzy-palette box, in terminal cells
+/// relative to the frame origin (the app adds nothing: its stored
+/// width/height are full-frame cells, and `y` is relative to the body,
+/// which starts at the frame top).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PaletteBox {
+    /// Left column.
+    pub x: usize,
+    /// Top row (relative to body top).
+    pub y: usize,
+    /// Box width in cells.
+    pub width: usize,
+    /// Box height in cells.
+    pub height: usize,
+}
+
+impl PaletteBox {
+    /// Whether the box can afford a border (top+bottom) around the
+    /// prompt row. Below 3 rows the renderer draws borderless; the
+    /// app's hit-test must use [`PaletteBox::first_item_row`] rather
+    /// than assuming border+prompt offsets.
+    #[must_use]
+    pub const fn bordered(&self) -> bool {
+        self.height >= 3 && self.width >= 2
+    }
+
+    /// Number of item rows that fit: inside the borders, below the
+    /// prompt line (borderless: every row after the prompt).
+    #[must_use]
+    pub const fn capacity(&self) -> usize {
+        if self.bordered() {
+            self.height.saturating_sub(3)
+        } else {
+            self.height.saturating_sub(1)
+        }
+    }
+
+    /// Row of the first visible item (border row + prompt row offset).
+    #[must_use]
+    pub const fn first_item_row(&self) -> usize {
+        self.y + if self.bordered() { 2 } else { 1 }
+    }
+
+    /// Whether `column` is within the box (any row).
+    #[must_use]
+    pub const fn contains_column(&self, column: usize) -> bool {
+        column >= self.x && column < self.x + self.width
+    }
+}
+
+/// Palette box for a frame of `terminal_width` × `body_height` cells
+/// (body excludes the status row) holding `item_count` candidates:
+/// ~60% of the width, height grown from ~40% of the body to fit
+/// prompt + items + borders, capped at the body.
+///
+/// Formula-identical to the former renderer/app copies at normal
+/// sizes (40x10 frame, 3 items → 24x6 at (8,1)); degenerate sizes
+/// clamp to the frame instead of producing a 1-cell box in a 0-cell
+/// frame.
+#[must_use]
+pub fn palette_box(terminal_width: usize, body_height: usize, item_count: usize) -> PaletteBox {
+    if terminal_width == 0 || body_height == 0 {
+        return PaletteBox {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        };
+    }
+    let width = ((terminal_width * 60) / 100).max(1).min(terminal_width);
+    let needed = item_count.saturating_add(3);
+    let height = ((body_height * 40) / 100)
+        .max(needed)
+        .max(1)
+        .min(body_height);
+    PaletteBox {
+        x: terminal_width.saturating_sub(width) / 2,
+        y: body_height.saturating_sub(height) / 2,
+        width,
+        height,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn palette(items: usize, selected: usize, scroll_offset: usize) -> PaletteData {
+        PaletteData {
+            query: String::new(),
+            items: (0..items).map(|i| i.to_string()).collect(),
+            selected,
+            scroll_offset,
+        }
+    }
+
+    #[test]
+    fn visible_window_keeps_selected_visible() {
+        assert_eq!(palette(3, 2, 0).visible_window(6), (0, 3));
+        assert_eq!(palette(10, 9, 0).visible_window(4), (6, 10));
+        assert_eq!(palette(10, 1, 6).visible_window(4), (1, 5));
+        assert_eq!(palette(10, 5, 4).visible_window(4), (4, 8));
+        assert_eq!(palette(10, 9, 99).visible_window(4), (6, 10));
+        assert_eq!(palette(10, 99, 0).visible_window(4), (6, 10));
+        assert_eq!(palette(3, 2, 0).visible_window(0), (2, 3));
+        assert_eq!(palette(0, 0, 5).visible_window(4), (0, 0));
+        assert_eq!(palette(10, 99, 0).clamped_selected(), 9);
+        assert_eq!(palette(0, 5, 0).clamped_selected(), 0);
+        // The sidebar uses the same rule with offset 0: a selection
+        // below the fold slides the window down to it (the old
+        // renderer just drew the first rows and hid the selection).
+        assert_eq!(visible_window(20, 15, 0, 4), (12, 16));
+    }
+
+    #[test]
+    fn visible_window_property_selected_always_visible_and_bounded() {
+        for item_count in 0_usize..=12 {
+            for selected in 0_usize..=(item_count + 2) {
+                for scroll_offset in 0_usize..=(item_count + 2) {
+                    for capacity in 0_usize..=5 {
+                        let (start, end) =
+                            visible_window(item_count, selected, scroll_offset, capacity);
+                        assert!(
+                            start <= end && end <= item_count,
+                            "n={item_count} sel={selected} off={scroll_offset} cap={capacity} -> ({start},{end})"
+                        );
+                        if item_count == 0 {
+                            assert_eq!((start, end), (0, 0));
+                            continue;
+                        }
+                        let clamped = selected.min(item_count - 1);
+                        assert!(
+                            start <= clamped && clamped < end,
+                            "selected {clamped} outside ({start},{end})"
+                        );
+                        assert_eq!(end - start, capacity.max(1).min(item_count));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sidebar_width_clamps_and_never_takes_whole_terminal() {
+        assert_eq!(sidebar_width(80, true), 26); // 80/3
+        assert_eq!(sidebar_width(90, true), 28); // capped
+        assert_eq!(sidebar_width(3, true), 1);
+        assert_eq!(sidebar_width(2, true), 1);
+        // The fix: a 1-cell terminal has no sidebar and a 1-cell body
+        // (was: 1-cell sidebar, 0-cell body).
+        assert_eq!(sidebar_width(1, true), 0);
+        assert_eq!(sidebar_width(0, true), 0);
+        assert_eq!(sidebar_width(80, false), 0);
+        for w in 0_usize..=200 {
+            assert!(sidebar_width(w, true) < w.max(1) || w == 0, "w={w}");
+        }
+    }
+
+    #[test]
+    fn palette_box_matches_the_pinned_40x10_geometry() {
+        // Frame 40x10 => body 9; 3 items => 24x6 at (8,1): border row
+        // 1, prompt row 2, items rows 3..=5, bottom border row 6.
+        let b = palette_box(40, 9, 3);
+        assert_eq!((b.x, b.y, b.width, b.height), (8, 1, 24, 6));
+        assert!(b.bordered());
+        assert_eq!(b.capacity(), 3);
+        assert_eq!(b.first_item_row(), 3);
+        assert!(b.contains_column(8) && !b.contains_column(7) && !b.contains_column(32));
+    }
+
+    #[test]
+    fn palette_box_at_extremes_is_bounded_and_border_honest() {
+        for (w, h) in [(0, 0), (1, 1), (1, 5), (3, 2), (4, 3), (10, 1), (10, 2)] {
+            let b = palette_box(w, h, 5);
+            assert!(b.width <= w && b.height <= h, "{w}x{h}: {b:?}");
+            assert!(b.x + b.width <= w.max(b.x), "{w}x{h}: {b:?}");
+            assert!(b.y + b.height <= h.max(b.y), "{w}x{h}: {b:?}");
+            assert_eq!(b.bordered(), b.height >= 3 && b.width >= 2);
+            if b.bordered() {
+                assert_eq!(b.capacity(), b.height - 3);
+                assert_eq!(b.first_item_row(), b.y + 2);
+            } else {
+                assert_eq!(b.first_item_row(), b.y + 1);
+            }
+        }
+        let zero = palette_box(0, 0, 0);
+        assert_eq!((zero.width, zero.height, zero.capacity()), (0, 0, 0));
+        // Short body: box fills the body and is borderless, capacity
+        // is rows-after-prompt.
+        let tiny = palette_box(10, 2, 5);
+        assert_eq!(
+            (tiny.height, tiny.capacity(), tiny.bordered()),
+            (2, 1, false)
+        );
+    }
+}

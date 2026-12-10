@@ -11,5 +11,9 @@ path = "src/lib.rs"
 
 [dependencies]
 
+[dev-dependencies]
+# Parity test only: theme syntax keys must cover this vocabulary.
+tide_syntax_api = { workspace = true }
+
 [lints]
 workspace = true
