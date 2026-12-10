@@ -790,4 +790,124 @@ mod tests {
         );
         assert!(host.authorize(&manifest).is_err());
     }
+
+    #[test]
+    fn unregister_then_dispatch_fails_and_reregister_succeeds() {
+        let mut host = PluginHost::new();
+        host.grant(&plugin_id(), Capability::ReadBuffer);
+        let manifest = manifest_with(&[Capability::ReadBuffer]);
+        host.register(manifest.clone(), contributions())
+            .expect("register");
+        assert!(
+            host.dispatch_command(&plugin_id(), "wordcount.count")
+                .is_ok()
+        );
+
+        assert!(host.unregister(&plugin_id()));
+        assert!(!host.is_registered(&plugin_id()));
+        assert!(host.registered_plugin(&plugin_id()).is_none());
+        // Dispatch and event checks both report the plugin as gone,
+        // even for a command id that existed before unregistering.
+        assert_eq!(
+            host.dispatch_command(&plugin_id(), "wordcount.count"),
+            Err(CapabilityError::PluginNotRegistered {
+                plugin: plugin_id()
+            })
+        );
+        assert_eq!(
+            host.check_event_subscription(&plugin_id(), tide_plugin_api::EventKind::BufferSaved),
+            Err(CapabilityError::PluginNotRegistered {
+                plugin: plugin_id()
+            })
+        );
+        assert!(
+            host.subscribers(tide_plugin_api::EventKind::BufferSaved)
+                .is_empty()
+        );
+
+        // unregister leaves grants untouched, so re-registering the
+        // same manifest succeeds without re-granting.
+        assert!(host.is_granted(&plugin_id(), Capability::ReadBuffer));
+        host.register(manifest, contributions())
+            .expect("re-register after unregister");
+        assert!(host.is_registered(&plugin_id()));
+        let command = host
+            .dispatch_command(&plugin_id(), "wordcount.count")
+            .expect("dispatch after re-register");
+        assert_eq!(command.title, "Count Words");
+        assert_eq!(
+            host.check_event_subscription(&plugin_id(), tide_plugin_api::EventKind::BufferSaved),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn duplicate_registration_keeps_the_original_contribution() {
+        let mut host = PluginHost::new();
+        host.grant(&plugin_id(), Capability::ReadBuffer);
+        let manifest = manifest_with(&[Capability::ReadBuffer]);
+        host.register(manifest.clone(), contributions())
+            .expect("register original");
+
+        // A second registration under the same id, with a retitled
+        // command, is refused and must not replace the original.
+        let mut replacement = contributions();
+        replacement.commands[0].title = "Replaced!".to_owned();
+        replacement.commands[1].title = "Replaced Ping".to_owned();
+        assert_eq!(
+            host.register(manifest, replacement),
+            Err(CapabilityError::AlreadyRegistered {
+                plugin: plugin_id()
+            })
+        );
+        let command = host
+            .dispatch_command(&plugin_id(), "wordcount.count")
+            .expect("original still dispatchable");
+        assert_eq!(command.title, "Count Words");
+        let ping = host
+            .dispatch_command(&plugin_id(), "wordcount.ping")
+            .expect("original ping still dispatchable");
+        assert_eq!(ping.title, "Ping");
+        assert_eq!(
+            host.registered_plugin(&plugin_id())
+                .expect("registered")
+                .manifest()
+                .id(),
+            &plugin_id()
+        );
+    }
+
+    #[test]
+    fn dispatch_after_revoke_all_denies_capability_commands_only() {
+        let mut host = PluginHost::new();
+        host.grant(&plugin_id(), Capability::ReadBuffer);
+        let manifest = manifest_with(&[Capability::ReadBuffer]);
+        host.register(manifest, contributions()).expect("register");
+        assert!(host.revoke_all(&plugin_id()));
+        assert!(!host.revoke_all(&plugin_id()));
+        // Capability-requiring command is denied at dispatch time...
+        assert_eq!(
+            host.dispatch_command(&plugin_id(), "wordcount.count"),
+            Err(CapabilityError::CapabilityNotGranted {
+                plugin: plugin_id(),
+                capability: Capability::ReadBuffer,
+            })
+        );
+        // ...while the capability-free command still dispatches, and
+        // event subscription checks are unaffected by grants.
+        assert!(
+            host.dispatch_command(&plugin_id(), "wordcount.ping")
+                .is_ok()
+        );
+        assert_eq!(
+            host.check_event_subscription(&plugin_id(), tide_plugin_api::EventKind::BufferSaved),
+            Ok(())
+        );
+        // Re-granting restores dispatch without re-registration.
+        host.grant(&plugin_id(), Capability::ReadBuffer);
+        assert!(
+            host.dispatch_command(&plugin_id(), "wordcount.count")
+                .is_ok()
+        );
+    }
 }

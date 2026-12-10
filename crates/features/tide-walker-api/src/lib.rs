@@ -268,4 +268,50 @@ mod tests {
         };
         assert_eq!(other.path(), None);
     }
+
+    #[test]
+    fn non_not_found_io_and_other_error_paths() {
+        let err = WalkError::from_io(
+            "/r/denied",
+            io::Error::new(io::ErrorKind::PermissionDenied, "denied"),
+        );
+        assert!(matches!(err, WalkError::Io { .. }), "{err:?}");
+        assert_eq!(err.path(), Some(Path::new("/r/denied")));
+        assert!(err.to_string().contains("denied"), "{err}");
+
+        let with_path = WalkError::Other {
+            path: Some(PathBuf::from("/r/loop")),
+            message: "loop".to_string(),
+        };
+        assert_eq!(with_path.path(), Some(Path::new("/r/loop")));
+    }
+
+    #[test]
+    fn walk_entry_helpers_cover_directories_and_root_paths() {
+        let dir = WalkEntry {
+            path: PathBuf::from("/r/src"),
+            depth: 1,
+            is_dir: true,
+        };
+        assert!(!dir.is_file());
+        assert_eq!(dir.name().and_then(|n| n.to_str()), Some("src"));
+
+        // A root path has no file name.
+        let root = WalkEntry {
+            path: PathBuf::from("/"),
+            depth: 0,
+            is_dir: true,
+        };
+        assert_eq!(root.name(), None);
+        assert!(!root.is_file());
+    }
+
+    #[test]
+    fn walk_sort_default_is_ascending() {
+        assert_eq!(WalkSort::default(), WalkSort::PathAscending);
+        assert_eq!(
+            WalkOptions::new().with_sort(WalkSort::None).sort,
+            WalkSort::None
+        );
+    }
 }

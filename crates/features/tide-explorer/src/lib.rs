@@ -649,4 +649,129 @@ mod tests {
         assert_eq!(tree.node_count(), 0);
         assert!(tree.flatten().is_empty());
     }
+
+    fn deep_tree() -> (PathBuf, ExplorerTree) {
+        let root = p("/root");
+        let tree = ExplorerTree::build(
+            root.clone(),
+            [
+                (root.join("a/b/c/deep.txt"), false),
+                (root.join("a/b/mid.txt"), false),
+                (root.join("a/top.txt"), false),
+                (root.join("other.txt"), false),
+            ],
+        );
+        (root, tree)
+    }
+
+    fn visible_names(tree: &ExplorerTree, state: &ExpansionState) -> Vec<String> {
+        tree.flatten_visible(state)
+            .iter()
+            .map(|e| e.path.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn deep_expand_to_path_reveals_only_that_branch() {
+        let (root, tree) = deep_tree();
+        let deep = root.join("a/b/c/deep.txt");
+        let mut state = ExpansionState::new();
+
+        state.expand_to_path(&deep);
+        // Every ancestor directory is expanded, but the file itself and
+        // unrelated branches are not.
+        assert!(state.is_expanded(&root.join("a")));
+        assert!(state.is_expanded(&root.join("a/b")));
+        assert!(state.is_expanded(&root.join("a/b/c")));
+        assert!(!state.is_expanded(&deep));
+        assert!(!state.is_expanded(&root.join("other.txt")));
+
+        let visible = visible_names(&tree, &state);
+        assert!(
+            visible.contains(&deep.to_string_lossy().into_owned()),
+            "deep file must be visible: {visible:?}"
+        );
+        // Ancestors are visible; nothing outside the a/ branch appears
+        // below the top level.
+        assert!(visible.contains(&root.join("a/b/mid.txt").to_string_lossy().into_owned()));
+        assert!(visible.contains(&root.join("other.txt").to_string_lossy().into_owned()));
+        let at_depth_deeper_than_1 = |path: &str| {
+            PathBuf::from(path)
+                .strip_prefix(&root)
+                .expect("under root")
+                .components()
+                .count()
+                > 1
+        };
+        assert!(
+            visible.iter().all(|v| !at_depth_deeper_than_1(v)
+                || v.starts_with(&root.join("a").to_string_lossy().into_owned())),
+            "{visible:?}"
+        );
+    }
+
+    #[test]
+    fn deep_flatten_visible_respects_collapsed_subtree() {
+        let (root, tree) = deep_tree();
+        let mut state = ExpansionState::new();
+
+        // Expanding only the first level reveals a/'s direct children,
+        // but the collapsed a/b subtree stays hidden.
+        state.expand(root.join("a"));
+        let visible = visible_names(&tree, &state);
+        assert!(visible.contains(&root.join("a/b").to_string_lossy().into_owned()));
+        assert!(visible.contains(&root.join("a/top.txt").to_string_lossy().into_owned()));
+        assert!(!visible.contains(&root.join("a/b/c/deep.txt").to_string_lossy().into_owned()));
+        assert!(!visible.contains(&root.join("a/b/mid.txt").to_string_lossy().into_owned()));
+
+        // Opening a/b but not a/b/c reveals mid.txt, still not deep.txt.
+        state.expand(root.join("a/b"));
+        let visible = visible_names(&tree, &state);
+        assert!(visible.contains(&root.join("a/b/mid.txt").to_string_lossy().into_owned()));
+        assert!(!visible.contains(&root.join("a/b/c/deep.txt").to_string_lossy().into_owned()));
+
+        // Collapsing a/b again hides its whole subtree even though a
+        // remains expanded.
+        assert!(state.collapse(&root.join("a/b")));
+        let visible = visible_names(&tree, &state);
+        assert!(!visible.contains(&root.join("a/b/mid.txt").to_string_lossy().into_owned()));
+
+        // expand_all then collapse_all round-trips on the deep tree.
+        state.expand_all(&tree);
+        assert_eq!(tree.flatten_visible(&state).len(), tree.node_count());
+        state.collapse_all();
+        assert!(state.is_empty());
+        let visible = visible_names(&tree, &state);
+        assert_eq!(visible.len(), tree.roots().len(), "{visible:?}");
+    }
+
+    #[test]
+    fn deep_find_filter_and_missing_paths() {
+        let (root, tree) = deep_tree();
+        let deep = root.join("a/b/c/deep.txt");
+
+        // find() reaches implicit deep directories and files.
+        let node = tree.find(&deep).expect("find deep file");
+        assert_eq!(node.depth, 4);
+        assert!(node.is_leaf());
+        let dir = tree.find(&root.join("a/b/c")).expect("find deep dir");
+        assert!(dir.is_dir);
+        assert_eq!(dir.children.len(), 1);
+        // The root itself is not a node, and paths outside the tree miss.
+        assert!(tree.find(&root).is_none());
+        assert!(tree.find(&p("/elsewhere/deep.txt")).is_none());
+        assert!(tree.find(&root.join("a/b/c/deep.txt/extra")).is_none());
+        assert!(tree.find(&root.join("a/missing.txt")).is_none());
+
+        // Filtering to the deep file retains the whole ancestor chain
+        // (and nothing else).
+        let filtered = tree.filter_by_name("deep");
+        assert_eq!(filtered.node_count(), 4, "{filtered:?}");
+        assert!(filtered.find(&deep).is_some());
+        assert!(filtered.find(&root.join("a/top.txt")).is_none());
+        assert!(filtered.find(&root.join("a/b/mid.txt")).is_none());
+        assert!(filtered.find(&root.join("other.txt")).is_none());
+        // Ancestor depths are preserved in the filtered tree.
+        assert_eq!(filtered.find(&root.join("a/b")).expect("a/b").depth, 2);
+    }
 }

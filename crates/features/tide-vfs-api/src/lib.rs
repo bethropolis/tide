@@ -351,4 +351,59 @@ mod tests {
         };
         assert!(m.is_dir() && !m.is_file() && !m.is_symlink());
     }
+
+    #[test]
+    fn kind_helpers_cover_every_variant() {
+        for (kind, is_file, is_dir, is_symlink) in [
+            (FileKind::File, true, false, false),
+            (FileKind::Directory, false, true, false),
+            (FileKind::Symlink, false, false, true),
+            (FileKind::Other, false, false, false),
+        ] {
+            let entry = DirEntry {
+                path: PathBuf::from("/a/x"),
+                name: "x".into(),
+                kind,
+            };
+            assert_eq!(entry.is_file(), is_file, "{kind:?}");
+            assert_eq!(entry.is_dir(), is_dir, "{kind:?}");
+            assert_eq!(entry.is_symlink(), is_symlink, "{kind:?}");
+
+            let meta = Metadata {
+                path: PathBuf::from("/a/x"),
+                kind,
+                len: 7,
+            };
+            assert_eq!(meta.is_file(), is_file, "{kind:?}");
+            assert_eq!(meta.is_dir(), is_dir, "{kind:?}");
+            assert_eq!(meta.is_symlink(), is_symlink, "{kind:?}");
+            assert_eq!(meta.len, 7);
+        }
+    }
+
+    #[test]
+    fn error_path_covers_io_and_invalid_utf8_variants() {
+        let io_err = VfsError::Io {
+            path: PathBuf::from("/a/io"),
+            source: io::Error::new(io::ErrorKind::PermissionDenied, "nope"),
+        };
+        assert_eq!(io_err.path(), Path::new("/a/io"));
+        assert!(io_err.to_string().contains("nope"), "{io_err}");
+
+        let source = String::from_utf8(vec![0xff]).expect_err("invalid utf8");
+        let utf8_err = VfsError::InvalidUtf8 {
+            path: PathBuf::from("/a/bad"),
+            source,
+        };
+        assert_eq!(utf8_err.path(), Path::new("/a/bad"));
+        assert!(utf8_err.to_string().contains("/a/bad"), "{utf8_err}");
+
+        // from_io also accepts an owned PathBuf path.
+        let owned = VfsError::from_io(
+            PathBuf::from("/a/owned"),
+            io::Error::new(io::ErrorKind::NotFound, "gone"),
+        );
+        assert_eq!(owned.path(), Path::new("/a/owned"));
+        assert!(matches!(owned, VfsError::NotFound { .. }));
+    }
 }

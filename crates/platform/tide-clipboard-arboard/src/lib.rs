@@ -87,6 +87,14 @@ mod tests {
             }),
             ClipboardError::Failed(_)
         ));
+        assert!(matches!(
+            map_error(arboard::Error::ConversionFailure),
+            ClipboardError::Failed(_)
+        ));
+        // Taxonomy helpers agree with the mapping for each category.
+        assert!(map_error(arboard::Error::ClipboardNotSupported).is_unavailable());
+        assert!(map_error(arboard::Error::ContentNotAvailable).is_content_not_available());
+        assert!(map_error(arboard::Error::ClipboardOccupied).is_failed());
     }
 
     #[test]
@@ -108,6 +116,52 @@ mod tests {
                 probe.is_ok(),
                 new.is_ok()
             ),
+        }
+    }
+
+    #[test]
+    fn probe_is_available_and_instance_availability_agree() {
+        // Direct agreement, headless-safe: is_available() must be
+        // exactly probe().is_ok(), and repeated probes must be
+        // category-stable within this process.
+        assert_eq!(
+            ArboardClipboard::is_available(),
+            ArboardClipboard::probe().is_ok()
+        );
+        let first = ArboardClipboard::probe();
+        let second = ArboardClipboard::probe();
+        match (&first, &second) {
+            (Ok(()), Ok(())) => {}
+            (Err(a), Err(b)) => assert_eq!(
+                std::mem::discriminant(a),
+                std::mem::discriminant(b),
+                "repeated probes disagree: {a:?} vs {b:?}"
+            ),
+            _ => panic!("repeated probes disagree on availability: {first:?} vs {second:?}"),
+        }
+
+        // When a backend instance exists, the trait-default
+        // is_available() must never report Ok(false): an existing
+        // backend either holds text, is empty (ContentNotAvailable ->
+        // Ok(true)), or errors (propagated). Headless hosts take the
+        // early-return branch and assert the error taxonomy instead.
+        match ArboardClipboard::new() {
+            Ok(mut clipboard) => {
+                assert_ne!(clipboard.is_available(), Ok(false));
+                if let Err(error) = clipboard.is_available() {
+                    // Any propagated error keeps its category; the
+                    // default maps ContentNotAvailable to Ok(true),
+                    // so an Err here is never that variant.
+                    assert!(error.is_unavailable() || error.is_failed(), "{error:?}");
+                }
+            }
+            Err(error) => {
+                assert!(!ArboardClipboard::is_available());
+                assert!(
+                    error.is_unavailable() || error.is_failed(),
+                    "headless construction error must be a backend-absence error: {error:?}"
+                );
+            }
         }
     }
 

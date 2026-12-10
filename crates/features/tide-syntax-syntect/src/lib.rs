@@ -469,4 +469,70 @@ mod tests {
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].text, source);
     }
+
+    #[test]
+    fn padded_and_uppercase_path_hints_resolve_to_rust() {
+        let highlighter = SyntectHighlighter::new();
+        let source = "// c\npub fn f() {}\n";
+        // Hints beyond the plain forms covered above: surrounding
+        // whitespace, a single dot, an uppercase bare extension, and
+        // an uppercase extension on a full path.
+        for hint in [
+            "  .rs  ",
+            " .rs",
+            "RS",
+            "src/MAIN.RS",
+            "src\\MAIN.RS",
+            ".RS",
+        ] {
+            let spans = highlighter.highlight(source, Some(hint));
+            assert_partitions(source, &spans);
+            let pub_span =
+                find_style(&spans, "pub").unwrap_or_else(|| panic!("hint {hint:?}: {spans:?}"));
+            assert_eq!(pub_span.style, "keyword", "hint {hint:?}");
+            assert!(
+                spans.iter().any(|s| s.style == "comment"),
+                "hint {hint:?} should highlight the comment too: {spans:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn dot_only_and_whitespace_hints_fall_back_to_plain() {
+        let highlighter = SyntectHighlighter::new();
+        let source = "pub fn main() {}\n";
+        for hint in [".", "..", "  ", " . ", ".no-such-ext-xyz"] {
+            let spans = highlighter.highlight(source, Some(hint));
+            assert_partitions(source, &spans);
+            assert!(
+                spans.iter().all(|s| s.style == "plain"),
+                "hint {hint:?}: {spans:?}"
+            );
+            assert_eq!(spans.len(), 1, "hint {hint:?}");
+        }
+    }
+
+    #[test]
+    fn string_and_comment_delimiters_do_not_cross_classify() {
+        let highlighter = SyntectHighlighter::new();
+        // The `//` inside the string is string content, and the quotes
+        // inside the trailing comment are comment content.
+        let source = "let a = \"// not a comment\"; // \"not a string\"\n";
+        let spans = highlighter.highlight(source, Some("rs"));
+        assert_partitions(source, &spans);
+
+        let string_span = spans
+            .iter()
+            .find(|s| s.text.contains("// not a comment"))
+            .unwrap_or_else(|| panic!("string span in {spans:?}"));
+        assert_eq!(string_span.style, "string", "{spans:?}");
+        assert_eq!(text_of(source, string_span), string_span.text);
+
+        let comment_span = spans
+            .iter()
+            .find(|s| s.text.contains("\"not a string\""))
+            .unwrap_or_else(|| panic!("comment span in {spans:?}"));
+        assert_eq!(comment_span.style, "comment", "{spans:?}");
+        assert!(comment_span.text.starts_with("//"), "{comment_span:?}");
+    }
 }

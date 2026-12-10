@@ -142,4 +142,41 @@ mod tests {
         assert_eq!(m.score, 42);
         assert_eq!(m.matched_indices, vec![0, 3]);
     }
+
+    #[test]
+    fn default_helpers_handle_oversized_limit_and_empty_inputs() {
+        let m = StubMatcher;
+        let items = ["alpha", "alphabet", "beta"];
+
+        // A limit larger than the match count returns every match.
+        let all = m.search_limited("alph", &items, 99);
+        assert_eq!(all.iter().map(|x| x.index).collect::<Vec<_>>(), vec![0, 1]);
+        // Limit 1 through the default helper is exactly best_match.
+        let one = m.search_limited("alph", &items, 1);
+        assert_eq!(one.len(), 1);
+        assert_eq!(m.best_match("alph", &items), one.into_iter().next());
+
+        // Empty inputs never panic and yield no matches.
+        assert!(m.search_owned("alph", &[]).is_empty());
+        assert!(m.search_owned("", &[]).is_empty());
+        assert!(m.best_match("alph", &[]).is_none());
+        assert!(m.search_limited("alph", &[], 5).is_empty());
+
+        // search_owned indices refer to positions in the owned slice,
+        // even when an earlier element does not match.
+        let owned = vec!["beta".to_string(), "alpha".to_string()];
+        let got = m.search_owned("alph", &owned);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].index, 1);
+        assert_eq!(owned[got[0].index], "alpha");
+    }
+
+    #[test]
+    fn is_unfiltered_requires_both_zero_score_and_no_indices() {
+        assert!(FuzzyMatch::new(3, 0, Vec::new()).is_unfiltered());
+        // A scored match with no indices is not the empty-query marker.
+        assert!(!FuzzyMatch::new(0, 1, Vec::new()).is_unfiltered());
+        // A zero score carrying matched indices is not either.
+        assert!(!FuzzyMatch::new(0, 0, vec![0]).is_unfiltered());
+    }
 }

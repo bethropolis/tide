@@ -273,4 +273,93 @@ mod tests {
         assert_eq!(order(&matcher.search("bet", &items)), vec![1]);
         assert_eq!(order(&matcher.search("alp", &items)), vec![0]);
     }
+
+    #[test]
+    fn search_paths_indices_map_to_correct_paths_and_filter_non_matches() {
+        use std::path::PathBuf;
+        let matcher = NucleoFuzzyMatcher::new();
+        let paths = vec![
+            PathBuf::from("src/main.rs"),
+            PathBuf::from("docs/guide.md"),
+            PathBuf::from("src/lib.rs"),
+            PathBuf::from("README.md"),
+        ];
+        // Only one path matches; its index must name that path.
+        let got = matcher.search_paths("main", &paths);
+        assert_eq!(order(&got), vec![0], "{got:?}");
+        assert_eq!(paths[got[0].index], PathBuf::from("src/main.rs"));
+        // Matched indices are byte offsets into the lossy path string:
+        // every matched byte starts a char of "main" in "src/main.rs".
+        let label = paths[got[0].index].to_string_lossy().into_owned();
+        let hit: String = got[0]
+            .matched_indices
+            .iter()
+            .map(|&b| label[b..].chars().next().expect("char boundary"))
+            .collect();
+        assert_eq!(hit, "main", "{got:?}");
+
+        // A query matching two paths returns both indices, no others.
+        let got = matcher.search_paths("src", &paths);
+        let mut got_indices = order(&got);
+        got_indices.sort_unstable();
+        assert_eq!(got_indices, vec![0, 2], "{got:?}");
+        for m in &got {
+            assert!(
+                ["src/main.rs", "src/lib.rs"].contains(&paths[m.index].to_string_lossy().as_ref()),
+                "{m:?}"
+            );
+        }
+
+        // No path matches a nonsense query.
+        assert!(matcher.search_paths("qqqzzz", &paths).is_empty());
+        // An empty path list searches to nothing, even unfiltered.
+        let empty: Vec<PathBuf> = Vec::new();
+        assert!(matcher.search_paths("", &empty).is_empty());
+        assert!(matcher.search_paths("src", &empty).is_empty());
+    }
+
+    #[test]
+    fn search_owned_with_real_matcher_maps_indices() {
+        let matcher = NucleoFuzzyMatcher::new();
+        let owned = vec![
+            "alpha.txt".to_string(),
+            "beta.txt".to_string(),
+            "alphabet.md".to_string(),
+        ];
+        let got = matcher.search_owned("alpha", &owned);
+        let mut indices = order(&got);
+        indices.sort_unstable();
+        assert_eq!(indices, vec![0, 2], "{got:?}");
+        // The exact label beats the longer prefix match.
+        assert_eq!(got[0].index, 0, "{got:?}");
+        assert_eq!(owned[got[0].index], "alpha.txt");
+        // Empty owned list and non-matching query.
+        assert!(matcher.search_owned("alpha", &[]).is_empty());
+        assert!(matcher.search_owned("zzz", &owned).is_empty());
+        // Empty query over owned strings is unfiltered, in order.
+        let all = matcher.search_owned("", &owned);
+        assert_eq!(order(&all), vec![0, 1, 2]);
+        assert!(all.iter().all(FuzzyMatch::is_unfiltered));
+    }
+
+    #[test]
+    fn best_match_tie_breaks_by_shorter_then_earlier_via_real_matcher() {
+        let matcher = NucleoFuzzyMatcher::new();
+        // nucleo scores `foo` and `foobar` equally; the shorter item
+        // wins, and between the two identical `foo` items the earlier
+        // position wins.
+        let items = ["foobar", "foo", "foo"];
+        let best = matcher.best_match("foo", &items).expect("best");
+        assert_eq!(best.index, 1, "{best:?}");
+
+        // Limit helper composes: limited to 2 keeps that winning order.
+        let limited = matcher.search_limited("foo", &items, 2);
+        assert_eq!(order(&limited), vec![1, 2], "{limited:?}");
+        assert_eq!(
+            matcher.best_match("foo", &items[..1]).expect("only").index,
+            0
+        );
+        assert!(matcher.best_match("zzz", &items).is_none());
+        assert!(matcher.best_match("foo", &[]).is_none());
+    }
 }

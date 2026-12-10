@@ -367,4 +367,140 @@ mod tests {
         let err = WatchError::NotWatching(PathBuf::from("gone.md"));
         assert!(err.to_string().contains("gone.md"));
     }
+
+    #[test]
+    fn coalescer_passes_renames_through_untouched() {
+        let mut coalescer = EventCoalescer::new();
+        let ev = |kind, path: &str| WatchEvent::new(kind, vec![PathBuf::from(path)]);
+
+        coalescer.push(ev(WatchKind::Created, "a.md"));
+        // A multi-path rename is never folded into the pending
+        // single-path event for either endpoint.
+        coalescer.push(WatchEvent::new(
+            WatchKind::Renamed,
+            vec![PathBuf::from("a.md"), PathBuf::from("b.md")],
+        ));
+        // A later change to a.md folds into the first pending event
+        // only; the rename is untouched.
+        coalescer.push(ev(WatchKind::Changed, "a.md"));
+        // A single-path event explicitly kinded Renamed also passes
+        // through instead of rewriting the pending a.md event's kind
+        // through the create/remove cancellation or latest-wins fold.
+        coalescer.push(ev(WatchKind::Renamed, "a.md"));
+        // Identical renames are not deduplicated.
+        coalescer.push(WatchEvent::new(
+            WatchKind::Renamed,
+            vec![PathBuf::from("a.md"), PathBuf::from("b.md")],
+        ));
+        assert_eq!(coalescer.len(), 4);
+
+        assert_eq!(
+            coalescer.drain(),
+            vec![
+                ev(WatchKind::Changed, "a.md"),
+                WatchEvent::new(
+                    WatchKind::Renamed,
+                    vec![PathBuf::from("a.md"), PathBuf::from("b.md")]
+                ),
+                ev(WatchKind::Renamed, "a.md"),
+                WatchEvent::new(
+                    WatchKind::Renamed,
+                    vec![PathBuf::from("a.md"), PathBuf::from("b.md")]
+                ),
+            ]
+        );
+        assert!(coalescer.is_empty());
+    }
+
+    #[test]
+    fn coalescer_dedups_meta_events_by_kind_not_across_kinds() {
+        let mut coalescer = EventCoalescer::new();
+        let meta = |kind| WatchEvent::new(kind, vec![]);
+
+        coalescer.push(meta(WatchKind::Other));
+        coalescer.push(meta(WatchKind::Other)); // same kind: dropped
+        coalescer.push(meta(WatchKind::Changed)); // different kind: kept
+        coalescer.push(meta(WatchKind::Changed)); // dropped
+        coalescer.push(meta(WatchKind::Other)); // dropped (still pending)
+        assert_eq!(coalescer.len(), 2);
+        assert_eq!(
+            coalescer.drain(),
+            vec![meta(WatchKind::Other), meta(WatchKind::Changed)]
+        );
+
+        // After draining, the same meta event may be pushed again:
+        // dedup applies only among currently pending events.
+        coalescer.push(meta(WatchKind::Other));
+        assert_eq!(coalescer.len(), 1);
+
+        // clear() discards everything, including meta events.
+        coalescer.push(WatchEvent::new(
+            WatchKind::Created,
+            vec![PathBuf::from("x.md")],
+        ));
+        assert_eq!(coalescer.len(), 2);
+        coalescer.clear();
+        assert!(coalescer.is_empty());
+        assert_eq!(coalescer.len(), 0);
+        assert!(coalescer.drain().is_empty());
+
+        // Folding position is first-occurrence even after a cancel:
+        // create-then-remove of b.md frees its slot, others keep order.
+        let ev = |kind, path: &str| WatchEvent::new(kind, vec![PathBuf::from(path)]);
+        coalescer.push(ev(WatchKind::Changed, "a.md"));
+        coalescer.push(ev(WatchKind::Created, "b.md"));
+        coalescer.push(ev(WatchKind::Changed, "c.md"));
+        coalescer.push(ev(WatchKind::Removed, "b.md"));
+        assert_eq!(
+            coalescer.drain(),
+            vec![
+                ev(WatchKind::Changed, "a.md"),
+                ev(WatchKind::Changed, "c.md")
+            ]
+        );
+    }
+
+    #[test]
+    fn filter_excluded_wins_over_under_and_pathless_still_passes_kinds() {
+        let event =
+            |kind, paths: &[&str]| WatchEvent::new(kind, paths.iter().map(PathBuf::from).collect());
+
+        // The excluded prefix is an ancestor of the `under` prefix:
+        // exclusion still wins for paths under `under`.
+        let filter = WatchFilter::new().under("root/sub").excluding("root");
+        assert!(!filter.accepts(&event(WatchKind::Changed, &["root/sub/a.md"])));
+        assert!(!filter.accepts(&event(WatchKind::Changed, &["root/sub"])));
+        // A path equal to the excluded prefix itself is excluded.
+        let exact = WatchFilter::new().excluding("root/target");
+        assert!(!exact.accepts(&event(WatchKind::Changed, &["root/target"])));
+        // Sibling sharing a textual prefix is not under the exclusion
+        // (path-prefix semantics, not string-prefix).
+        assert!(exact.accepts(&event(WatchKind::Changed, &["root/targetx"])));
+
+        // Path-less events bypass path filters entirely, but a kind
+        // filter still applies to them.
+        let kinds_and_under = WatchFilter::only_kinds([WatchKind::Changed]).under("root");
+        assert!(kinds_and_under.accepts(&event(WatchKind::Changed, &[])));
+        assert!(!kinds_and_under.accepts(&event(WatchKind::Other, &[])));
+        assert!(!kinds_and_under.accepts(&event(WatchKind::Removed, &[])));
+        // Even an ignore-everything path filter passes path-less events.
+        let exclude_all = WatchFilter::new().excluding("root");
+        assert!(exclude_all.accepts(&event(WatchKind::Other, &[])));
+        assert!(!exclude_all.accepts(&event(WatchKind::Other, &["root/a.md"])));
+    }
+
+    #[test]
+    fn event_primary_path_and_includes_on_empty_and_rename_events() {
+        let rename = WatchEvent::new(
+            WatchKind::Renamed,
+            vec![PathBuf::from("old.md"), PathBuf::from("new.md")],
+        );
+        assert_eq!(rename.primary_path(), Some(Path::new("old.md")));
+        assert!(rename.includes(Path::new("new.md")));
+        assert!(!rename.includes(Path::new("other.md")));
+
+        let meta = WatchEvent::new(WatchKind::Other, vec![]);
+        assert_eq!(meta.primary_path(), None);
+        assert!(!meta.includes(Path::new("old.md")));
+    }
 }

@@ -354,4 +354,134 @@ mod tests {
             .expect_err("must fail");
         assert!(matches!(err, WalkError::RootNotFound { .. }), "got {err:?}");
     }
+
+    #[test]
+    fn sort_none_returns_the_full_set() {
+        let walker = IgnoreWalker::new();
+        let dir = fixture("sort-none");
+        let unsorted = walker
+            .walk(&dir.path, &WalkOptions::default().with_sort(WalkSort::None))
+            .expect("walk unsorted");
+        let sorted = walker
+            .walk(&dir.path, &WalkOptions::default())
+            .expect("walk sorted");
+        // Order is unspecified for `None`, but the entry set must match.
+        assert_eq!(
+            rel_paths(&dir.path, &unsorted),
+            rel_paths(&dir.path, &sorted)
+        );
+        assert_eq!(unsorted.len(), 3);
+        // Depths/kinds still describe each entry regardless of order.
+        for entry in &unsorted {
+            let rel = entry
+                .path
+                .strip_prefix(&dir.path)
+                .expect("under root")
+                .to_string_lossy()
+                .replace('\\', "/");
+            match rel.as_str() {
+                "src" => assert!(entry.is_dir && entry.depth == 1, "{rel}"),
+                "src/main.rs" => assert!(!entry.is_dir && entry.depth == 2, "{rel}"),
+                "keep.txt" => assert!(!entry.is_dir && entry.depth == 1, "{rel}"),
+                other => panic!("unexpected entry {other}"),
+            }
+        }
+    }
+
+    #[test]
+    fn max_entries_truncates_in_descending_traversal_order() {
+        let walker = IgnoreWalker::new();
+        let dir = fixture("desc-limit");
+        let desc = |max: usize| {
+            walker
+                .walk(
+                    &dir.path,
+                    &WalkOptions::default()
+                        .with_sort(WalkSort::PathDescending)
+                        .with_max_entries(Some(max)),
+                )
+                .expect("walk desc limited")
+        };
+        // Descending traversal visits `src` (and its child) before
+        // `keep.txt`, so truncation keeps that prefix of the traversal.
+        let one = desc(1);
+        assert_eq!(rel_paths(&dir.path, &one), vec!["src"]);
+        assert_eq!(
+            one.iter()
+                .map(|e| e.path.file_name().expect("name").to_string_lossy())
+                .collect::<Vec<_>>(),
+            vec!["src"]
+        );
+        let two = desc(2);
+        assert_eq!(two.len(), 2);
+        let names: Vec<String> = two
+            .iter()
+            .map(|e| {
+                e.path
+                    .strip_prefix(&dir.path)
+                    .expect("under root")
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        assert_eq!(names, vec!["src", "src/main.rs"]);
+        // A limit above the entry count returns everything.
+        assert_eq!(desc(99).len(), 3);
+    }
+
+    #[test]
+    fn single_file_root_yields_only_that_file_at_depth_zero() {
+        let walker = IgnoreWalker::new();
+        let dir = fixture("file-root");
+        let file = dir.path.join("keep.txt");
+        let entries = walker
+            .walk(&file, &WalkOptions::default())
+            .expect("walk file root");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, file);
+        assert_eq!(entries[0].depth, 0);
+        assert!(!entries[0].is_dir);
+        assert!(entries[0].is_file());
+        // max_entries = 0 still yields nothing, even for a file root.
+        let none = walker
+            .walk(&file, &WalkOptions::default().with_max_entries(Some(0)))
+            .expect("walk zero");
+        assert!(none.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_root_is_walked_even_without_follow_links() {
+        let walker = IgnoreWalker::new();
+        let dir = TempDir::new("link-root");
+        fs::create_dir(dir.path.join("real")).expect("mkdir real");
+        fs::write(dir.path.join("real").join("inside.txt"), b"x").expect("write inside");
+        fs::create_dir(dir.path.join("real").join("nested")).expect("mkdir nested");
+        let link_root = dir.path.join("link-root");
+        std::os::unix::fs::symlink(dir.path.join("real"), &link_root).expect("symlink root");
+
+        // follow_links = false: the root itself is still followed (see
+        // the walker docs), only links *below* the root are not descended.
+        let entries = walker
+            .walk(&link_root, &WalkOptions::default())
+            .expect("walk symlinked root");
+        let names: Vec<String> = entries
+            .iter()
+            .map(|e| {
+                e.path
+                    .file_name()
+                    .expect("name")
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert!(names.contains(&"inside.txt".to_string()), "got {entries:?}");
+        assert!(names.contains(&"nested".to_string()), "got {entries:?}");
+        for entry in &entries {
+            assert!(
+                entry.depth >= 1,
+                "root itself must not be yielded: {entry:?}"
+            );
+        }
+    }
 }
