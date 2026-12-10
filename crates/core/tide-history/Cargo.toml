@@ -12,6 +12,7 @@ path = "src/lib.rs"
 [dependencies]
 tide_buffer_api = { workspace = true }
 tide_types = { workspace = true }
+thiserror = { workspace = true }
 
 [dev-dependencies]
 tide_buffer_crop = { workspace = true }

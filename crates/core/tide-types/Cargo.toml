@@ -9,5 +9,8 @@ license.workspace = true
 name = "tide_types"
 path = "src/lib.rs"
 
+[dependencies]
+serde = { workspace = true }
+
 [lints]
 workspace = true

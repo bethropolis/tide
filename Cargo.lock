@@ -1511,6 +1511,7 @@ dependencies = [
 name = "tide-document"
 version = "0.1.0"
 dependencies = [
+ "thiserror",
  "tide-text",
  "tide-types",
 ]
@@ -1527,6 +1528,7 @@ dependencies = [
 name = "tide-history"
 version = "0.1.0"
 dependencies = [
+ "thiserror",
  "tide-buffer-api",
  "tide-buffer-crop",
  "tide-types",
@@ -1633,6 +1635,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "thiserror",
+ "tide-types",
  "toml",
 ]
 
@@ -1671,6 +1674,7 @@ dependencies = [
 name = "tide-text"
 version = "0.1.0"
 dependencies = [
+ "tide-types",
  "unicode-segmentation",
  "unicode-width",
 ]
@@ -1682,6 +1686,9 @@ version = "0.1.0"
 [[package]]
 name = "tide-types"
 version = "0.1.0"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "tide-vfs-api"
@@ -1733,6 +1740,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "thiserror",
+ "tide-types",
  "toml",
 ]
 

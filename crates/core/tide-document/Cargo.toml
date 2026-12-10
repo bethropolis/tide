@@ -12,6 +12,7 @@ path = "src/lib.rs"
 [dependencies]
 tide_types = { workspace = true }
 tide_text = { workspace = true }
+thiserror = { workspace = true }
 
 [lints]
 workspace = true

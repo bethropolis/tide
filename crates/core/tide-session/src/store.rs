@@ -83,26 +83,6 @@ impl SessionSnapshot {
     }
 }
 
-/// Serialises `snapshot` as a TOML string. See
-/// [`SessionSnapshot::to_toml_string`].
-///
-/// # Errors
-///
-/// See [`SessionSnapshot::to_toml_string`].
-pub fn snapshot_to_toml_string(snapshot: &SessionSnapshot) -> Result<String, SessionTomlError> {
-    snapshot.to_toml_string()
-}
-
-/// Parses a snapshot from a TOML string. See
-/// [`SessionSnapshot::from_toml_str`].
-///
-/// # Errors
-///
-/// See [`SessionSnapshot::from_toml_str`].
-pub fn snapshot_from_toml_str(text: &str) -> Result<SessionSnapshot, SessionTomlError> {
-    SessionSnapshot::from_toml_str(text)
-}
-
 /// Saves `snapshot` to `path` atomically-ish: the parent directory is
 /// created if needed, the TOML is written to a temporary sibling
 /// file, then renamed over `path`.
@@ -169,11 +149,7 @@ pub fn resolve_config_dir(
     xdg_config_home: Option<PathBuf>,
     home: Option<PathBuf>,
 ) -> Option<PathBuf> {
-    if let Some(xdg) = xdg_config_home.filter(|p| !p.as_os_str().is_empty()) {
-        return Some(xdg);
-    }
-    home.filter(|p| !p.as_os_str().is_empty())
-        .map(|home| home.join(".config"))
+    tide_types::paths::resolve_config_dir(xdg_config_home, home)
 }
 
 /// Session path under an already-resolved config directory: pure.
@@ -181,10 +157,7 @@ pub fn resolve_config_dir(
 /// path) yields the `./.tide/session.toml` fallback.
 #[must_use]
 pub fn session_path_with_config_dir(config_dir: Option<&Path>) -> PathBuf {
-    match config_dir.filter(|p| !p.as_os_str().is_empty()) {
-        Some(dir) => dir.join("tide").join(SESSION_FILE_NAME),
-        None => PathBuf::from(".tide").join(SESSION_FILE_NAME),
-    }
+    tide_types::paths::config_file_path(config_dir, SESSION_FILE_NAME)
 }
 
 /// The default session path: `$XDG_CONFIG_HOME/tide/session.toml` if
@@ -234,6 +207,10 @@ mod tests {
     use super::*;
     use crate::DocumentViewState;
     use std::time::{SystemTime, UNIX_EPOCH};
+    use tide_types::ByteOffset;
+    fn sr(a: usize, b: usize) -> tide_types::SourceRange {
+        tide_types::SourceRange::try_new(ByteOffset(a), ByteOffset(b)).expect("valid")
+    }
 
     fn unique_temp_dir(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -255,13 +232,13 @@ mod tests {
         assert!(session.set_active(Path::new("/docs/a.md")));
 
         let mut view_a = DocumentViewState::new("/docs/a.md");
-        view_a.cursor_byte = 42;
-        view_a.anchor_byte = Some(10);
+        view_a.cursor_byte = ByteOffset(42);
+        view_a.anchor_byte = Some(ByteOffset(10));
         view_a.scroll_line = 7;
         assert!(session.set_view_state(view_a));
 
         let mut view_b = DocumentViewState::new("/docs/b.md");
-        view_b.cursor_byte = 5;
+        view_b.cursor_byte = ByteOffset(5);
         view_b.scroll_line = 2;
         assert!(session.set_view_state(view_b));
 
@@ -298,22 +275,15 @@ mod tests {
         assert_eq!(parsed.views.len(), 2);
         let view_a = &parsed.views[0];
         assert_eq!(view_a.path, PathBuf::from("/docs/a.md"));
-        assert_eq!(view_a.cursor_byte, 42);
-        assert_eq!(view_a.anchor_byte, Some(10));
+        assert_eq!(view_a.cursor_byte, ByteOffset(42));
+        assert_eq!(view_a.anchor_byte, Some(ByteOffset(10)));
         assert_eq!(view_a.scroll_line, 7);
-        assert_eq!(view_a.selection_range(), Some((10, 42)));
+        assert_eq!(view_a.selection_range(), Some(sr(10, 42)));
         let view_b = &parsed.views[1];
-        assert_eq!(view_b.cursor_byte, 5);
+        assert_eq!(view_b.cursor_byte, ByteOffset(5));
         assert_eq!(view_b.anchor_byte, None);
         assert_eq!(view_b.scroll_line, 2);
         assert_eq!(view_b.selection_range(), None);
-
-        // Free-function wrappers agree with the methods.
-        assert_eq!(
-            snapshot_from_toml_str(&snapshot_to_toml_string(&snapshot).expect("ser"))
-                .expect("parse"),
-            snapshot
-        );
 
         // Restored session equals the original session.
         let session = Session::restore(parsed);
@@ -324,7 +294,7 @@ mod tests {
                 .view_state(Path::new("/docs/a.md"))
                 .expect("view")
                 .selection_range(),
-            Some((10, 42))
+            Some(sr(10, 42))
         );
     }
 
@@ -483,7 +453,7 @@ mod tests {
                 .view_state(Path::new("/a"))
                 .expect("view")
                 .cursor_byte,
-            4,
+            ByteOffset(4),
             "first view state per path wins"
         );
         assert_eq!(session.view_state(Path::new("/ghost")), None);
@@ -566,7 +536,7 @@ mod tests {
         assert_eq!(parsed.views.len(), 1);
         let view = &parsed.views[0];
         assert_eq!(view.path, PathBuf::from("/a"));
-        assert_eq!(view.cursor_byte, 0);
+        assert_eq!(view.cursor_byte, ByteOffset(0));
         assert_eq!(view.anchor_byte, None);
         assert_eq!(view.scroll_line, 0);
 
