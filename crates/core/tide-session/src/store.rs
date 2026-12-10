@@ -19,7 +19,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::{DocumentViewState, Session, SessionSnapshot};
+use crate::{Session, SessionSnapshot};
 
 /// Default file name for the persisted session snapshot.
 pub const SESSION_FILE_NAME: &str = "session.toml";
@@ -232,6 +232,7 @@ fn atomic_write(path: &Path, contents: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::DocumentViewState;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn unique_temp_dir(label: &str) -> PathBuf {
