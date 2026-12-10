@@ -25,6 +25,10 @@ tide_watch_notify = { workspace = true }
 tide_clipboard_api = { workspace = true }
 tide_clipboard_arboard = { workspace = true }
 tide_config_toml = { workspace = true }
+tide_config_model = { workspace = true }
+tide_explorer = { workspace = true }
+tide_vfs_api = { workspace = true }
+tide_walker_api = { workspace = true }
 tide_plugin_host = { workspace = true }
 tide_theme = { workspace = true }
 ratatui = { workspace = true }

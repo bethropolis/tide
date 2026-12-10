@@ -146,4 +146,18 @@ pub trait Terminal: Send {
 
     /// Blocks until the next terminal event.
     fn next_event(&mut self) -> Result<TerminalEvent, TerminalError>;
+
+    /// Waits up to `timeout` for the next terminal event.
+    ///
+    /// Returns `Ok(None)` when no event arrives within the timeout.
+    /// The default implementation delegates to
+    /// [`next_event`](Self::next_event), ignoring `timeout` (it blocks);
+    /// backends that can poll should override it.
+    fn next_event_timeout(
+        &mut self,
+        timeout: std::time::Duration,
+    ) -> Result<Option<TerminalEvent>, TerminalError> {
+        let _ = timeout;
+        Ok(Some(self.next_event()?))
+    }
 }

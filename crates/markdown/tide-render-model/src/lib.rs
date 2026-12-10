@@ -122,3 +122,28 @@ impl RenderModel {
         self.lines.len()
     }
 }
+
+/// Fuzzy-palette overlay state, as plain strings for the renderer.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PaletteData {
+    /// Current query text typed by the user.
+    pub query: String,
+    /// Candidate labels, best match first.
+    pub items: Vec<String>,
+    /// Index of the currently selected item.
+    pub selected: usize,
+}
+
+/// Transient UI overlays drawn on top of (or beside) the document body.
+///
+/// An empty `sidebar` means no sidebar is shown. `palette` is `Some`
+/// while the fuzzy file palette is open.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OverlayData {
+    /// Sidebar lines (already indented/formatted by the application).
+    pub sidebar: Vec<String>,
+    /// Index of the selected sidebar row.
+    pub sidebar_selected: usize,
+    /// Fuzzy palette, when open.
+    pub palette: Option<PaletteData>,
+}

@@ -13,6 +13,8 @@ path = "src/main.rs"
 tide_app = { workspace = true }
 tide_bootstrap = { workspace = true }
 tide_terminal_api = { workspace = true }
+tide_config_toml = { workspace = true }
+tide_watch_api = { workspace = true }
 anyhow = { workspace = true }
 usage_rs = { workspace = true }
 

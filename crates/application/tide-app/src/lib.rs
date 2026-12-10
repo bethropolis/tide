@@ -9,18 +9,35 @@
 //! saves, Ctrl+Q quits.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use tide_buffer_api::{BufferError, SourceRange, TextBuffer};
 use tide_clipboard_api::Clipboard;
+use tide_config_model::Config;
 use tide_document::Document;
+use tide_explorer::ExplorerTree;
 use tide_history::History;
 use tide_hit_test::{CellPosition, position_of_source, source_at};
-use tide_layout::{LayoutOptions, layout};
+use tide_layout::{LayoutOptions, layout_with_syntax};
 use tide_markdown_api::{MarkdownParser, ParseError};
-use tide_render_model::RenderModel;
+use tide_render_model::{OverlayData, PaletteData, RenderModel};
+use tide_search_api::FuzzyMatcher;
+use tide_syntax_api::SyntaxHighlighter;
 use tide_terminal_api::{KeyCode, KeyEvent, TerminalEvent};
 use tide_text::{next_grapheme_boundary, prev_grapheme_boundary};
 use tide_types::Revision;
+
+/// Fuzzy-palette state: the query being typed, the paths it currently
+/// matches (in display order), and the selected index into `filtered`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaletteState {
+    /// Query text typed so far.
+    pub query: String,
+    /// Paths matching `query`, best first.
+    pub filtered: Vec<PathBuf>,
+    /// Selected index into `filtered`.
+    pub selected: usize,
+}
 
 /// Errors surfaced by the application layer.
 #[derive(Debug, thiserror::Error)]
@@ -134,6 +151,24 @@ pub struct App<B: TextBuffer, P: MarkdownParser> {
     scroll_line: usize,
     saved_revision: Revision,
     status: String,
+    /// Typed configuration (tab width reaches layout; see `refresh`).
+    config: Config,
+    /// Optional syntax highlighter wired by the composition root; used
+    /// by every subsequent layout pass when present.
+    syntax: Option<Arc<dyn SyntaxHighlighter>>,
+    /// Optional fuzzy matcher for the palette; `None` falls back to
+    /// substring filtering.
+    matcher: Option<Arc<dyn FuzzyMatcher>>,
+    /// Whether the explorer sidebar is shown.
+    show_explorer: bool,
+    /// File tree backing the explorer sidebar, if wired.
+    explorer: Option<ExplorerTree>,
+    /// Selected index into the flattened visible explorer entries.
+    explorer_selected: usize,
+    /// Files offered by the fuzzy palette (and explorer opening).
+    files: Vec<PathBuf>,
+    /// Fuzzy palette state while it is open.
+    palette: Option<PaletteState>,
 }
 
 impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
@@ -163,6 +198,14 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             scroll_line: 0,
             saved_revision,
             status: String::new(),
+            config: Config::default(),
+            syntax: None,
+            matcher: None,
+            show_explorer: false,
+            explorer: None,
+            explorer_selected: 0,
+            files: Vec::new(),
+            palette: None,
         };
         app.refresh()?;
         app.status = app.default_status();
@@ -213,6 +256,70 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         self
     }
 
+    /// Attaches a syntax highlighter (builder style) and re-lays out so
+    /// code blocks pick up highlighting immediately.
+    #[must_use]
+    pub fn with_syntax_highlighter(mut self, syntax: Arc<dyn SyntaxHighlighter>) -> Self {
+        self.syntax = Some(syntax);
+        let _ = self.refresh();
+        self
+    }
+
+    /// Attaches a fuzzy matcher for the palette (builder style). When
+    /// absent, palette filtering falls back to substring matching.
+    #[must_use]
+    pub fn with_fuzzy_matcher(mut self, matcher: Arc<dyn FuzzyMatcher>) -> Self {
+        self.matcher = Some(matcher);
+        self
+    }
+
+    /// Attaches typed configuration (builder style) and re-lays out so
+    /// settings such as `editor.tab_width` take effect immediately.
+    #[must_use]
+    pub fn with_config(mut self, config: Config) -> Self {
+        self.config = config;
+        let _ = self.refresh();
+        self
+    }
+
+    /// Current configuration.
+    #[must_use]
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// Attaches the file tree backing the explorer sidebar (builder
+    /// style, like `with_clipboard`).
+    #[must_use]
+    pub fn with_explorer(mut self, explorer: ExplorerTree) -> Self {
+        self.explorer = Some(explorer);
+        self.explorer_selected = 0;
+        self
+    }
+
+    /// Attaches the file list offered by the fuzzy palette (builder
+    /// style). Recomputes an open palette's matches.
+    #[must_use]
+    pub fn with_files(mut self, files: Vec<PathBuf>) -> Self {
+        self.files = files;
+        if self.palette.is_some() {
+            self.recompute_palette(true);
+        }
+        self
+    }
+
+    /// Whether the explorer sidebar is currently shown.
+    #[must_use]
+    pub fn is_explorer_open(&self) -> bool {
+        self.show_explorer
+    }
+
+    /// Whether the fuzzy palette is currently open.
+    #[must_use]
+    pub fn is_palette_open(&self) -> bool {
+        self.palette.is_some()
+    }
+
     /// Text most recently copied or cut in this session (internal yank
     /// buffer), whether or not a clipboard provider received it.
     #[must_use]
@@ -239,14 +346,63 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     }
 
     /// The current render model and view state for the drawing adapter.
+    ///
+    /// The selection is not carried here: layout already split it into
+    /// `"selection"`-styled spans of the model. The explorer sidebar
+    /// and palette are materialised into `overlay`.
     #[must_use]
     pub fn view(&self) -> AppView<'_> {
         AppView {
             model: &self.model,
             scroll_line: self.scroll_line,
             cursor: position_of_source(&self.model, self.cursor).map(|p| (p.line, p.column)),
-            selection: self.selection(),
             status: &self.status,
+            overlay: self.overlay_data(),
+        }
+    }
+
+    /// Builds the overlay (sidebar + palette) from current state.
+    fn overlay_data(&self) -> OverlayData {
+        let (sidebar, sidebar_selected) = if self.show_explorer {
+            match &self.explorer {
+                Some(tree) => {
+                    let flat = tree.flatten();
+                    let lines: Vec<String> = flat
+                        .iter()
+                        .map(|entry| {
+                            let indent = "  ".repeat(entry.depth.saturating_sub(1));
+                            if entry.is_dir {
+                                format!("{indent}{}/", entry.name)
+                            } else {
+                                format!("{indent}{}", entry.name)
+                            }
+                        })
+                        .collect();
+                    let selected = if lines.is_empty() {
+                        0
+                    } else {
+                        self.explorer_selected.min(lines.len() - 1)
+                    };
+                    (lines, selected)
+                }
+                None => (Vec::new(), 0),
+            }
+        } else {
+            (Vec::new(), 0)
+        };
+        let palette = self.palette.as_ref().map(|state| PaletteData {
+            query: state.query.clone(),
+            items: state
+                .filtered
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect(),
+            selected: state.selected,
+        });
+        OverlayData {
+            sidebar,
+            sidebar_selected,
+            palette,
         }
     }
 
@@ -268,6 +424,31 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     }
 
     fn handle_key(&mut self, key: &KeyEvent) -> Result<Action, AppError> {
+        // Modal overlays get first claim on keys: the palette captures
+        // typing/arrows entirely; the explorer captures its navigation
+        // keys (other keys fall through to normal editing).
+        if self.palette.is_some() {
+            return self.handle_palette_key(key);
+        }
+        let ctrl = key.modifiers.control();
+        if let KeyCode::Char(c) = key.code {
+            if ctrl && c.eq_ignore_ascii_case(&'e') {
+                self.show_explorer = !self.show_explorer;
+                if self.show_explorer {
+                    self.explorer_selected = 0;
+                }
+                return Ok(Action::Redraw);
+            }
+            if ctrl && c.eq_ignore_ascii_case(&'p') {
+                self.open_palette();
+                return Ok(Action::Redraw);
+            }
+        }
+        if self.show_explorer
+            && let Some(action) = self.handle_explorer_key(key)?
+        {
+            return Ok(action);
+        }
         match action_for(key) {
             EditorAction::Quit => Ok(Action::Quit),
             EditorAction::None => Ok(Action::None),
@@ -430,6 +611,224 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         }
     }
 
+    /// Opens the fuzzy palette over `files` with an empty query (all
+    /// files, unfiltered).
+    fn open_palette(&mut self) {
+        self.palette = Some(PaletteState {
+            query: String::new(),
+            filtered: self.files.clone(),
+            selected: 0,
+        });
+        self.recompute_palette(true);
+    }
+
+    /// Recomputes the palette's matches from its query. With a matcher
+    /// attached, matches map back through their index into `files`;
+    /// without one, a case-insensitive substring filter is used (an
+    /// empty query matches everything).
+    fn recompute_palette(&mut self, reset_selection: bool) {
+        let Some(query) = self.palette.as_ref().map(|state| state.query.clone()) else {
+            return;
+        };
+        let labels: Vec<String> = self
+            .files
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect();
+        let filtered: Vec<PathBuf> = match &self.matcher {
+            Some(matcher) => {
+                let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+                matcher
+                    .search(&query, &refs)
+                    .iter()
+                    .filter_map(|matched| self.files.get(matched.index).cloned())
+                    .collect()
+            }
+            None => {
+                let needle = query.to_lowercase();
+                self.files
+                    .iter()
+                    .zip(&labels)
+                    .filter(|(_, label)| label.to_lowercase().contains(&needle))
+                    .map(|(path, _)| path.clone())
+                    .collect()
+            }
+        };
+        if let Some(state) = &mut self.palette {
+            state.filtered = filtered;
+            if reset_selection || state.filtered.is_empty() {
+                state.selected = 0;
+            } else {
+                state.selected = state.selected.min(state.filtered.len() - 1);
+            }
+        }
+    }
+
+    /// Palette-modal key handling: typing edits the query (never the
+    /// buffer), arrows move the selection, Enter opens, Esc closes.
+    fn handle_palette_key(&mut self, key: &KeyEvent) -> Result<Action, AppError> {
+        let ctrl = key.modifiers.control();
+        let alt = key.modifiers.alt();
+        match key.code {
+            KeyCode::Esc => self.palette = None,
+            KeyCode::Char(c) if ctrl && c.eq_ignore_ascii_case(&'p') => self.palette = None,
+            KeyCode::Enter => {
+                let selected = self
+                    .palette
+                    .as_ref()
+                    .and_then(|state| state.filtered.get(state.selected).cloned());
+                if let Some(path) = selected {
+                    self.palette = None;
+                    self.open_file(path)?;
+                }
+            }
+            KeyCode::Up => {
+                if let Some(state) = &mut self.palette {
+                    state.selected = state.selected.saturating_sub(1);
+                }
+            }
+            KeyCode::Down => {
+                if let Some(state) = &mut self.palette
+                    && !state.filtered.is_empty()
+                {
+                    state.selected = state
+                        .selected
+                        .min(state.filtered.len() - 1)
+                        .saturating_add(1)
+                        .min(state.filtered.len() - 1);
+                }
+            }
+            KeyCode::Backspace => {
+                if let Some(state) = &mut self.palette {
+                    let query = state.query.clone();
+                    let end = prev_grapheme_boundary(&query, query.len());
+                    state.query.truncate(end);
+                }
+                self.recompute_palette(true);
+            }
+            KeyCode::Char(c) if !ctrl && !alt => {
+                if let Some(state) = &mut self.palette {
+                    state.query.push(c);
+                }
+                self.recompute_palette(true);
+            }
+            _ => {}
+        }
+        Ok(Action::Redraw)
+    }
+
+    /// Explorer-modal key handling for its navigation keys. Returns
+    /// `Some` when the key was consumed, `None` to fall through to
+    /// normal editing.
+    fn handle_explorer_key(&mut self, key: &KeyEvent) -> Result<Option<Action>, AppError> {
+        let ctrl = key.modifiers.control();
+        match key.code {
+            KeyCode::Esc => {
+                self.show_explorer = false;
+                Ok(Some(Action::Redraw))
+            }
+            KeyCode::Char(c) if ctrl && c.eq_ignore_ascii_case(&'e') => {
+                // Unreachable today (Ctrl+E is intercepted earlier) but
+                // keeps the toggle correct if interception order changes.
+                self.show_explorer = false;
+                Ok(Some(Action::Redraw))
+            }
+            KeyCode::Up => {
+                self.explorer_selected = self.explorer_selected.saturating_sub(1);
+                Ok(Some(Action::Redraw))
+            }
+            KeyCode::Down => {
+                let len = self
+                    .explorer
+                    .as_ref()
+                    .map_or(0, |tree| tree.flatten().len());
+                if len > 0 {
+                    self.explorer_selected = self.explorer_selected.saturating_add(1).min(len - 1);
+                }
+                Ok(Some(Action::Redraw))
+            }
+            KeyCode::Enter => {
+                let entry = self
+                    .explorer
+                    .as_ref()
+                    .and_then(|tree| tree.flatten().into_iter().nth(self.explorer_selected));
+                match entry {
+                    Some(entry) if !entry.is_dir => {
+                        self.show_explorer = false;
+                        self.open_file(entry.path)?;
+                        Ok(Some(Action::Redraw))
+                    }
+                    // Directories have no expand/collapse model yet.
+                    _ => Ok(Some(Action::Redraw)),
+                }
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Opens `path` in the buffer: replaces the whole contents via
+    /// `buffer.replace` (not through history), clears history, and
+    /// resets cursor/selection/path/saved revision, then refreshes.
+    fn open_file(&mut self, path: PathBuf) -> Result<(), AppError> {
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| AppError::Io(format!("{}: {e}", path.display())))?;
+        self.replace_buffer_contents(&text)?;
+        self.history = History::new();
+        self.cursor = 0;
+        self.selection_anchor = None;
+        self.scroll_line = 0;
+        self.path = Some(path);
+        self.saved_revision = self.buffer.revision();
+        self.refresh()
+    }
+
+    /// Replaces the entire buffer contents directly (bypassing history;
+    /// callers reset history themselves).
+    fn replace_buffer_contents(&mut self, text: &str) -> Result<(), AppError> {
+        let range = SourceRange {
+            start: 0,
+            end: self.buffer.byte_len(),
+        };
+        self.buffer.replace(range, text)?;
+        Ok(())
+    }
+
+    /// Reloads the bound file after an external change.
+    ///
+    /// If the buffer is unmodified since the last save, the new on-disk
+    /// contents replace the buffer (history cleared, cursor clamped,
+    /// saved revision reset) and the status reports the reload. If the
+    /// buffer has unsaved edits, only a warning status is set — the
+    /// buffer is never clobbered.
+    pub fn handle_external_change(&mut self) -> Result<(), AppError> {
+        let Some(path) = self.path.clone() else {
+            return Ok(());
+        };
+        if self.is_modified() {
+            self.status = "File changed on disk (buffer modified - not reloaded)".to_owned();
+            return Ok(());
+        }
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| AppError::Io(format!("{}: {e}", path.display())))?;
+        if text == self.buffer.text() {
+            // Nothing actually changed (e.g. the watcher fired for our
+            // own save): keep history and status untouched.
+            return Ok(());
+        }
+        self.replace_buffer_contents(&text)?;
+        self.history = History::new();
+        self.cursor = snap_to_boundary(&text, self.cursor);
+        self.selection_anchor = self
+            .selection_anchor
+            .filter(|anchor| *anchor <= text.len())
+            .map(|anchor| snap_to_boundary(&text, anchor));
+        self.saved_revision = self.buffer.revision();
+        self.refresh()?;
+        self.ensure_cursor_visible();
+        self.status = "Reloaded (changed on disk)".to_owned();
+        Ok(())
+    }
+
     fn body_rows(&self) -> usize {
         (self.height.saturating_sub(1).max(1)) as usize
     }
@@ -552,18 +951,28 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     }
 
     /// Re-parses and re-lays out from the current buffer (revision-tagged).
+    ///
+    /// The app's selection reaches layout through
+    /// `LayoutOptions.selection` (layout splits the spans), the
+    /// configured tab width through `LayoutOptions.tab_width`, and the
+    /// optional syntax highlighter through `layout_with_syntax`.
     fn refresh(&mut self) -> Result<(), AppError> {
         let source = self.buffer.text();
-        self.cursor = self.cursor.min(source.len());
+        self.cursor = snap_to_boundary(&source, self.cursor);
         self.selection_anchor = self
             .selection_anchor
-            .filter(|anchor| *anchor <= source.len());
+            .filter(|anchor| *anchor <= source.len())
+            .map(|anchor| snap_to_boundary(&source, anchor));
         self.document = self.parser.parse(&source, self.buffer.revision())?;
-        self.model = layout(
+        let mut options = LayoutOptions::new(usize::from(self.width.max(1)));
+        options.tab_width = self.config.editor.tab_width;
+        options.selection = self.selection();
+        self.model = layout_with_syntax(
             &self.document,
             &source,
             Some(self.cursor),
-            LayoutOptions::new(usize::from(self.width.max(1))),
+            options,
+            self.syntax.as_deref(),
         );
         self.status = self.default_status();
         Ok(())
@@ -603,6 +1012,17 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     }
 }
 
+/// Clamps `offset` to `text.len()` and snaps it down to a UTF-8 char
+/// boundary, so a cursor/anchor carried across a buffer replacement
+/// can never land inside a multi-byte character.
+fn snap_to_boundary(text: &str, offset: usize) -> usize {
+    let mut offset = offset.min(text.len());
+    while offset > 0 && !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    offset
+}
+
 /// Borrowed view state for the drawing adapter.
 #[derive(Debug)]
 pub struct AppView<'a> {
@@ -612,10 +1032,10 @@ pub struct AppView<'a> {
     pub scroll_line: usize,
     /// Cursor as model `(line, column)`, if mapped.
     pub cursor: Option<(usize, usize)>,
-    /// Selected source byte range, if any (for highlight rendering).
-    pub selection: Option<SourceRange>,
     /// Status-line text.
     pub status: &'a str,
+    /// Explorer sidebar / fuzzy palette overlay state.
+    pub overlay: OverlayData,
 }
 
 #[cfg(test)]
@@ -792,7 +1212,17 @@ mod tests {
         assert_eq!(app.selected_text(), "ab");
         app.handle_event(ctrl_key('a')).expect("select all");
         assert_eq!(app.selected_text(), "ab\ncdef");
-        assert_eq!(app.view().selection, app.selection());
+        // Selection reaches the render model via layout spans, not the view.
+        let selected_texts: String = app
+            .view()
+            .model
+            .lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .filter(|span| span.style == "selection")
+            .map(|span| span.text.as_str())
+            .collect();
+        assert_eq!(selected_texts, "abcdef");
         app.handle_event(key(KC::Char('x'))).expect("replace all");
         assert_eq!(app.buffer_text(), "x");
     }
@@ -932,5 +1362,308 @@ mod tests {
             "status: {}",
             app.status()
         );
+    }
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "tide-app-test-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        dir
+    }
+
+    #[test]
+    fn selection_is_styled_in_view_model_spans() {
+        let mut app = make_app("hello");
+        app.handle_event(key(KC::Right)).expect("right");
+        app.handle_event(shift_key(KC::Right)).expect("extend");
+        app.handle_event(shift_key(KC::Right)).expect("extend");
+        assert_eq!(app.selected_text(), "el");
+        let view = app.view();
+        let line_texts: Vec<&str> = view.model.lines[0]
+            .spans
+            .iter()
+            .map(|span| span.text.as_str())
+            .collect();
+        let styles: Vec<&str> = view.model.lines[0]
+            .spans
+            .iter()
+            .map(|span| span.style.as_str())
+            .collect();
+        assert_eq!(line_texts, ["h", "el", "lo"], "model: {:?}", view.model);
+        assert_eq!(styles[1], "selection");
+    }
+
+    #[test]
+    fn config_tab_width_reaches_layout() {
+        let mut config = tide_config_model::Config::default();
+        config.editor.tab_width = 8;
+        let mut app = make_app("a\tb").with_config(config);
+        // Cursor starts inside the paragraph, so its source (with the
+        // tab expanded to the configured width) is revealed.
+        let text = app.view().model.lines[0].text();
+        assert_eq!(text, "a        b", "8-cell tab expansion: {text:?}");
+        assert_eq!(app.config().editor.tab_width, 8);
+        // Sanity: the default (4) expands narrower.
+        let default_app = make_app("a\tb");
+        assert_eq!(default_app.view().model.lines[0].text(), "a    b");
+        let _ = &mut app;
+    }
+
+    #[test]
+    fn palette_open_filter_and_enter_opens_file() {
+        let dir = unique_temp_dir("palette");
+        let alpha = dir.join("alpha.md");
+        let alpine = dir.join("alpine.md");
+        let beta = dir.join("beta.md");
+        std::fs::write(&alpha, "alpha body").expect("write alpha");
+        std::fs::write(&alpine, "alpine body").expect("write alpine");
+        std::fs::write(&beta, "beta body").expect("write beta");
+        let files = vec![alpha.clone(), alpine.clone(), beta];
+
+        let mut app = make_app("").with_files(files);
+        app.handle_event(ctrl_key('p')).expect("open palette");
+        assert!(app.is_palette_open());
+        {
+            let view = app.view();
+            let palette = view.overlay.palette.as_ref().expect("palette");
+            assert_eq!(palette.query, "");
+            assert_eq!(palette.items.len(), 3, "empty query = all files");
+            assert_eq!(palette.selected, 0);
+        }
+        // Typing filters (substring fallback) and must not touch buffer.
+        for c in "alp".chars() {
+            app.handle_event(key(KC::Char(c))).expect("type query");
+        }
+        assert_eq!(app.buffer_text(), "");
+        {
+            let view = app.view();
+            let palette = view.overlay.palette.as_ref().expect("palette");
+            assert_eq!(palette.query, "alp");
+            assert_eq!(
+                palette.items,
+                vec![alpha.display().to_string(), alpine.display().to_string()]
+            );
+        }
+        // Backspace widens the filter again.
+        app.handle_event(key(KC::Backspace)).expect("backspace");
+        {
+            let view = app.view();
+            assert_eq!(view.overlay.palette.as_ref().expect("palette").query, "al");
+        }
+        // Down selects alpine; Enter opens it and closes the palette.
+        app.handle_event(key(KC::Down)).expect("down");
+        app.handle_event(key(KC::Enter)).expect("enter opens");
+        assert!(!app.is_palette_open());
+        assert_eq!(app.buffer_text(), "alpine body");
+        assert_eq!(app.path(), Some(&alpine));
+        assert!(!app.is_modified());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn palette_esc_closes_without_opening_and_up_down_clamp() {
+        let dir = unique_temp_dir("palette-esc");
+        let a = dir.join("a.md");
+        let b = dir.join("b.md");
+        std::fs::write(&a, "a").expect("write a");
+        std::fs::write(&b, "b").expect("write b");
+        let mut app = make_app("orig").with_files(vec![a, b]);
+        app.handle_event(ctrl_key('p')).expect("open");
+        app.handle_event(key(KC::Up)).expect("up clamps at 0");
+        assert_eq!(app.view().overlay.palette.as_ref().expect("p").selected, 0);
+        app.handle_event(key(KC::Down)).expect("down");
+        app.handle_event(key(KC::Down)).expect("down clamps at end");
+        assert_eq!(app.view().overlay.palette.as_ref().expect("p").selected, 1);
+        app.handle_event(key(KC::Esc)).expect("esc closes");
+        assert!(!app.is_palette_open());
+        assert_eq!(app.buffer_text(), "orig");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn palette_uses_attached_matcher() {
+        struct ReverseMatcher;
+        impl tide_search_api::FuzzyMatcher for ReverseMatcher {
+            fn search(&self, query: &str, items: &[&str]) -> Vec<tide_search_api::FuzzyMatch> {
+                // Match everything containing the query, reversed order.
+                items
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .filter(|(_, item)| item.contains(query))
+                    .map(|(index, _)| tide_search_api::FuzzyMatch {
+                        index,
+                        score: 0,
+                        matched_indices: Vec::new(),
+                    })
+                    .collect()
+            }
+        }
+        let files = vec![
+            PathBuf::from("/x/one.md"),
+            PathBuf::from("/x/two.md"),
+            PathBuf::from("/x/three.md"),
+        ];
+        let mut app = make_app("")
+            .with_files(files)
+            .with_fuzzy_matcher(std::sync::Arc::new(ReverseMatcher));
+        app.handle_event(ctrl_key('p')).expect("open");
+        for c in ".md".chars() {
+            app.handle_event(key(KC::Char(c))).expect("type");
+        }
+        let palette = app.view().overlay.palette.clone().expect("palette");
+        assert_eq!(
+            palette.items,
+            vec!["/x/three.md", "/x/two.md", "/x/one.md"],
+            "matcher order must be honoured"
+        );
+    }
+
+    #[test]
+    fn explorer_toggle_navigate_and_enter_opens_file() {
+        let dir = unique_temp_dir("explorer");
+        let a = dir.join("a.md");
+        let b = dir.join("b.md");
+        std::fs::write(&a, "aaa").expect("write a");
+        std::fs::write(&b, "bbb").expect("write b");
+        let tree = tide_explorer::ExplorerTree::build(
+            dir.clone(),
+            [(a.clone(), false), (b.clone(), false)],
+        );
+        let mut app = make_app("start").with_explorer(tree).with_files(vec![a, b]);
+
+        app.handle_event(ctrl_key('e')).expect("open explorer");
+        assert!(app.is_explorer_open());
+        {
+            let view = app.view();
+            assert_eq!(view.overlay.sidebar, vec!["a.md", "b.md"]);
+            assert_eq!(view.overlay.sidebar_selected, 0);
+        }
+        app.handle_event(key(KC::Down)).expect("down");
+        assert_eq!(app.view().overlay.sidebar_selected, 1);
+        app.handle_event(key(KC::Enter)).expect("enter opens b");
+        assert!(!app.is_explorer_open());
+        assert_eq!(app.buffer_text(), "bbb");
+        assert_eq!(app.path(), Some(&dir.join("b.md")));
+        assert!(app.view().overlay.sidebar.is_empty());
+        // Ctrl+E reopens, Esc closes (without quitting).
+        app.handle_event(ctrl_key('e')).expect("reopen");
+        assert!(app.is_explorer_open());
+        assert_eq!(
+            app.handle_event(key(KC::Esc)).expect("esc closes"),
+            Action::Redraw
+        );
+        assert!(!app.is_explorer_open());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explorer_sidebar_indents_and_marks_directories() {
+        let root = PathBuf::from("/root");
+        let tree = tide_explorer::ExplorerTree::build(
+            root.clone(),
+            [
+                (root.join("src/main.rs"), false),
+                (root.join("a.txt"), false),
+            ],
+        );
+        let mut app = make_app("").with_explorer(tree);
+        app.handle_event(ctrl_key('e')).expect("open");
+        assert_eq!(
+            app.view().overlay.sidebar,
+            vec!["src/", "  main.rs", "a.txt"]
+        );
+    }
+
+    #[test]
+    fn external_change_reloads_unmodified_buffer() {
+        let dir = unique_temp_dir("external");
+        let path = dir.join("note.md");
+        std::fs::write(&path, "one\n").expect("seed");
+        let mut app = App::new(
+            CropBuffer::from_text("one\n"),
+            PulldownParser::new(),
+            Some(path.clone()),
+            40,
+            10,
+        )
+        .expect("app");
+        for _ in 0..3 {
+            app.handle_event(key(KC::Right)).expect("right");
+        }
+        assert_eq!(app.cursor_byte(), 3);
+        std::fs::write(&path, "x\n").expect("external edit");
+        app.handle_external_change().expect("reload");
+        assert_eq!(app.buffer_text(), "x\n");
+        assert_eq!(app.cursor_byte(), 2, "cursor clamped to new length");
+        assert!(!app.is_modified());
+        assert_eq!(app.status(), "Reloaded (changed on disk)");
+        // History was cleared: undo is a no-op and keeps new content.
+        app.handle_event(ctrl_key('z')).expect("undo noop");
+        assert_eq!(app.buffer_text(), "x\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_change_never_clobbers_modified_buffer() {
+        let dir = unique_temp_dir("external-modified");
+        let path = dir.join("note.md");
+        std::fs::write(&path, "one\n").expect("seed");
+        let mut app = App::new(
+            CropBuffer::from_text("one\n"),
+            PulldownParser::new(),
+            Some(path.clone()),
+            40,
+            10,
+        )
+        .expect("app");
+        app.handle_event(key(KC::Char('!'))).expect("type");
+        assert!(app.is_modified());
+        std::fs::write(&path, "external\n").expect("external edit");
+        app.handle_external_change().expect("warn only");
+        assert_eq!(app.buffer_text(), "!one\n", "buffer must not be clobbered");
+        assert!(app.is_modified());
+        assert!(
+            app.status().contains("changed on disk") && !app.status().contains("Reloaded"),
+            "status: {}",
+            app.status()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_change_with_same_content_preserves_history() {
+        // E.g. the watcher firing for our own save: identical on-disk
+        // contents must not clear the undo history.
+        let dir = unique_temp_dir("external-same");
+        let path = dir.join("note.md");
+        std::fs::write(&path, "one\n").expect("seed");
+        let mut app = App::new(
+            CropBuffer::from_text("one\n"),
+            PulldownParser::new(),
+            Some(path.clone()),
+            40,
+            10,
+        )
+        .expect("app");
+        app.handle_event(key(KC::Char('!'))).expect("type");
+        app.handle_event(ctrl_key('s')).expect("save");
+        app.handle_external_change().expect("same content noop");
+        assert_eq!(app.buffer_text(), "!one\n");
+        app.handle_event(ctrl_key('z')).expect("undo still works");
+        assert_eq!(app.buffer_text(), "one\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_change_without_path_is_noop() {
+        let mut app = make_app("x");
+        app.handle_external_change().expect("noop");
+        assert_eq!(app.buffer_text(), "x");
     }
 }

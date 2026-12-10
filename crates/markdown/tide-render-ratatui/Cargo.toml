@@ -14,7 +14,6 @@ tide_render_model = { workspace = true }
 tide_theme = { workspace = true }
 tide_types = { workspace = true }
 ratatui = { workspace = true }
-unicode_segmentation = { workspace = true }
 
 [dev-dependencies]
 tide_types = { workspace = true }

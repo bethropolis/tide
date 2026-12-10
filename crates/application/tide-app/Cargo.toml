@@ -21,6 +21,10 @@ tide_markdown_api = { workspace = true }
 tide_render_model = { workspace = true }
 tide_terminal_api = { workspace = true }
 tide_clipboard_api = { workspace = true }
+tide_syntax_api = { workspace = true }
+tide_search_api = { workspace = true }
+tide_explorer = { workspace = true }
+tide_config_model = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

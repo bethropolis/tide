@@ -85,24 +85,53 @@ impl Terminal for CrosstermTerminal {
 
     fn next_event(&mut self) -> Result<TerminalEvent, TerminalError> {
         loop {
-            match event::read().map_err(err)? {
-                CrosstermEvent::Key(key) => {
-                    if key.kind == KeyEventKind::Release {
-                        continue;
-                    }
-                    return Ok(TerminalEvent::Key(KeyEvent {
-                        code: map_key_code(key.code),
-                        modifiers: map_modifiers(key.modifiers),
-                    }));
-                }
-                CrosstermEvent::Resize(width, height) => {
-                    return Ok(TerminalEvent::Resize { width, height });
-                }
-                CrosstermEvent::Paste(text) => return Ok(TerminalEvent::Paste(text)),
-                // Mouse/focus events are ignored by the first editor slice.
-                _ => continue,
+            match map_event(event::read().map_err(err)?) {
+                Some(event) => return Ok(event),
+                // Key releases and mouse/focus events are ignored.
+                None => continue,
             }
         }
+    }
+
+    fn next_event_timeout(
+        &mut self,
+        timeout: std::time::Duration,
+    ) -> Result<Option<TerminalEvent>, TerminalError> {
+        let start = std::time::Instant::now();
+        loop {
+            let Some(remaining) = timeout.checked_sub(start.elapsed()) else {
+                return Ok(None);
+            };
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            if !event::poll(remaining).map_err(err)? {
+                return Ok(None);
+            }
+            match map_event(event::read().map_err(err)?) {
+                Some(event) => return Ok(Some(event)),
+                None => continue,
+            }
+        }
+    }
+}
+
+/// Converts a crossterm event into a Tide event, returning `None` for
+/// events the editor ignores (key releases, mouse/focus events).
+fn map_event(event: CrosstermEvent) -> Option<TerminalEvent> {
+    match event {
+        CrosstermEvent::Key(key) => {
+            if key.kind == KeyEventKind::Release {
+                return None;
+            }
+            Some(TerminalEvent::Key(KeyEvent {
+                code: map_key_code(key.code),
+                modifiers: map_modifiers(key.modifiers),
+            }))
+        }
+        CrosstermEvent::Resize(width, height) => Some(TerminalEvent::Resize { width, height }),
+        CrosstermEvent::Paste(text) => Some(TerminalEvent::Paste(text)),
+        _ => None,
     }
 }
 
