@@ -164,6 +164,10 @@ fn main() -> anyhow::Result<()> {
     };
     let path = cli.file;
     let config = resolve_config(cli.config)?;
+    // Initialise logging (stderr writer, inside the composition root)
+    // before the terminal starts, so no log output can corrupt the TUI
+    // on stdout. A double-initialisation error is ignored there.
+    tide_bootstrap::init_logging(&config);
 
     let mut terminal = build_terminal().context("failed to initialise terminal")?;
     terminal.start().context("failed to start terminal")?;

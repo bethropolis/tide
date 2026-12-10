@@ -220,7 +220,12 @@ pub fn build_terminal() -> Result<CrosstermTerminal, tide_terminal_api::Terminal
     CrosstermTerminal::new()
 }
 
-/// The built-in theme used until configuration loading lands (Phase 4).
+/// The built-in dark theme.
+///
+/// This is the default theme: [`theme_for_config`] returns it for
+/// `"dark"`, `"default"`, and every unrecognised name, and callers that
+/// want the built-in theme directly (without configuration) use this
+/// helper.
 #[must_use]
 pub fn builtin_theme() -> Theme {
     Theme::dark()
@@ -228,13 +233,72 @@ pub fn builtin_theme() -> Theme {
 
 /// Theme for a loaded configuration.
 ///
-/// `"dark"` and `"default"` select the built-in dark theme; unknown
-/// names fall back to it as well, because it is currently the only
-/// built-in theme. (The fallback is deliberate and documented here
-/// rather than silently pretending other themes exist.)
+/// `"light"` selects [`Theme::light`]. The comparison trims surrounding
+/// whitespace and folds ASCII case (`"Light"`, `"LIGHT"`, `" light "`
+/// all select the light theme): `tide-config-model` validation only
+/// rejects an empty/whitespace-only theme name and performs no
+/// normalisation of its own, so folding happens here at selection time.
+///
+/// `"dark"`, `"default"`, and any other (unknown) name fall back to
+/// [`Theme::dark`] (see [`builtin_theme`]), because dark is the default
+/// built-in theme. The fallback is deliberate and documented here rather
+/// than silently pretending other themes exist.
 #[must_use]
-pub fn theme_for_config(_config: &tide_config_model::Config) -> Theme {
-    Theme::dark()
+pub fn theme_for_config(config: &tide_config_model::Config) -> Theme {
+    if config.theme.trim().eq_ignore_ascii_case("light") {
+        Theme::light()
+    } else {
+        Theme::dark()
+    }
+}
+
+/// Parses a configured log-level string into a [`tracing::Level`].
+///
+/// Accepts `"error"`, `"warn"`, `"info"`, `"debug"`, and `"trace"`,
+/// case-insensitively and ignoring surrounding whitespace. `tide-config-model`
+/// validation only rejects an empty/whitespace-only log level (any other
+/// non-empty string is accepted and forwarded as-is), so anything else —
+/// including an empty string, should an unvalidated [`tide_config_model::Config`]
+/// reach here — falls back to [`tracing::Level::WARN`].
+#[must_use]
+pub fn tracing_level_for(log_level: &str) -> tracing::Level {
+    let level = log_level.trim();
+    if level.eq_ignore_ascii_case("error") {
+        tracing::Level::ERROR
+    } else if level.eq_ignore_ascii_case("warn") {
+        tracing::Level::WARN
+    } else if level.eq_ignore_ascii_case("info") {
+        tracing::Level::INFO
+    } else if level.eq_ignore_ascii_case("debug") {
+        tracing::Level::DEBUG
+    } else if level.eq_ignore_ascii_case("trace") {
+        tracing::Level::TRACE
+    } else {
+        tracing::Level::WARN
+    }
+}
+
+/// Initialises the global `tracing` subscriber from the configuration's
+/// `log_level` (see [`tracing_level_for`]), writing to stderr so log
+/// output can never corrupt the TUI on stdout (during the TUI, log lines
+/// simply interleave on the shared terminal, which is standard for
+/// stderr loggers).
+///
+/// This is the composition root, so subscriber setup lives here; the CLI
+/// calls it before creating/starting the terminal. Initialisation is
+/// fallible-tolerant: if a global subscriber has already been set (for
+/// example by an earlier call), the [`tracing::subscriber::set_global_default`]
+/// error is ignored and the existing subscriber is kept — this function
+/// never panics.
+pub fn init_logging(config: &tide_config_model::Config) {
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_max_level(tracing_subscriber::filter::LevelFilter::from(
+            tracing_level_for(&config.log_level),
+        ))
+        .with_ansi(false)
+        .finish();
+    let _ = tracing::subscriber::set_global_default(subscriber);
 }
 
 /// Fuzzy search provider (nucleo behind `tide-search-api`).
@@ -355,5 +419,63 @@ mod tests {
     fn clipboard_choice_follows_probe() {
         assert_eq!(choose_clipboard(true), ClipboardChoice::Arboard);
         assert_eq!(choose_clipboard(false), ClipboardChoice::Memory);
+    }
+
+    fn config_with_theme(theme: &str) -> tide_config_model::Config {
+        tide_config_model::Config {
+            theme: theme.to_owned(),
+            ..tide_config_model::Config::default()
+        }
+    }
+
+    #[test]
+    fn theme_for_config_selects_light_case_insensitively() {
+        for theme in ["light", "Light", "LIGHT", " light "] {
+            assert_eq!(
+                theme_for_config(&config_with_theme(theme)).name(),
+                "light",
+                "{theme:?} must select the light theme"
+            );
+        }
+    }
+
+    #[test]
+    fn theme_for_config_falls_back_to_dark_for_dark_default_and_unknown() {
+        for theme in ["dark", "Dark", "default", "solarized-dark", ""] {
+            assert_eq!(
+                theme_for_config(&config_with_theme(theme)).name(),
+                "dark",
+                "{theme:?} must fall back to the dark theme"
+            );
+        }
+        assert_eq!(builtin_theme().name(), "dark");
+    }
+
+    #[test]
+    fn tracing_level_for_parses_known_levels_case_insensitively() {
+        assert_eq!(tracing_level_for("error"), tracing::Level::ERROR);
+        assert_eq!(tracing_level_for("warn"), tracing::Level::WARN);
+        assert_eq!(tracing_level_for("info"), tracing::Level::INFO);
+        assert_eq!(tracing_level_for("debug"), tracing::Level::DEBUG);
+        assert_eq!(tracing_level_for("trace"), tracing::Level::TRACE);
+        assert_eq!(tracing_level_for(" INFO "), tracing::Level::INFO);
+        assert_eq!(tracing_level_for("Debug"), tracing::Level::DEBUG);
+        assert_eq!(tracing_level_for("TRACE"), tracing::Level::TRACE);
+    }
+
+    #[test]
+    fn tracing_level_for_falls_back_to_warn_for_unknown_levels() {
+        for level in ["", "  ", "bogus", "warning", "off", "1"] {
+            assert_eq!(
+                tracing_level_for(level),
+                tracing::Level::WARN,
+                "{level:?} must fall back to WARN"
+            );
+        }
+        // The configured default ("info") parses as INFO, not the fallback.
+        assert_eq!(
+            tracing_level_for(&tide_config_model::Config::default().log_level),
+            tracing::Level::INFO
+        );
     }
 }

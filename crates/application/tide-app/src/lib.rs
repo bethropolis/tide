@@ -159,7 +159,9 @@ pub struct App<B: TextBuffer, P: MarkdownParser> {
     scroll_line: usize,
     saved_revision: Revision,
     status: String,
-    /// Typed configuration (tab width reaches layout; see `refresh`).
+    /// Typed configuration (tab width reaches layout; see `refresh`;
+    /// `editor.scroll_off` reaches cursor visibility; see
+    /// `ensure_cursor_visible`).
     config: Config,
     /// Optional syntax highlighter wired by the composition root; used
     /// by every subsequent layout pass when present.
@@ -415,6 +417,10 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
 
     /// Attaches typed configuration (builder style) and re-lays out so
     /// settings such as `editor.tab_width` take effect immediately.
+    /// `editor.scroll_off` takes effect on the next cursor-visibility
+    /// adjustment (`ensure_cursor_visible`, run after cursor moves,
+    /// external reloads, and session restore) — `refresh` alone does not
+    /// move `scroll_line`.
     #[must_use]
     pub fn with_config(mut self, config: Config) -> Self {
         self.config = config;
@@ -1361,16 +1367,41 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         }
     }
 
+    /// Scrolls so the cursor is visible with a context margin.
+    ///
+    /// The effective margin is `config.editor.scroll_off`, clamped to at
+    /// most half the body height (`(rows - 1) / 2`, so the top and bottom
+    /// margins can never overlap): the cursor is kept at least that many
+    /// lines away from the top and bottom edges of the window whenever
+    /// the body height — and, near the start/end of the document, the
+    /// document itself — allows it. `scroll_off == 0` reproduces the
+    /// previous minimal behaviour exactly (cursor pinned to the edge it
+    /// crossed). The result is finally clamped to the last full window
+    /// (`line_count - rows`), preserving the `scroll_line <= max_scroll`
+    /// invariant the wheel handler and session restore already maintain,
+    /// so a margin near the end of the document never overscrolls into
+    /// blank rows past the last line.
     fn ensure_cursor_visible(&mut self) {
         let Some(pos) = position_of_source(&self.model, self.cursor) else {
             return;
         };
         let rows = self.body_rows();
-        if pos.line < self.scroll_line {
-            self.scroll_line = pos.line;
-        } else if pos.line >= self.scroll_line + rows {
-            self.scroll_line = pos.line + 1 - rows;
+        let margin = self
+            .config
+            .editor
+            .scroll_off
+            .min(rows.saturating_sub(1) / 2);
+        if pos.line < self.scroll_line.saturating_add(margin) {
+            self.scroll_line = pos.line.saturating_sub(margin);
+        } else if pos.line >= self.scroll_line.saturating_add(rows).saturating_sub(margin) {
+            self.scroll_line = pos
+                .line
+                .saturating_add(margin)
+                .saturating_add(1)
+                .saturating_sub(rows);
         }
+        let max_scroll = self.model.line_count().saturating_sub(rows);
+        self.scroll_line = self.scroll_line.min(max_scroll);
     }
 
     /// Re-parses and re-lays out from the current buffer (revision-tagged).
@@ -1883,6 +1914,97 @@ mod tests {
         let default_app = make_app("a\tb");
         assert_eq!(default_app.view().model.lines[0].text(), "a    b");
         let _ = &mut app;
+    }
+
+    /// Thirty short lines (7 source bytes each), so model line `n`
+    /// starts at byte `7 * n` and the cursor (column 0) sits there.
+    /// `make_app` is 10 rows high, i.e. a 9-row body.
+    fn numbered_lines(count: usize) -> String {
+        (0..count).map(|i| format!("line{i:02}\n")).collect()
+    }
+
+    fn app_with_scroll_off(source: &str, scroll_off: usize) -> App<CropBuffer, PulldownParser> {
+        let mut config = tide_config_model::Config::default();
+        config.editor.scroll_off = scroll_off;
+        make_app(source).with_config(config)
+    }
+
+    fn move_cursor(app: &mut App<CropBuffer, PulldownParser>, code: KC, count: usize) {
+        for _ in 0..count {
+            app.handle_event(key(code.clone())).expect("cursor move");
+        }
+    }
+
+    #[test]
+    fn scroll_off_keeps_context_lines_around_cursor() {
+        let mut app = app_with_scroll_off(&numbered_lines(30), 3);
+        // Down to line 10: the window only starts scrolling once the
+        // cursor would come within 3 lines of the bottom edge, leaving
+        // lines 11-13 visible below it (window 5..=13, cursor row 5).
+        move_cursor(&mut app, KC::Down, 10);
+        assert_eq!(app.cursor_byte(), 70, "cursor on line 10");
+        assert_eq!(app.view().scroll_line, 5);
+        // Back up to line 4: symmetrically, 3 lines stay visible above
+        // the cursor (window 1..=9, cursor row 3).
+        move_cursor(&mut app, KC::Up, 6);
+        assert_eq!(app.cursor_byte(), 28, "cursor on line 4");
+        assert_eq!(app.view().scroll_line, 1);
+    }
+
+    #[test]
+    fn scroll_off_zero_preserves_minimal_scrolling() {
+        let mut app = app_with_scroll_off(&numbered_lines(30), 0);
+        // With no margin the cursor pins to the bottom edge it crosses:
+        // line 9 is the first line past the 9-row window.
+        move_cursor(&mut app, KC::Down, 9);
+        assert_eq!(app.cursor_byte(), 63, "cursor on line 9");
+        assert_eq!(app.view().scroll_line, 1);
+        move_cursor(&mut app, KC::Down, 3);
+        assert_eq!(app.view().scroll_line, 4, "cursor on line 12");
+        // And to the top edge on the way back up.
+        move_cursor(&mut app, KC::Up, 9);
+        assert_eq!(app.cursor_byte(), 21, "cursor on line 3");
+        assert_eq!(app.view().scroll_line, 3);
+    }
+
+    #[test]
+    fn scroll_off_huge_value_clamps_to_half_body_height() {
+        // Body height 9 -> margin clamps to (9 - 1) / 2 = 4, however
+        // large the configured value is.
+        let mut app = app_with_scroll_off(&numbered_lines(30), usize::MAX);
+        move_cursor(&mut app, KC::Down, 10);
+        assert_eq!(app.cursor_byte(), 70, "cursor on line 10");
+        assert_eq!(app.view().scroll_line, 6, "window 6..=14, cursor row 4");
+        // At the end of the document the window clamps to the last full
+        // page instead of overscrolling past the final line.
+        move_cursor(&mut app, KC::Down, 25);
+        let view = app.view();
+        let max_scroll = view.model.line_count().saturating_sub(9);
+        assert_eq!(view.scroll_line, max_scroll);
+        let (line, _) = view.cursor.expect("cursor mapped");
+        assert!(
+            (view.scroll_line..view.scroll_line + 9).contains(&line),
+            "cursor line {line} inside window starting {}",
+            view.scroll_line
+        );
+    }
+
+    #[test]
+    fn scroll_off_change_via_with_config_applies_on_next_cursor_move() {
+        let mut app = app_with_scroll_off(&numbered_lines(30), 0);
+        move_cursor(&mut app, KC::Down, 12);
+        assert_eq!(app.view().scroll_line, 4, "minimal scrolling at line 12");
+
+        let mut config = tide_config_model::Config::default();
+        config.editor.scroll_off = 3;
+        let mut app = app.with_config(config);
+        assert_eq!(app.config().editor.scroll_off, 3);
+        // `with_config` refreshes but does not itself scroll; the next
+        // cursor move runs `ensure_cursor_visible` with the new margin,
+        // scrolling so 3 lines remain below the cursor (window 8..=16).
+        move_cursor(&mut app, KC::Down, 1);
+        assert_eq!(app.cursor_byte(), 91, "cursor on line 13");
+        assert_eq!(app.view().scroll_line, 8);
     }
 
     #[test]
