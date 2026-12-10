@@ -28,8 +28,8 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     ///   slice the renderer drew, so windowed trees taller than the
     ///   terminal click the entry actually shown); clicking the
     ///   already-selected row again activates it, exactly like Enter
-    ///   (toggles a directory, or opens a file and closes the
-    ///   sidebar). Clicks on the status row or on blank sidebar rows
+    ///   (toggles a directory, or opens a file leaving the sidebar
+    ///   open). Clicks on the status row or on blank sidebar rows
     ///   below the last drawn entry are ignored (no entry is drawn
     ///   there, so they must not clamp-activate the last entry).
     /// - The wheel scrolls the document by 3 lines (cursor unmoved);

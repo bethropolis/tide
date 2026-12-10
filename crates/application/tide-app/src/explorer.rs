@@ -29,6 +29,13 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         self
     }
 
+    /// Current explorer tree if wired (callers use `tree.root()` to
+    /// rebuild in place).
+    #[must_use]
+    pub fn explorer_tree(&self) -> Option<&ExplorerTree> {
+        self.explorer.as_ref()
+    }
+
     /// Sets whether the explorer sidebar starts visible (builder
     /// style). The composition root opens it by default when a tree
     /// was built, so the editor launches with the sidebar showing;
@@ -178,7 +185,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
 
     /// Activates the currently selected explorer entry (the shared
     /// Enter / second-click behaviour): toggles a directory in place,
-    /// or opens a file and closes the sidebar.
+    /// or opens a file (the sidebar stays open).
     pub(crate) fn activate_explorer_selected(&mut self) -> Result<Action, AppError> {
         match self.selected_explorer_entry() {
             Some(entry) if entry.is_dir => {
@@ -187,7 +194,6 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                 Ok(Action::Redraw)
             }
             Some(entry) => {
-                self.show_explorer = false;
                 self.open_file(entry.path)?;
                 Ok(Action::Redraw)
             }
@@ -207,7 +213,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// - `Right`: expand the selected directory (consumed even if
     ///   already expanded); on a file, falls through to editing.
     /// - `Enter`: toggle the selected directory, or open the selected
-    ///   file (closing the sidebar, as before).
+    ///   file (the sidebar stays open).
     /// - `Esc`: close the sidebar.
     ///
     /// Returns `Some` when the key was consumed, `None` to fall through

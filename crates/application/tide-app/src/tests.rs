@@ -806,18 +806,24 @@ fn explorer_toggle_navigate_and_enter_opens_file() {
     app.handle_event(key(KC::Down)).expect("down");
     assert_eq!(app.view().overlay.sidebar_selected, 1);
     app.handle_event(key(KC::Enter)).expect("enter opens b");
-    assert!(!app.is_explorer_open());
+    // Opening a file keeps the sidebar open, still listing the
+    // entries, with the selection on the opened entry.
+    assert!(app.is_explorer_open());
     assert_eq!(app.buffer_text(), "bbb");
     assert_eq!(app.path(), Some(&dir.join("b.md")));
-    assert!(app.view().overlay.sidebar.is_empty());
-    // Ctrl+E reopens, Esc closes (without quitting).
-    app.handle_event(ctrl_key('e')).expect("reopen");
-    assert!(app.is_explorer_open());
+    assert_eq!(
+        app.view().overlay.sidebar,
+        vec!["\u{E73E} a.md", "\u{E73E} b.md"]
+    );
+    assert_eq!(app.view().overlay.sidebar_selected, 1);
+    // Esc closes (without quitting); Ctrl+E reopens.
     assert_eq!(
         app.handle_event(key(KC::Esc)).expect("esc closes"),
         Action::Redraw
     );
     assert!(!app.is_explorer_open());
+    app.handle_event(ctrl_key('e')).expect("reopen");
+    assert!(app.is_explorer_open());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1205,12 +1211,73 @@ fn explorer_click_selects_then_second_click_on_file_opens_it() {
     assert_eq!(app.view().overlay.sidebar_selected, 1);
     assert_eq!(app.buffer_text(), "orig", "selecting must not open");
     assert!(app.is_explorer_open());
-    // Second click on the already-selected row opens it, closing
-    // the sidebar (like Enter on a file).
+    // Second click on the already-selected row opens it, leaving
+    // the sidebar open (like Enter on a file).
     app.handle_event(mouse_down(0, 1)).expect("second click");
     assert_eq!(app.buffer_text(), "other body");
     assert_eq!(app.path(), Some(&other));
-    assert!(!app.is_explorer_open());
+    assert!(app.is_explorer_open());
+    assert_eq!(
+        app.view().overlay.sidebar,
+        vec![
+            format!("{} a.txt", txt_file_icon()),
+            "\u{E73E} other.md".to_string()
+        ]
+    );
+    assert_eq!(app.view().overlay.sidebar_selected, 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn explorer_opening_file_keeps_sidebar_open_for_enter_and_second_click() {
+    // Regression: opening a file from the explorer must not close
+    // the sidebar, via either Enter or a second click on the
+    // selected row. The sidebar still lists its entries, the
+    // selection stays on the opened entry, and only the buffer
+    // switches to the opened file.
+    let dir = unique_temp_dir("explorer-open-keeps-sidebar");
+    let a = dir.join("a.md");
+    let b = dir.join("b.md");
+    std::fs::write(&a, "aaa").expect("write a");
+    std::fs::write(&b, "bbb").expect("write b");
+    let tree =
+        tide_explorer::ExplorerTree::build(dir.clone(), [(a.clone(), false), (b.clone(), false)]);
+    let mut app = make_app("start")
+        .with_explorer(tree)
+        .with_files(vec![a.clone(), b.clone()]);
+    app.handle_event(ctrl_key('e')).expect("open explorer");
+    // Enter path: Down selects b.md, Enter opens it.
+    app.handle_event(key(KC::Down)).expect("down to b");
+    app.handle_event(key(KC::Enter)).expect("enter opens b");
+    assert!(
+        app.is_explorer_open(),
+        "Enter-opening a file must keep the sidebar open"
+    );
+    assert_eq!(app.buffer_text(), "bbb");
+    assert_eq!(app.path(), Some(&b));
+    assert_eq!(
+        app.view().overlay.sidebar,
+        vec!["\u{E73E} a.md", "\u{E73E} b.md"]
+    );
+    assert_eq!(app.view().overlay.sidebar_selected, 1);
+    // Second-click path: first click on a.md only selects it, the
+    // second click on the now-selected row opens it.
+    app.handle_event(mouse_down(0, 0))
+        .expect("first click on a");
+    assert_eq!(app.buffer_text(), "bbb", "selecting must not open");
+    app.handle_event(mouse_down(0, 0))
+        .expect("second click on a");
+    assert!(
+        app.is_explorer_open(),
+        "second-click-opening a file must keep the sidebar open"
+    );
+    assert_eq!(app.buffer_text(), "aaa");
+    assert_eq!(app.path(), Some(&a));
+    assert_eq!(
+        app.view().overlay.sidebar,
+        vec!["\u{E73E} a.md", "\u{E73E} b.md"]
+    );
+    assert_eq!(app.view().overlay.sidebar_selected, 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -14,7 +14,7 @@ explorer sidebar Up/Down move its selection by one entry and
 PageUp/PageDown by one visible page (clamped at both ends, consumed
 while the sidebar is open); a mouse click selects the clicked row;
 clicking the already-selected row again activates it like Enter
-(toggles a directory, or opens a file and closes the sidebar).
+(toggles a directory, or opens a file; the sidebar stays open).
 
 Nerd Font file icons are on by default: explorer sidebar lines and
 fuzzy palette items are prefixed with a single-glyph icon
