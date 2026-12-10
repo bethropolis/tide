@@ -64,6 +64,8 @@ struct Frame {
     task: Option<TaskState>,
     /// Table cell metadata for table-cell leaves.
     table_cell: Option<TableCellInfo>,
+    /// Footnote label for footnote-definition leaves (`[^label]: ...`).
+    footnote_label: Option<String>,
 }
 
 /// Open table context: column alignments from `Tag::Table`, plus the
@@ -188,12 +190,15 @@ impl MarkdownParser for PulldownParser {
                             frame.list_depth = list_depth;
                             stack.push(frame);
                         }
-                        Tag::FootnoteDefinition(_) => {
+                        Tag::FootnoteDefinition(label) => {
                             // Tide has no footnote-definition block kind; the
                             // definition is kept as an `Other` leaf so its
                             // paragraphs merge into it (see Tag::Paragraph)
-                            // instead of being dropped.
-                            stack.push(leaf(BlockKind::Other, range.start));
+                            // instead of being dropped. The bare label is
+                            // carried machine-readably in `footnote_label`.
+                            let mut frame = leaf(BlockKind::Other, range.start);
+                            frame.footnote_label = non_empty(&label);
+                            stack.push(frame);
                         }
                         Tag::Table(alignments) => {
                             // pulldown 0.13: `Tag::Table(Vec<Alignment>)`
@@ -259,6 +264,7 @@ impl MarkdownParser for PulldownParser {
                             list_depth: 0,
                             task: None,
                             table_cell: None,
+                            footnote_label: None,
                         }),
                         Tag::List(start) => {
                             lists.push(ListCtx {
@@ -365,6 +371,7 @@ impl MarkdownParser for PulldownParser {
                                 list_depth: frame.list_depth,
                                 task: frame.task,
                                 table_cell: frame.table_cell,
+                                footnote_label: frame.footnote_label,
                             });
                         }
                     }
@@ -401,17 +408,16 @@ impl MarkdownParser for PulldownParser {
                 Event::FootnoteReference(label) => {
                     // Keep the reference visible in the plain text (as its
                     // label) instead of gluing surrounding words together.
-                    // Tide has no footnote inline kind (the enum is frozen);
-                    // the mapped range is the whole `[^label]` reference.
-                    // The bare label is cheaply available in the event, so
-                    // it is stored machine-readably in `label` on a
-                    // Link-kind span with no destination/title — see
-                    // `InlineSpan::label`. Destination-requiring queries
-                    // (`links_in_block`) exclude it.
+                    // The mapped range is the whole `[^label]` reference.
+                    // The bare label is available in the event, so it is
+                    // stored in both `text` and `label` on a
+                    // FootnoteReference span with no destination/title —
+                    // see `InlineSpan::label`. Destination-requiring
+                    // queries (`links_in_block`) exclude it.
                     append_mapped(&mut stack, source, &label, range.clone());
                     if let Some(frame) = nearest_leaf(&mut stack) {
                         frame.inlines.push(InlineSpan {
-                            kind: InlineKind::Link,
+                            kind: InlineKind::FootnoteReference,
                             source: SourceRange {
                                 start: range.start,
                                 end: range.end,
@@ -472,6 +478,7 @@ fn leaf(kind: BlockKind, start: usize) -> Frame {
         list_depth: 0,
         task: None,
         table_cell: None,
+        footnote_label: None,
     }
 }
 
@@ -487,6 +494,7 @@ fn structural(start: usize) -> Frame {
         list_depth: 0,
         task: None,
         table_cell: None,
+        footnote_label: None,
     }
 }
 
@@ -948,21 +956,42 @@ mod tests {
 
     #[test]
     fn footnote_reference_label_stored_in_span_label() {
-        // No InlineKind::Footnote variant exists (enum frozen): the
-        // reference is a Link span with destination None and the bare
-        // label in `label` (see InlineSpan::label docs).
-        let doc = parse("Text[^n].\n\n[^n]: note\n");
+        // The reference is a FootnoteReference span with destination
+        // None and the bare label in both `text` and `label` (see
+        // InlineSpan::label docs); its source covers the whole
+        // `[^n]` reference.
+        let source = "Text[^n].\n\n[^n]: note\n";
+        let doc = parse(source);
         let span = doc.blocks[0]
             .inlines
             .iter()
             .find(|span| span.label.as_deref() == Some("n"))
             .unwrap_or_else(|| panic!("spans: {:?}", doc.blocks[0].inlines));
-        assert_eq!(span.kind, InlineKind::Link);
+        assert_eq!(span.kind, InlineKind::FootnoteReference);
         assert_eq!(span.text, "n");
         assert_eq!(span.destination, None);
         assert_eq!(span.title, None);
+        assert_eq!(&source[span.source.start..span.source.end], "[^n]");
         // ...and the label text still appears in the block's plain text.
         assert_eq!(doc.blocks[0].text, "Textn.");
+    }
+
+    #[test]
+    fn footnote_definition_label_on_block() {
+        let doc = parse("Text[^n].\n\n[^n]: note\n");
+        // The definition stays an `Other` block carrying its label; the
+        // referencing paragraph carries no definition label.
+        assert_eq!(doc.blocks[0].footnote_label, None);
+        let definition = doc
+            .blocks
+            .iter()
+            .find(|block| block.text.contains("note"))
+            .unwrap_or_else(|| panic!("blocks: {:?}", doc.blocks));
+        assert_eq!(definition.kind, BlockKind::Other);
+        assert_eq!(definition.footnote_label.as_deref(), Some("n"));
+        // Non-definition blocks have no label.
+        let para = parse("hello\n");
+        assert_eq!(para.blocks[0].footnote_label, None);
     }
 
     #[test]

@@ -124,6 +124,24 @@ impl Theme {
             },
         );
         put(
+            "footnote",
+            Style {
+                foreground: Some((203, 166, 247)),
+                italic: true,
+                ..Style::default()
+            },
+        );
+        put(
+            "table_header",
+            Style {
+                foreground: Some(text),
+                bold: true,
+                ..Style::default()
+            },
+        );
+        put("task_checked", Style::fg((166, 227, 161)));
+        put("task_unchecked", Style::fg((249, 226, 175)));
+        put(
             "rule",
             Style {
                 foreground: Some((108, 112, 134)),
@@ -338,6 +356,24 @@ impl Theme {
             },
         );
         put(
+            "footnote",
+            Style {
+                foreground: Some((130, 60, 190)),
+                italic: true,
+                ..Style::default()
+            },
+        );
+        put(
+            "table_header",
+            Style {
+                foreground: Some(text),
+                bold: true,
+                ..Style::default()
+            },
+        );
+        put("task_checked", Style::fg((30, 120, 70)));
+        put("task_unchecked", Style::fg((160, 110, 20)));
+        put(
             "rule",
             Style {
                 foreground: Some((140, 140, 140)),
@@ -496,6 +532,38 @@ mod tests {
         assert_eq!(
             Theme::dark().style("text").foreground,
             Some((205, 214, 244))
+        );
+    }
+
+    #[test]
+    fn wave3_rendering_styles_exist_in_both_themes() {
+        let dark = Theme::dark();
+        let light = Theme::light();
+        // Exact style-name parity (light mirrors dark), including the
+        // wave-3 rendering names.
+        assert_eq!(dark.style_names(), light.style_names());
+        for name in [
+            "link",
+            "footnote",
+            "table_header",
+            "task_checked",
+            "task_unchecked",
+        ] {
+            assert!(dark.has_style(name), "dark missing {name}");
+            assert!(light.has_style(name), "light missing {name}");
+        }
+        // Link is underlined in both themes; table headers are bold.
+        assert!(dark.style("link").underline);
+        assert!(light.style("link").underline);
+        assert!(dark.style("table_header").bold);
+        assert!(light.style("table_header").bold);
+        assert_ne!(
+            dark.style("task_checked").foreground,
+            dark.style("task_unchecked").foreground
+        );
+        assert_ne!(
+            light.style("task_checked").foreground,
+            light.style("task_unchecked").foreground
         );
     }
 

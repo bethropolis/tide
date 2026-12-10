@@ -51,6 +51,10 @@ pub enum InlineKind {
     Link,
     /// `![alt](src)`
     Image,
+    /// `[^label]` footnote reference in prose. `InlineSpan::text` and
+    /// `InlineSpan::label` carry the bare label, `destination`/`title`
+    /// are `None`, and `source` covers the whole `[^label]`.
+    FootnoteReference,
 }
 
 /// Checked state of a GFM task-list item (`- [ ]` / `- [x]`).
@@ -110,12 +114,11 @@ pub struct InlineSpan {
     /// Reference/footnote label identity, if any.
     ///
     /// For reference-style links/images this is the pulldown `id`
-    /// (`world` in `[hello][world]`). Footnote references have no
-    /// [`InlineKind`] variant (the enum is frozen for compatibility), so
-    /// the pulldown adapter emits them as a [`InlineKind::Link`] span
-    /// with `destination: None`, `title: None`, and `label: Some(label)`
-    /// (the `[^label]` identifier); `links_in_block`-style queries that
-    /// require a destination therefore exclude footnote references.
+    /// (`world` in `[hello][world]`). For
+    /// [`InlineKind::FootnoteReference`] spans this is the bare footnote
+    /// identifier (the `n` in `[^n]`), with `destination: None` and
+    /// `title: None`; `links_in_block`-style queries that require a
+    /// destination therefore exclude footnote references.
     pub label: Option<String>,
 }
 
@@ -150,6 +153,10 @@ pub struct Block {
     pub task: Option<TaskState>,
     /// Table position/metadata if this block is a table cell, else `None`.
     pub table_cell: Option<TableCellInfo>,
+    /// Footnote label if this block is a footnote definition
+    /// (`[^label]: ...`, kept as [`BlockKind::Other`]), else `None`.
+    /// The bare label, without the `[^` / `]` delimiters.
+    pub footnote_label: Option<String>,
 }
 
 impl Block {
@@ -165,6 +172,7 @@ impl Block {
             list_depth: 0,
             task: None,
             table_cell: None,
+            footnote_label: None,
         }
     }
 
@@ -489,6 +497,7 @@ mod tests {
         assert_eq!(block.list_depth, 0);
         assert_eq!(block.task, None);
         assert_eq!(block.table_cell, None);
+        assert_eq!(block.footnote_label, None);
         assert_eq!(TableAlign::default(), TableAlign::None);
         let info = TableCellInfo {
             header: true,

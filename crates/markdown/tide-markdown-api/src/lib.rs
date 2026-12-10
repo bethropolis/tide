@@ -104,8 +104,9 @@ pub fn inlines_of_kind(block: &Block, kind: InlineKind) -> Vec<&InlineSpan> {
 /// document order.
 ///
 /// Footnote-reference spans (see [`InlineSpan::label`]) are
-/// [`InlineKind::Link`] spans with `destination: None` and are therefore
-/// excluded, as are link-kind spans a parser could not resolve.
+/// [`InlineKind::FootnoteReference`] spans with `destination: None` and
+/// are therefore excluded, as are link-kind spans a parser could not
+/// resolve.
 #[must_use]
 pub fn links_in_block(block: &Block) -> Vec<&InlineSpan> {
     block
@@ -254,10 +255,12 @@ mod tests {
         assert_eq!(b.list_depth, 0);
         assert_eq!(b.task, None);
         assert_eq!(b.table_cell, None);
+        assert_eq!(b.footnote_label, None);
         b.inlines = vec![
             span(InlineKind::Link, Some("https://example.com")),
             span(InlineKind::Image, Some("img.png")),
-            span(InlineKind::Link, None), // footnote-style: no destination
+            span(InlineKind::Link, None), // unresolved link: no destination
+            span(InlineKind::FootnoteReference, None),
             span(InlineKind::Strong, Some("not-a-link")),
         ];
         let links = links_in_block(&b);
