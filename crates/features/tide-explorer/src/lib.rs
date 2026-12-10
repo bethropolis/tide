@@ -8,8 +8,16 @@
 //! of path components relative to the tree root, so direct children of
 //! the root are depth `1`. The root itself is represented by
 //! [`ExplorerTree::root`], not by a node.
+//!
+//! The [`icons`] module maps paths to Nerd Font file/folder glyphs
+//! (Devicons + Font Awesome 4.7); `folder_icon`/`file_icon` are
+//! re-exported at the crate root.
 
 #![forbid(unsafe_code)]
+
+pub mod icons;
+
+pub use icons::{file_icon, folder_icon};
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
