@@ -217,6 +217,9 @@ fn source_lines(block: &Block, source: &str, style: &str, tab_width: usize) -> V
     let mut lines = Vec::new();
     let mut offset = start;
     for chunk in slice.split_inclusive('\n') {
+        // Advance by the raw chunk length (including '\n' and any '\r'),
+        // so CRLF sources do not drift by one byte per line.
+        let raw_len = chunk.len();
         let chunk = chunk.strip_suffix('\n').unwrap_or(chunk);
         let chunk = chunk.strip_suffix('\r').unwrap_or(chunk);
         let mut sources = Vec::new();
@@ -230,10 +233,7 @@ fn source_lines(block: &Block, source: &str, style: &str, tab_width: usize) -> V
         }
         let (text, sources) = expand_tabs(chunk, &sources, tab_width);
         lines.push(Line::with_spans(vec![make_span(text, style, sources)]));
-        offset += chunk.len() + 1; // + the '\n' (or '\r\n' approximation)
-        if offset > end {
-            offset = end;
-        }
+        offset = (offset + raw_len).min(end);
     }
     if lines.is_empty() {
         lines.push(Line::new());
@@ -310,7 +310,7 @@ fn code_lines(block: &Block, tab_width: usize, syntax: Option<&[HighlightedSpan]
     for (i, grapheme) in block.text.graphemes(true).enumerate() {
         let offset = byte_offset;
         byte_offset += grapheme.len();
-        if grapheme == "\n" {
+        if grapheme == "\n" || grapheme == "\r\n" || grapheme == "\r" {
             lines.push(Line::with_spans(spans_from_styled(
                 std::mem::take(&mut current),
                 tab_width,
@@ -373,6 +373,7 @@ fn revealed_code_lines(
     let mut lines = Vec::new();
     let mut offset = start;
     for chunk in slice.split_inclusive('\n') {
+        let raw_len = chunk.len();
         let chunk = chunk.strip_suffix('\n').unwrap_or(chunk);
         let chunk = chunk.strip_suffix('\r').unwrap_or(chunk);
         let mut entries: Vec<StyledGrapheme> = Vec::new();
@@ -397,10 +398,7 @@ fn revealed_code_lines(
         lines.push(Line::with_spans(spans_from_styled(
             entries, tab_width, "source",
         )));
-        offset += chunk.len() + 1; // + the '\n' (or '\r\n' approximation, as in `source_lines`)
-        if offset > end {
-            offset = end;
-        }
+        offset = (offset + raw_len).min(end);
     }
     if lines.is_empty() {
         lines.push(Line::new());
@@ -488,7 +486,12 @@ fn rendered_lines(block: &Block, opts: LayoutOptions) -> Vec<Line> {
         sources: Vec::new(),
     };
     for (i, grapheme) in block.text.graphemes(true).enumerate() {
-        if grapheme == " " || grapheme == "\n" || grapheme == "\t" {
+        if grapheme == " "
+            || grapheme == "\n"
+            || grapheme == "\r\n"
+            || grapheme == "\r"
+            || grapheme == "\t"
+        {
             if !current.text.is_empty() {
                 words.push(std::mem::take(&mut current));
             }
@@ -866,6 +869,33 @@ mod tests {
                 .all(|span| span.text != "fn"),
             "selected keyword graphemes must not keep the keyword style: {model:?}"
         );
+    }
+
+    #[test]
+    fn crlf_revealed_source_lines_keep_exact_offsets() {
+        let source = "Hello **brave**\r\nsecond line";
+        let model = lay(source, Some(8), 40);
+        let texts: Vec<String> = model.lines.iter().map(|l| l.text()).collect();
+        assert_eq!(texts, vec!["Hello **brave**", "second line"], "{texts:?}");
+        let second_start = source.find("second").expect("second offset");
+        let first_source = model.lines[1].spans[0].grapheme_sources[0];
+        assert_eq!(
+            first_source,
+            SourceRange {
+                start: second_start,
+                end: second_start + 1,
+            },
+            "second visual line must not drift by the CR byte"
+        );
+    }
+
+    #[test]
+    fn crlf_code_block_lines_drop_cr() {
+        let source = "```\r\nlet x = 1;\r\n```";
+        let model = lay(source, None, 40);
+        let texts: Vec<String> = model.lines.iter().map(|l| l.text()).collect();
+        assert!(texts.iter().any(|t| t == "let x = 1;"), "{texts:?}");
+        assert!(texts.iter().all(|t| !t.contains('\r')), "{texts:?}");
     }
 
     #[test]

@@ -55,6 +55,10 @@ struct ListCtx {
 }
 
 impl MarkdownParser for PulldownParser {
+    fn capabilities(&self) -> tide_markdown_api::ParserCapabilities {
+        tide_markdown_api::ParserCapabilities::gfm_full()
+    }
+
     fn parse(&self, source: &str, revision: Revision) -> Result<Document, ParseError> {
         let parser = Parser::new_ext(source, Self::options());
         let mut document = Document::new(revision);
@@ -66,19 +70,38 @@ impl MarkdownParser for PulldownParser {
                 Event::Start(tag) => {
                     let in_quote = stack.iter().any(|f| f.in_blockquote);
                     match tag {
-                        Tag::Paragraph => stack.push(Frame {
-                            leaf_kind: Some(if in_quote {
-                                BlockKind::BlockQuote { level: 1 }
+                        Tag::Paragraph => {
+                            // A paragraph directly inside a list item (loose
+                            // list) or a footnote definition carries no block
+                            // of its own in Tide's flat model: its text flows
+                            // into the enclosing item/definition block via
+                            // append_mapped's nearest-leaf rule. A blockquote
+                            // paragraph instead keeps its own block (with
+                            // nesting depth); `in_quote` is checked first, so
+                            // a quoted paragraph inside a list item stays a
+                            // blockquote block.
+                            if in_quote {
+                                let level = u8::try_from(
+                                    stack.iter().filter(|f| f.in_blockquote).count() + 1,
+                                )
+                                .unwrap_or(u8::MAX);
+                                stack.push(leaf(BlockKind::BlockQuote { level }, range.start));
+                            } else if enclosing_container(&stack) {
+                                if let Some(frame) = nearest_leaf(&mut stack)
+                                    && !frame.text.is_empty()
+                                    && !frame.text.ends_with([' ', '\n'])
+                                {
+                                    frame.text.push(' ');
+                                    frame.grapheme_sources.push(SourceRange {
+                                        start: range.start,
+                                        end: range.start,
+                                    });
+                                }
+                                stack.push(structural(range.start));
                             } else {
-                                BlockKind::Paragraph
-                            }),
-                            start: range.start,
-                            in_blockquote: false,
-                            text: String::new(),
-                            grapheme_sources: Vec::new(),
-                            inlines: Vec::new(),
-                            inline_stack: Vec::new(),
-                        }),
+                                stack.push(leaf(BlockKind::Paragraph, range.start));
+                            }
+                        }
                         Tag::Heading { level, .. } => {
                             stack.push(leaf(BlockKind::Heading { level: level as u8 }, range.start))
                         }
@@ -98,16 +121,29 @@ impl MarkdownParser for PulldownParser {
                                 .push(leaf(BlockKind::CodeBlock { language, fenced }, range.start));
                         }
                         Tag::Item => {
+                            // Tide's flat model has no list-depth field, so
+                            // nesting depth is encoded as indentation in the
+                            // rendered prefix ("  - " for a second-level
+                            // item). Layout renders the prefix verbatim and
+                            // indents wrapped continuation lines to match.
+                            let indent = "  ".repeat(lists.len().saturating_sub(1));
                             let prefix = match lists.last_mut() {
                                 Some(ctx) if ctx.ordered => {
                                     let p = format!("{}. ", ctx.next_number);
                                     ctx.next_number += 1;
-                                    p
+                                    format!("{indent}{p}")
                                 }
-                                Some(_) => "- ".to_owned(),
+                                Some(_) => format!("{indent}- "),
                                 None => "- ".to_owned(),
                             };
                             stack.push(leaf(BlockKind::ListItem { prefix }, range.start));
+                        }
+                        Tag::FootnoteDefinition(_) => {
+                            // Tide has no footnote-definition block kind; the
+                            // definition is kept as an `Other` leaf so its
+                            // paragraphs merge into it (see Tag::Paragraph)
+                            // instead of being dropped.
+                            stack.push(leaf(BlockKind::Other, range.start));
                         }
                         Tag::TableCell => {
                             stack.push(leaf(BlockKind::TableCell, range.start));
@@ -208,7 +244,14 @@ impl MarkdownParser for PulldownParser {
                 Event::HardBreak => {
                     append_mapped(&mut stack, source, "\n", range.clone());
                 }
-                Event::InlineHtml(_) | Event::FootnoteReference(_) => {}
+                Event::InlineHtml(_) => {}
+                Event::FootnoteReference(label) => {
+                    // Keep the reference visible in the plain text (as its
+                    // label) instead of gluing surrounding words together.
+                    // Tide has no footnote inline kind; the mapped range is
+                    // the whole `[^label]` reference in the source.
+                    append_mapped(&mut stack, source, &label, range.clone());
+                }
                 Event::Rule => {
                     document.blocks.push(Block::new(
                         BlockKind::ThematicBreak,
@@ -220,10 +263,16 @@ impl MarkdownParser for PulldownParser {
                 }
                 Event::TaskListMarker(checked) => {
                     let marker = if checked { "[x] " } else { "[ ] " };
-                    append_mapped(&mut stack, source, marker, range.clone());
+                    append_task_marker(&mut stack, source, marker, range.clone());
                 }
             }
         }
+
+        // Container blocks (list items, footnote definitions) end *after*
+        // blocks nested inside them, so emission order is not document
+        // order for nested lists. A stable sort by source start restores
+        // it; sibling blocks are already ascending and unaffected.
+        document.blocks.sort_by_key(|block| block.source.start);
 
         Ok(document)
     }
@@ -256,6 +305,65 @@ fn structural(start: usize) -> Frame {
 /// The nearest enclosing leaf frame, if any.
 fn nearest_leaf(stack: &mut [Frame]) -> Option<&mut Frame> {
     stack.iter_mut().rev().find(|f| f.leaf_kind.is_some())
+}
+
+/// Whether the nearest enclosing leaf is a container whose paragraph
+/// children merge into it: a list item (loose lists) or a footnote
+/// definition (modelled as `BlockKind::Other`).
+fn enclosing_container(stack: &[Frame]) -> bool {
+    match stack.iter().rev().find(|f| f.leaf_kind.is_some()) {
+        Some(frame) => matches!(
+            frame.leaf_kind,
+            Some(BlockKind::ListItem { .. } | BlockKind::Other)
+        ),
+        None => false,
+    }
+}
+
+/// Appends a rendered task-list marker (`"[x] "` / `"[ ] "`) with a
+/// per-grapheme source map.
+///
+/// The event range covers the source marker (`[x]` / `[ ]`, possibly with
+/// the trailing space). When the range is exactly the text, mapping is
+/// exact; otherwise the first graphemes map onto the corresponding source
+/// bytes (`[`, the checkbox character, `]`) and a trailing rendered space
+/// beyond the source maps to a point at the range end — finer-grained
+/// than `append_mapped`'s whole-range fallback, so hit-testing a checkbox
+/// cell lands on the checkbox byte, not the `[`.
+fn append_task_marker(
+    stack: &mut [Frame],
+    source: &str,
+    text: &str,
+    range: std::ops::Range<usize>,
+) {
+    let Some(frame) = nearest_leaf(stack) else {
+        return;
+    };
+    let source_slice = source.get(range.clone()).unwrap_or("");
+    // Byte offset of each source char, in order.
+    let source_chars: Vec<usize> = source_slice
+        .char_indices()
+        .map(|(off, _)| range.start + off)
+        .collect();
+    for (i, grapheme) in text.graphemes(true).enumerate() {
+        // Graphemes beyond the source marker (the rendered trailing space
+        // when the range excludes it) rest as a point at the range end.
+        let grapheme_range = match source_chars.get(i) {
+            Some(&start) => {
+                let end = source_chars.get(i + 1).copied().unwrap_or(range.end);
+                SourceRange { start, end }
+            }
+            None => SourceRange {
+                start: range.end,
+                end: range.end,
+            },
+        };
+        frame.text.push_str(grapheme);
+        frame.grapheme_sources.push(grapheme_range);
+        for (_, _, inline_text) in &mut frame.inline_stack {
+            inline_text.push_str(grapheme);
+        }
+    }
 }
 
 /// Appends plain `text` (from source `range`) to the nearest leaf frame,
@@ -372,5 +480,111 @@ mod tests {
             .map(|b| b.text.as_str())
             .collect();
         assert_eq!(cells, ["A", "B", "1", "x"]);
+    }
+
+    #[test]
+    fn loose_list_items_merge_their_paragraphs() {
+        let doc = parse("- one\n\n- two\n\n");
+        let items: Vec<_> = doc
+            .blocks
+            .iter()
+            .filter(|b| matches!(b.kind, BlockKind::ListItem { .. }))
+            .collect();
+        assert_eq!(items.len(), 2, "blocks: {:?}", doc.blocks);
+        assert_eq!(items[0].text, "one");
+        assert_eq!(items[1].text, "two");
+        assert!(
+            doc.blocks.iter().all(|b| b.kind != BlockKind::Paragraph),
+            "loose items must not leak Paragraph blocks: {:?}",
+            doc.blocks
+        );
+    }
+
+    #[test]
+    fn multi_paragraph_list_item_joins_with_space() {
+        let doc = parse("- one\n\n  two\n");
+        assert_eq!(doc.blocks.len(), 1, "blocks: {:?}", doc.blocks);
+        assert_eq!(doc.blocks[0].text, "one two");
+    }
+
+    #[test]
+    fn nested_list_order_and_prefix_indent() {
+        let doc = parse("- a\n  - b\n- c\n");
+        let items: Vec<_> = doc
+            .blocks
+            .iter()
+            .filter_map(|b| match &b.kind {
+                BlockKind::ListItem { prefix } => Some((prefix.as_str(), b.text.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            items,
+            [("- ", "a"), ("  - ", "b"), ("- ", "c")],
+            "blocks must be in document order with depth in the prefix"
+        );
+    }
+
+    #[test]
+    fn blockquote_level_tracks_nesting() {
+        let doc = parse("> shallow\n\n> > deep\n");
+        let quotes: Vec<_> = doc
+            .blocks
+            .iter()
+            .filter_map(|b| match &b.kind {
+                BlockKind::BlockQuote { level } => Some((*level, b.text.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(quotes, [(1, "shallow"), (2, "deep")]);
+    }
+
+    #[test]
+    fn task_list_marker_maps_per_grapheme() {
+        let source = "- [x] done\n";
+        let doc = parse(source);
+        let item = &doc.blocks[0];
+        assert_eq!(item.text, "[x] done");
+        // 'x' (grapheme 1) maps onto the checkbox byte, not the whole
+        // marker range; '[' (grapheme 0) maps onto '['.
+        for (gi, want) in [(0usize, "["), (1, "x"), (2, "]")] {
+            let range = item.grapheme_source(gi).expect("marker grapheme");
+            assert_eq!(&source[range.start..range.end], want, "grapheme {gi}");
+        }
+    }
+
+    #[test]
+    fn crlf_code_block_maps_content_bytes() {
+        let source = "```\r\nlet x = 1;\r\n```\r\n";
+        let doc = parse(source);
+        let block = &doc.blocks[0];
+        assert!(matches!(block.kind, BlockKind::CodeBlock { .. }));
+        assert!(block.text.contains("let x = 1;"), "text: {:?}", block.text);
+        let l = block.text.find('l').expect("l in code text");
+        let gi = block.text[..l].graphemes(true).count();
+        let range = block.grapheme_source(gi).expect("l source");
+        assert_eq!(&source[range.start..range.end], "l");
+    }
+
+    #[test]
+    fn footnote_reference_and_definition_are_kept() {
+        let doc = parse("Text[^n].\n\n[^n]: note\n");
+        assert!(
+            doc.blocks.iter().any(|b| b.text.contains("note")),
+            "definition must survive as a block: {:?}",
+            doc.blocks
+        );
+        assert!(
+            doc.blocks.iter().any(|b| b.text.contains('n')),
+            "reference label must be visible: {:?}",
+            doc.blocks
+        );
+    }
+
+    #[test]
+    fn capabilities_report_gfm() {
+        use tide_markdown_api::MarkdownParser as _;
+        let caps = PulldownParser::new().capabilities();
+        assert!(caps.gfm && caps.tables && caps.task_lists && caps.footnotes);
     }
 }
