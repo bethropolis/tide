@@ -112,12 +112,16 @@ Conventional, non-modal editing, except while the fuzzy palette is open
 | Ctrl+A | Select all |
 | Typing, Backspace, Delete (with a selection) | Replace / delete the selection |
 | Ctrl+C / Ctrl+X / Ctrl+V | Copy / cut / paste (see Clipboard) |
+| Ctrl+T | Toggle the task marker (`[ ]` ↔ `[x]`) of the block containing the cursor |
+| Alt+Enter | Copy the destination of the link/image under the cursor to the clipboard (status shows it; no external opener). Alt rather than Ctrl because classic terminals send Ctrl+Enter as plain Enter |
 
 ### Explorer sidebar — Ctrl+E toggles
 
-Built once at startup from the opened file's parent directory (or the
-current directory), via the `ignore`-backed walker with a single-level
-filesystem fallback. Directories start expanded.
+Built at startup from the opened file's parent directory (or the current
+directory), via the `ignore`-backed walker with a single-level filesystem
+fallback, and rebuilt whenever the file watcher reports a change in that
+directory (collapsed/expanded state and selection are preserved; new
+directories start expanded). Directories start expanded.
 
 | Key | Action (while sidebar open) |
 |---|---|
@@ -238,11 +242,11 @@ Not yet wired into the app (library implementations exist):
 
 ## Limitations
 
-- Palette and explorer file lists are built **once at startup** from the
-  opened file's parent directory (or the current directory). Files created
-  or deleted during the session do not appear or disappear until restart,
-  and opening a file elsewhere does not rebuild the lists (the explorer
-  only expands to reveal the opened path if it is already in the tree).
+- Palette and explorer file lists are rebuilt on watcher events in the
+  opened file's parent directory (non-recursive: changes in subdirectories
+  do not trigger a rebuild), and opening a file elsewhere does not rebuild
+  the lists (the explorer only expands to reveal the opened path if it is
+  already in the tree).
 - Palette navigation is Up/Down/Enter/Esc only (plus mouse wheel); no
   mouse click-to-open, no PageUp/PageDown in the palette.
 - Explorer sidebar clicks select rows only; expand/collapse/open are

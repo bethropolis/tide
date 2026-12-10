@@ -424,7 +424,7 @@ update it when wiring changes, and keep claims greppable in source.
 | System clipboard with internal-yank fallback | `tide-clipboard-arboard` via `tide-bootstrap::build_app_with_config` (`ArboardClipboard::probe` + `choose_clipboard`); `tide-app::{copy_or_cut, paste_source}` |
 | Syntax highlighting (code blocks) | `tide-syntax-syntect` → `tide-layout::layout_with_syntax` in `App::refresh` |
 | Config load (`--config`, else XDG/`~/.config` path if present) | `tide-cli::resolve_config`; `editor.tab_width` reaches `LayoutOptions` |
-| Watch reload (non-recursive parent dir, re-aimed on file change, bursts coalesced) | `tide-watch-notify` via `tide-bootstrap::watcher()`; loop in `tide-cli::run`, reload in `App::handle_external_change` (never clobbers a modified buffer) |
+| Watch reload + list refresh (non-recursive parent dir, re-aimed on file change, bursts coalesced) | `tide-watch-notify` via `tide-bootstrap::watcher()`; loop in `tide-cli::run` rebuilds explorer/palette lists on any burst and reloads via `App::handle_external_change` on a current-file match (never clobbers a modified buffer) |
 | Session restore/save (`tide-session`, `session.toml` under the config dir, `./.tide/session.toml` fallback) | `tide-bootstrap` restores the active existing document (explicit CLI path wins, deleted files filtered, view state snapped/clamped); `tide-cli` saves on clean exit after terminal restore; save errors warn without affecting exit code; `App::save_session_to` persists a snapshot pruned of paths that no longer exist (`SessionSnapshot::pruned`), leaving the live session untouched |
 | `LayoutCache` (`tide-layout`) | Wired into `App::refresh` with a caller-supplied syntax epoch (bumped when the highlighter setter runs); `App::layout_cache_stats()` exposes hit/miss counters |
 | Parse cache (`tide-markdown-api::CachingParser`) | Wired into `App::refresh`, keyed by (revision, source hash, length), capacity 2; `App::parse_cache_stats()` exposes hit/miss counters. Any source change still reparses the full document — there is no incremental parse |
@@ -447,8 +447,8 @@ Wave 2 added machine-readable metadata to the document model
 
 | Metadata | Model / parse | Rendering in `tide-layout` today |
 |---|---|---|
-| Link/image `destination`, `title`, `label` on `InlineSpan` | Populated by `tide-markdown-pulldown` (incl. reference links). Footnote references are dedicated `InlineKind::FootnoteReference` spans (`destination: None`, `label: Some(..)`); definition blocks carry `Block.footnote_label`. Query helper: `tide-markdown-api::links_in_block`. | Destined links/images render in the `link` style; footnote references in `footnote`. Destination/title text is not displayed; there is no link-following command. |
-| Task state (`Block::task: Option<TaskState>`) | Populated from GFM task-list markers; the `[ ] ` / `[x] ` text also remains at the start of `Block::text`. Helper: `tasks()`. | The marker graphemes render in `task_checked` / `task_unchecked` styles. There is no toggle-task command in the app. |
+| Link/image `destination`, `title`, `label` on `InlineSpan` | Populated by `tide-markdown-pulldown` (incl. reference links). Footnote references are dedicated `InlineKind::FootnoteReference` spans (`destination: None`, `label: Some(..)`); definition blocks carry `Block.footnote_label`. Query helper: `tide-markdown-api::links_in_block`. | Destined links/images render in the `link` style; footnote references in `footnote`. Destination/title text is not displayed; `Alt+Enter` copies the destination to the clipboard (no external opener/link following). |
+| Task state (`Block::task: Option<TaskState>`) | Populated from GFM task-list markers; the `[ ] ` / `[x] ` text also remains at the start of `Block::text`. Helper: `tasks()`. | The marker graphemes render in `task_checked` / `task_unchecked` styles. `Ctrl+T` toggles the marker in source (undoable, cursor preserved). |
 | Table info (`Block::table_cell: Option<TableCellInfo>` — header flag, column alignment, column index) | Populated per cell by the pulldown adapter. Helper: `table_rows()` groups cells into rows. | Header cells render in `table_header`; single-line cells are padded to their column width per alignment (synthetic padding spaces carry zero-length sources). The model stays block-per-cell lines — no grid layout, and no padding in revealed-source mode. |
 | List depth (`Block::list_depth: u8`, 1-based; 0 for non-list blocks) | Populated by the pulldown adapter, mirroring the rendered prefix indentation. | Continuation indent is computed from `list_depth` (identical to the old prefix-derived value for parser-built documents); the marker prefix itself still renders from the `ListItem { prefix }` string. |
 
@@ -466,8 +466,8 @@ any source change still reparses the full document.
 
 ### Known gaps
 
-- The explorer/palette file lists are snapshots taken once in
-  `build_app_with_config`. There is no filesystem-change refresh of those
-  lists (the watcher only reloads the current buffer and re-aims its
-  directory).
+- The explorer/palette file lists are rebuilt on watcher events in the
+  opened file's parent directory (preserving expansion/selection; the
+  watcher is non-recursive, so subdirectory changes do not trigger a
+  rebuild or a buffer reload).
 - Record ADR supersession in a new ADR rather than rewriting history.
