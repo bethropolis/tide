@@ -7,7 +7,7 @@
 
 #![forbid(unsafe_code)]
 
-pub use tide_types::SourceRange;
+pub use tide_types::{ByteOffset, SourceRange};
 
 /// Stable semantic style names emitted in [`HighlightedSpan::style`].
 ///
@@ -142,8 +142,8 @@ pub trait SyntaxHighlighter: Send + Sync {
         } else {
             vec![HighlightedSpan::plain(
                 SourceRange {
-                    start: 0,
-                    end: source.len(),
+                    start: ByteOffset::ZERO,
+                    end: ByteOffset::from(source.len()),
                 },
                 source.to_string(),
             )]
@@ -195,7 +195,10 @@ mod tests {
 
     #[test]
     fn plain_helper_and_is_style() {
-        let span = HighlightedSpan::plain(SourceRange::try_new(0, 2).expect("valid range"), "hi");
+        let span = HighlightedSpan::plain(
+            SourceRange::try_new(ByteOffset(0), ByteOffset(2)).expect("valid range"),
+            "hi",
+        );
         assert!(span.is_style(style::PLAIN));
         assert!(!span.is_style(style::KEYWORD));
     }
@@ -216,19 +219,19 @@ mod tests {
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].text, "héllo");
         // Byte range, not char count ("é" is two bytes).
-        assert_eq!(spans[0].range.end, "héllo".len());
+        assert_eq!(spans[0].range.end, ByteOffset::from("héllo".len()));
         assert!(spans[0].is_style("plain"));
     }
 
     #[test]
     fn span_new_keeps_fields() {
         let span = HighlightedSpan::new(
-            SourceRange::try_new(2, 5).expect("valid range"),
+            SourceRange::try_new(ByteOffset(2), ByteOffset(5)).expect("valid range"),
             "keyword",
             "let",
         );
-        assert_eq!(span.range.start, 2);
-        assert_eq!(span.range.end, 5);
+        assert_eq!(span.range.start, ByteOffset(2));
+        assert_eq!(span.range.end, ByteOffset(5));
         assert_eq!(span.style, "keyword");
         assert_eq!(span.text, "let");
     }
