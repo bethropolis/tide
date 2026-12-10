@@ -429,7 +429,7 @@ update it when wiring changes, and keep claims greppable in source.
 | `LayoutCache` (`tide-layout`) | Wired into `App::refresh` with a caller-supplied syntax epoch (bumped when the highlighter setter runs); `App::layout_cache_stats()` exposes hit/miss counters |
 | Parse cache (`tide-markdown-api::CachingParser`) | Wired into `App::refresh`, keyed by (revision, source hash, length), capacity 2; `App::parse_cache_stats()` exposes hit/miss counters. Any source change still reparses the full document — there is no incremental parse |
 | Clipboard fallback | `tide-bootstrap` probes arboard and falls back to in-memory `MemoryClipboard` when headless |
-| Theme selection, `scroll_off`, `log_level` | `theme_for_config` maps `light` (case-insensitive, surrounding whitespace ignored) to `Theme::light()`, else dark; `scroll_off` is honored by cursor scrolling (clamped to half the body height); `log_level` initializes a stderr `tracing` subscriber (`init_logging`, called before terminal start; no log call sites yet) |
+| Theme selection, `scroll_off`, `file_icons`, `log_level` | `theme_for_config` maps `light` (case-insensitive, surrounding whitespace ignored) to `Theme::light()`, else dark; `scroll_off` is honored by cursor scrolling (clamped to half the body height); `file_icons` (default on) prefixes explorer/palette entries with Nerd Font glyphs from `tide_explorer::icons` (Devicons + Font Awesome; requires a Nerd Font terminal font, opt out with `file_icons = false`); `log_level` initializes a stderr `tracing` subscriber (`init_logging`, called before terminal start; no log call sites yet) |
 
 ### Library-level only — not wired into the app
 

@@ -65,6 +65,7 @@ log_level = "info"
 [editor]
 tab_width = 4    # 1..=64, validated — invalid values are errors, not clamped
 scroll_off = 3
+file_icons = true   # Nerd Font icons in the explorer + palette (default on)
 ```
 
 What the running app actually consumes today:
@@ -74,6 +75,13 @@ What the running app actually consumes today:
   `light` (case-insensitive, surrounding whitespace ignored) →
   `Theme::light()`; `dark`, `default`, and unknown names fall back to
   `Theme::dark()`.
+- `editor.file_icons` (default `true`) prefixes explorer sidebar entries
+  and palette items with Nerd Font glyphs (folder/file icons by name and
+  extension; mapping in `tide_explorer::icons`, Devicons + Font Awesome
+  codepoints). This requires a Nerd Font as your terminal font (e.g. any
+  `*Nerd`/`*NF` patched mono font); on terminals without one the glyphs
+  show as tofu boxes, so set `file_icons = false` there for plain names.
+  Icon glyphs in document text measure one cell (mono Nerd Fonts).
 - `editor.scroll_off` is honored by cursor scrolling (context lines kept
   around the cursor, clamped to half the body height). `log_level`
   initializes a stderr `tracing` subscriber at startup (invalid values
