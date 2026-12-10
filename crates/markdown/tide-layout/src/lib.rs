@@ -11,6 +11,8 @@
 //! always show their literal contents; fences appear only while the cursor
 //! is inside the block.
 
+use std::hash::{Hash, Hasher};
+
 use tide_document::{Block, BlockKind, Document};
 use tide_render_model::{Line, RenderModel, Span};
 use tide_syntax_api::{HighlightedSpan, SyntaxHighlighter};
@@ -98,6 +100,262 @@ pub fn layout_with_syntax(
         model.lines.extend(lines);
     }
     model
+}
+
+/// Default number of recent layout results a [`LayoutCache`] retains.
+pub const DEFAULT_LAYOUT_CACHE_CAPACITY: usize = 4;
+
+/// Hit/miss evidence counters for a [`LayoutCache`].
+///
+/// `hits` and `misses` are cumulative since creation or the last
+/// [`LayoutCache::clear`]; `entries` is the number of results currently
+/// retained (never more than the cache capacity).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CacheStats {
+    /// Calls served by cloning a retained model without recomputing.
+    pub hits: u64,
+    /// Calls recomputed via [`layout_with_syntax`].
+    pub misses: u64,
+    /// Results currently retained.
+    pub entries: usize,
+}
+
+/// Everything a cached entry's key is validated against.
+///
+/// A hit requires *every* field to match; any mismatch on any field is a
+/// miss and recomputes, so different inputs never receive stale output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LayoutCacheKey {
+    revision: Revision,
+    /// `DefaultHasher` digest of the source text.
+    ///
+    /// The hash is cache-validation only: two different sources that
+    /// collide under it (and share `source_len`, revision, etc.) would
+    /// be treated as the same source. That is a deliberate, documented
+    /// trade-off of keying on a hash instead of retaining a source copy;
+    /// `source_len` and `block_count` narrow the collision space but do
+    /// not remove it.
+    source_hash: u64,
+    source_len: usize,
+    block_count: usize,
+    /// `DefaultHasher` digest over the fields of every block that
+    /// layout reads (kind, source range, text, grapheme sources).
+    ///
+    /// This complements `revision`/`block_count`: the same source and
+    /// revision paired with a differently-built document (e.g. a
+    /// changed parser) must not reuse a model laid out from other
+    /// blocks. Same collision caveat as `source_hash`.
+    document_fingerprint: u64,
+    cursor: Option<usize>,
+    /// Width normalized with `max(1)`, matching layout's own clamping.
+    width: usize,
+    /// Tab width normalized with `max(1)`, matching layout's expansion.
+    tab_width: usize,
+    selection: Option<SourceRange>,
+    syntax_present: bool,
+    syntax_epoch: u64,
+}
+
+impl LayoutCacheKey {
+    fn new(
+        document: &Document,
+        source: &str,
+        cursor: Option<usize>,
+        opts: LayoutOptions,
+        syntax_present: bool,
+        syntax_epoch: u64,
+    ) -> Self {
+        let mut source_hasher = std::collections::hash_map::DefaultHasher::new();
+        source.hash(&mut source_hasher);
+
+        let mut document_hasher = std::collections::hash_map::DefaultHasher::new();
+        document.blocks.len().hash(&mut document_hasher);
+        for block in &document.blocks {
+            block.source.start.hash(&mut document_hasher);
+            block.source.end.hash(&mut document_hasher);
+            format!("{:?}", block.kind).hash(&mut document_hasher);
+            block.text.hash(&mut document_hasher);
+            block.grapheme_sources.len().hash(&mut document_hasher);
+            for range in &block.grapheme_sources {
+                range.start.hash(&mut document_hasher);
+                range.end.hash(&mut document_hasher);
+            }
+        }
+
+        Self {
+            revision: document.revision,
+            source_hash: source_hasher.finish(),
+            source_len: source.len(),
+            block_count: document.blocks.len(),
+            document_fingerprint: document_hasher.finish(),
+            cursor,
+            width: opts.width.max(1),
+            tab_width: opts.tab_width.max(1),
+            selection: opts.selection,
+            syntax_present,
+            syntax_epoch,
+        }
+    }
+}
+
+/// One retained layout result and the key it was computed for.
+#[derive(Debug, Clone)]
+struct LayoutCacheEntry {
+    key: LayoutCacheKey,
+    model: RenderModel,
+}
+
+/// Small LRU cache over [`layout_with_syntax`] results, with counters.
+///
+/// Retains up to a fixed number of recent models (default
+/// [`DEFAULT_LAYOUT_CACHE_CAPACITY`]). A call whose key — document
+/// revision, source hash/length, block count and document fingerprint,
+/// cursor, [`LayoutOptions`] (width, tab width, selection), syntax
+/// presence, and caller-supplied syntax epoch — matches a retained
+/// entry returns a clone of its model (a hit); any mismatch recomputes
+/// via [`layout_with_syntax`] (a miss). Hits promote their entry to
+/// most-recently-used; inserting past capacity evicts the
+/// least-recently-used entry.
+///
+/// Staleness contract: a highlighter is an opaque `&dyn`; it cannot be
+/// hashed, so callers MUST bump `syntax_epoch` whenever the effective
+/// highlighter or language state changes (different highlighter
+/// instance with different output, changed syntax definitions/theme,
+/// toggled highlighting implementation) — and a cached model is only
+/// guaranteed current for inputs whose full key matches. Keying on
+/// source/document hashes additionally carries the small, documented
+/// hash-collision risk described on [`LayoutCacheKey`].
+///
+/// Cost note: computing the key hashes the source and the block texts
+/// (O(source + document text)), and a hit clones the whole
+/// [`RenderModel`]; a miss clones once to retain the entry. This cache
+/// therefore trades layout work, not allocation, for a hit.
+#[derive(Debug, Clone)]
+pub struct LayoutCache {
+    capacity: usize,
+    /// Front is least-recently-used, back is most-recently-used.
+    entries: Vec<LayoutCacheEntry>,
+    hits: u64,
+    misses: u64,
+}
+
+impl Default for LayoutCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LayoutCache {
+    /// Creates an empty cache retaining up to
+    /// [`DEFAULT_LAYOUT_CACHE_CAPACITY`] results.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_capacity(DEFAULT_LAYOUT_CACHE_CAPACITY)
+    }
+
+    /// Creates an empty cache retaining up to `capacity` results.
+    ///
+    /// `capacity == 0` disables retention: every call is a miss and no
+    /// entry is ever stored.
+    #[must_use]
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            capacity,
+            entries: Vec::new(),
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    /// Maximum number of retained results.
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Cumulative hit/miss counters and current entry count.
+    #[must_use]
+    pub fn stats(&self) -> CacheStats {
+        CacheStats {
+            hits: self.hits,
+            misses: self.misses,
+            entries: self.entries.len(),
+        }
+    }
+
+    /// Drops every retained entry and resets the counters to zero.
+    ///
+    /// The capacity is preserved.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.hits = 0;
+        self.misses = 0;
+    }
+
+    /// Lays out like [`layout_with_syntax`], consulting this cache first.
+    ///
+    /// On a key hit the retained model is cloned and returned without
+    /// recomputation; on any key mismatch the model is recomputed via
+    /// [`layout_with_syntax`], retained (evicting the
+    /// least-recently-used entry past capacity), and returned.
+    ///
+    /// `syntax_epoch` identifies the effective syntax state: callers
+    /// MUST bump it whenever the highlighter or its language state
+    /// changes in a way that could alter output for otherwise identical
+    /// inputs. `0` is a fine constant value while highlighting never
+    /// changes (see [`LayoutCache::layout_cached_without_syntax`]).
+    #[must_use]
+    pub fn layout_cached(
+        &mut self,
+        document: &Document,
+        source: &str,
+        cursor: Option<usize>,
+        opts: LayoutOptions,
+        highlighter: Option<&dyn SyntaxHighlighter>,
+        syntax_epoch: u64,
+    ) -> RenderModel {
+        let key = LayoutCacheKey::new(
+            document,
+            source,
+            cursor,
+            opts,
+            highlighter.is_some(),
+            syntax_epoch,
+        );
+        if let Some(index) = self.entries.iter().position(|entry| entry.key == key) {
+            self.hits = self.hits.saturating_add(1);
+            let entry = self.entries.remove(index);
+            let model = entry.model.clone();
+            self.entries.push(entry);
+            return model;
+        }
+
+        self.misses = self.misses.saturating_add(1);
+        let model = layout_with_syntax(document, source, cursor, opts, highlighter);
+        if self.capacity > 0 {
+            self.entries.push(LayoutCacheEntry {
+                key,
+                model: model.clone(),
+            });
+            while self.entries.len() > self.capacity {
+                self.entries.remove(0);
+            }
+        }
+        model
+    }
+
+    /// [`LayoutCache::layout_cached`] with no highlighter and a constant
+    /// `syntax_epoch` of `0`.
+    #[must_use]
+    pub fn layout_cached_without_syntax(
+        &mut self,
+        document: &Document,
+        source: &str,
+        cursor: Option<usize>,
+        opts: LayoutOptions,
+    ) -> RenderModel {
+        self.layout_cached(document, source, cursor, opts, None, 0)
+    }
 }
 
 /// Splits each span of `line` at the selection boundaries.
@@ -896,6 +1154,212 @@ mod tests {
         let texts: Vec<String> = model.lines.iter().map(|l| l.text()).collect();
         assert!(texts.iter().any(|t| t == "let x = 1;"), "{texts:?}");
         assert!(texts.iter().all(|t| !t.contains('\r')), "{texts:?}");
+    }
+
+    fn parse_doc(source: &str, revision: Revision) -> tide_document::Document {
+        PulldownParser::new()
+            .parse(source, revision)
+            .expect("parse")
+    }
+
+    /// Asserts a cached call equals the direct `layout_with_syntax`
+    /// result for the same inputs, and returns the cached model.
+    fn cached_model(
+        cache: &mut LayoutCache,
+        document: &tide_document::Document,
+        source: &str,
+        cursor: Option<usize>,
+        opts: LayoutOptions,
+        highlighter: Option<&dyn SyntaxHighlighter>,
+        syntax_epoch: u64,
+    ) -> RenderModel {
+        let cached = cache.layout_cached(document, source, cursor, opts, highlighter, syntax_epoch);
+        let direct = layout_with_syntax(document, source, cursor, opts, highlighter);
+        assert_eq!(cached, direct);
+        cached
+    }
+
+    fn assert_counters(cache: &LayoutCache, hits: u64, misses: u64, entries: usize) {
+        assert_eq!(
+            cache.stats(),
+            CacheStats {
+                hits,
+                misses,
+                entries,
+            }
+        );
+    }
+
+    #[test]
+    fn cache_identical_inputs_hit_and_match_direct_layout() {
+        let source = "Hello **brave** world";
+        let doc = parse_doc(source, Revision::INITIAL);
+        let opts = LayoutOptions::new(40);
+        let mut cache = LayoutCache::new();
+        assert_eq!(cache.capacity(), DEFAULT_LAYOUT_CACHE_CAPACITY);
+        assert_counters(&cache, 0, 0, 0);
+
+        let _ = cached_model(&mut cache, &doc, source, Some(8), opts, None, 0);
+        assert_counters(&cache, 0, 1, 1);
+        let _ = cached_model(&mut cache, &doc, source, Some(8), opts, None, 0);
+        assert_counters(&cache, 1, 1, 1);
+
+        // The no-syntax convenience (epoch 0) hits the same entry.
+        let via_helper = cache.layout_cached_without_syntax(&doc, source, Some(8), opts);
+        assert_eq!(via_helper, layout(&doc, source, Some(8), opts));
+        assert_counters(&cache, 2, 1, 1);
+    }
+
+    #[test]
+    fn cache_any_key_change_misses_and_recomputes() {
+        let source = "Hello **brave** world\n\n```rust\nfn main() {}\n```";
+        let doc = parse_doc(source, Revision::INITIAL);
+        let base = LayoutOptions::new(40);
+        let brave = source.find("brave").expect("brave offset");
+        let selection = SourceRange {
+            start: brave,
+            end: brave + "brave".len(),
+        };
+        let highlighter = tide_syntax_syntect::SyntectHighlighter::new();
+        let mut cache = LayoutCache::new();
+
+        // Base inputs: miss, then hit.
+        let _ = cached_model(&mut cache, &doc, source, None, base, None, 0);
+        assert_counters(&cache, 0, 1, 1);
+        let _ = cached_model(&mut cache, &doc, source, None, base, None, 0);
+        assert_counters(&cache, 1, 1, 1);
+
+        // Width change.
+        let _ = cached_model(
+            &mut cache,
+            &doc,
+            source,
+            None,
+            LayoutOptions::new(20),
+            None,
+            0,
+        );
+        assert_counters(&cache, 1, 2, 2);
+
+        // Cursor change (reveals the bold source, changing output).
+        let _ = cached_model(&mut cache, &doc, source, Some(8), base, None, 0);
+        assert_counters(&cache, 1, 3, 3);
+
+        // Selection change.
+        let mut with_selection = base;
+        with_selection.selection = Some(selection);
+        let _ = cached_model(&mut cache, &doc, source, None, with_selection, None, 0);
+        assert_counters(&cache, 1, 4, 4);
+
+        // Tab-width change.
+        let mut wide_tabs = base;
+        wide_tabs.tab_width = 8;
+        let _ = cached_model(&mut cache, &doc, source, None, wide_tabs, None, 0);
+        assert_counters(&cache, 1, 5, 4);
+
+        // Source change (and its document), everything else at base.
+        let other_source = "Hello brave new world";
+        let other_doc = parse_doc(other_source, Revision::INITIAL);
+        let _ = cached_model(&mut cache, &other_doc, other_source, None, base, None, 0);
+        assert_counters(&cache, 1, 6, 4);
+
+        // Revision change only: same source, same blocks.
+        let rev_doc = parse_doc(source, Revision(9));
+        let revised = cached_model(&mut cache, &rev_doc, source, None, base, None, 0);
+        assert_eq!(revised.revision, Revision(9));
+        assert_counters(&cache, 1, 7, 4);
+
+        // Syntax presence + epoch: highlighting the code block.
+        let _ = cached_model(&mut cache, &doc, source, None, base, Some(&highlighter), 1);
+        assert_counters(&cache, 1, 8, 4);
+
+        // Epoch bump alone must miss even though output is unchanged.
+        let _ = cached_model(&mut cache, &doc, source, None, base, Some(&highlighter), 2);
+        assert_counters(&cache, 1, 9, 4);
+
+        // Presence toggle at the same epoch must also miss.
+        let _ = cached_model(&mut cache, &doc, source, None, base, None, 2);
+        assert_counters(&cache, 1, 10, 4);
+    }
+
+    #[test]
+    fn cache_changed_document_with_same_source_and_revision_misses() {
+        let source = "Hello world";
+        let mut doc = parse_doc(source, Revision::INITIAL);
+        doc.blocks[0].text = "Hello wurld".to_owned();
+        let opts = LayoutOptions::new(40);
+        let mut cache = LayoutCache::new();
+
+        let _ = cached_model(&mut cache, &doc, source, None, opts, None, 0);
+        let _ = cached_model(&mut cache, &doc, source, None, opts, None, 0);
+        assert_counters(&cache, 1, 1, 1);
+
+        // Same source/revision/block count, different block text:
+        // the document fingerprint must force a recompute.
+        let original = parse_doc(source, Revision::INITIAL);
+        let restored = cached_model(&mut cache, &original, source, None, opts, None, 0);
+        assert_counters(&cache, 1, 2, 2);
+        let joined = restored
+            .lines
+            .iter()
+            .map(|line| line.text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("Hello world"), "restored: {joined:?}");
+    }
+
+    #[test]
+    fn cache_evicts_least_recently_used_past_capacity() {
+        let source = "Hello brave world";
+        let doc = parse_doc(source, Revision::INITIAL);
+        let mut cache = LayoutCache::with_capacity(2);
+        assert_eq!(cache.capacity(), 2);
+        let at = |width: usize| LayoutOptions::new(width);
+
+        let _ = cached_model(&mut cache, &doc, source, None, at(40), None, 0);
+        let _ = cached_model(&mut cache, &doc, source, None, at(41), None, 0);
+        // Touching width 40 makes width 41 the LRU entry.
+        let _ = cached_model(&mut cache, &doc, source, None, at(40), None, 0);
+        assert_counters(&cache, 1, 2, 2);
+
+        // Inserting width 42 evicts width 41, not the just-touched 40.
+        let _ = cached_model(&mut cache, &doc, source, None, at(42), None, 0);
+        assert_counters(&cache, 1, 3, 2);
+        let _ = cached_model(&mut cache, &doc, source, None, at(40), None, 0);
+        assert_counters(&cache, 2, 3, 2);
+        let _ = cached_model(&mut cache, &doc, source, None, at(41), None, 0);
+        assert_counters(&cache, 2, 4, 2);
+    }
+
+    #[test]
+    fn cache_clear_resets_entries_and_counters() {
+        let source = "Hello world";
+        let doc = parse_doc(source, Revision::INITIAL);
+        let opts = LayoutOptions::new(40);
+        let mut cache = LayoutCache::new();
+
+        let _ = cached_model(&mut cache, &doc, source, None, opts, None, 0);
+        let _ = cached_model(&mut cache, &doc, source, None, opts, None, 0);
+        assert_counters(&cache, 1, 1, 1);
+
+        cache.clear();
+        assert_counters(&cache, 0, 0, 0);
+        assert_eq!(cache.capacity(), DEFAULT_LAYOUT_CACHE_CAPACITY);
+
+        let _ = cached_model(&mut cache, &doc, source, None, opts, None, 0);
+        assert_counters(&cache, 0, 1, 1);
+    }
+
+    #[test]
+    fn cache_with_zero_capacity_never_stores() {
+        let source = "Hello world";
+        let doc = parse_doc(source, Revision::INITIAL);
+        let opts = LayoutOptions::new(40);
+        let mut cache = LayoutCache::with_capacity(0);
+
+        let _ = cached_model(&mut cache, &doc, source, None, opts, None, 0);
+        let _ = cached_model(&mut cache, &doc, source, None, opts, None, 0);
+        assert_counters(&cache, 0, 2, 0);
     }
 
     #[test]
