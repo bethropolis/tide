@@ -58,8 +58,9 @@ What the running app actually consumes today:
 
 - `editor.tab_width` reaches layout (`LayoutOptions.tab_width`).
 - `theme` selects a built-in theme in `tide-bootstrap::theme_for_config`:
-  `light` (case-insensitive) → `Theme::light()`; `dark`, `default`, and
-  unknown names fall back to `Theme::dark()`.
+  `light` (case-insensitive, surrounding whitespace ignored) →
+  `Theme::light()`; `dark`, `default`, and unknown names fall back to
+  `Theme::dark()`.
 - `editor.scroll_off` is honored by cursor scrolling (context lines kept
   around the cursor, clamped to half the body height). `log_level`
   initializes a stderr `tracing` subscriber at startup (invalid values
@@ -86,7 +87,9 @@ Both stores write atomically (temp file + rename in the same directory) and
 treat a missing file as `Ok(None)`; `load_restored_session` /
 `load_restored_workspace` additionally sanitise snapshots on restore.
 Session save failures on exit are reported as a warning and never change
-the exit code.
+the exit code. On save, `App::save_session_to` persists a snapshot pruned
+of paths that no longer exist on disk (`SessionSnapshot::pruned`); the
+live session is left untouched.
 
 ## Controls
 
@@ -222,8 +225,10 @@ headers/alignment padding, footnote references, and list-depth indents
 all carry dedicated styles.
 
 Session persistence is wired (restore-on-start without a file argument,
-save-on-exit; see above). `LayoutCache` is wired into `refresh` — parsing
-is still full-document per edit, with layout results cached by
+save-on-exit; see above). `LayoutCache` is wired into `refresh`, and
+parsing goes through `tide-markdown-api::CachingParser` (capacity 2,
+keyed by revision/source hash/length) — any source change still reparses
+the full document, with layout results cached by
 revision/source/cursor/selection/options/syntax-epoch.
 
 Not yet wired into the app (library implementations exist):
