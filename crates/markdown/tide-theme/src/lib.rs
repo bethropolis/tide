@@ -579,4 +579,90 @@ mod tests {
         assert!(light.heading_style(1).bold);
         assert_eq!(light.selection_style(), dark.selection_style());
     }
+
+    #[test]
+    fn style_names_sorted_unique_and_resolvable() {
+        for theme in [Theme::dark(), Theme::light(), Theme::default()] {
+            let names = theme.style_names();
+            assert!(!names.is_empty(), "builtin themes define styles");
+            // Strictly increasing implies both sorted and duplicate-free;
+            // assert uniqueness explicitly so the invariant is named.
+            let mut deduped = names.clone();
+            deduped.dedup();
+            assert_eq!(
+                deduped.len(),
+                names.len(),
+                "no duplicate style names: {names:?}"
+            );
+            for window in names.windows(2) {
+                assert!(window[0] < window[1], "sorted ascending: {names:?}");
+            }
+            // Every advertised name resolves through get()/style() and
+            // agrees between the two accessors.
+            for name in &names {
+                assert!(theme.has_style(name), "{name}");
+                assert_eq!(theme.get(name), Some(theme.style(name)), "{name}");
+            }
+            assert_eq!(theme.get("definitely_not_a_style"), None);
+            assert!(!theme.has_style("definitely_not_a_style"));
+            assert_eq!(theme.style("definitely_not_a_style"), theme.default_style());
+        }
+    }
+
+    #[test]
+    fn with_style_adds_and_overwrites_without_duplicates() {
+        let base = Theme::dark();
+        let before = base.style_names();
+        let custom = Style {
+            foreground: Some((9, 9, 9)),
+            bold: true,
+            ..Style::default()
+        };
+        // Adding a brand-new name: appears once, list stays sorted.
+        let added = base.clone().with_style("brand_new", custom);
+        assert!(added.has_style("brand_new"));
+        assert_eq!(added.get("brand_new"), Some(custom));
+        assert_eq!(added.style_names().len(), before.len() + 1);
+        assert!(added.style_names().windows(2).all(|w| w[0] < w[1]));
+        assert!(
+            !base.has_style("brand_new"),
+            "with_style consumes; the original is untouched"
+        );
+        // Overwriting an existing name changes the style, not the count.
+        let overwritten = base.clone().with_style("text", custom);
+        assert_eq!(overwritten.style_names(), before);
+        assert_eq!(overwritten.style("text"), custom);
+        assert_eq!(overwritten.get("text"), Some(custom));
+        // Overwriting twice still yields a single entry.
+        let twice = base
+            .clone()
+            .with_style(String::from("code"), custom)
+            .with_style("code", Style::default());
+        assert_eq!(twice.style_names().len(), before.len());
+        assert_eq!(twice.style("code"), Style::default());
+        assert_eq!(twice.get("code"), Some(Style::default()));
+    }
+
+    #[test]
+    fn heading_style_clamps_all_out_of_range_levels() {
+        for theme in [Theme::dark(), Theme::light()] {
+            for level in 1_u8..=6 {
+                assert_eq!(
+                    theme.heading_style(level),
+                    theme.style(&format!("heading{level}")),
+                    "level {level}"
+                );
+            }
+            assert_eq!(theme.heading_style(0), theme.style("heading1"));
+            assert_eq!(theme.heading_style(7), theme.style("heading6"));
+            assert_eq!(theme.heading_style(u8::MAX), theme.style("heading6"));
+        }
+    }
+
+    #[test]
+    fn style_default_is_plain() {
+        let style = Style::default();
+        assert_eq!(style.foreground, None);
+        assert!(!style.bold && !style.italic && !style.dim && !style.underline && !style.reversed);
+    }
 }

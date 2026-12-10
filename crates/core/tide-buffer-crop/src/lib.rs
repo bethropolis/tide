@@ -269,4 +269,136 @@ mod tests {
         assert_eq!(buf.text_via_slice().expect("slice"), "héllo");
         assert!(CropBuffer::new().is_empty());
     }
+
+    #[test]
+    fn empty_buffer_line_helpers() {
+        // Rope semantics: an empty buffer has zero lines (no line 0 is
+        // counted), even though byte_of_line(0) still resolves to the
+        // origin. This differs from tide-document's LineIndex, where an
+        // empty text has exactly one (empty) line; both are pinned here
+        // as documented so neither drifts into the other silently.
+        let buf = CropBuffer::new();
+        assert_eq!(buf.line_len(), 0);
+        assert_eq!(buf.byte_len(), 0);
+        assert_eq!(buf.line_of_byte(0), Some(0));
+        assert_eq!(buf.line_of_byte(1), None);
+        assert_eq!(buf.byte_of_line(0), Some(0));
+        assert_eq!(buf.byte_of_line(1), None);
+        assert_eq!(buf.line_range(0), Some(utf8_range(0, 0)));
+        assert_eq!(buf.line_range(1), None);
+        assert_eq!(buf.line_text(0).as_deref(), Some(""));
+        assert_eq!(buf.line_text(1), None);
+    }
+
+    #[test]
+    fn trailing_newline_rope_semantics_vs_line_index() {
+        // Documented difference, regression-guarded (not a bug to fix):
+        // the crop rope does not count a final empty line after a
+        // trailing newline ("a\n" is 1 rope line), while
+        // tide-document's LineIndex counts it ("a\n" is 2 lines, the
+        // last empty). byte_of_line(line_len) still maps to EOF so the
+        // position after the final newline stays addressable.
+        let buf = CropBuffer::from_text("a\n");
+        assert_eq!(buf.line_len(), 1);
+        assert_eq!(buf.byte_of_line(1), Some(2));
+        assert_eq!(buf.line_range(1), Some(utf8_range(2, 2)));
+        assert_eq!(buf.line_text(1).as_deref(), Some(""));
+        assert_eq!(buf.line_range(2), None);
+
+        let buf = CropBuffer::from_text("a\nb\n");
+        assert_eq!(buf.line_len(), 2);
+        assert_eq!(buf.byte_of_line(2), Some(4));
+        assert_eq!(
+            buf.line_of_byte(4),
+            Some(2),
+            "byte just past final newline is on the last counted line"
+        );
+
+        // Without a trailing newline the counted lines agree with an
+        // editor model, and line_len still maps to the empty EOF range.
+        let buf = CropBuffer::from_text("abc");
+        assert_eq!(buf.line_len(), 1);
+        assert_eq!(buf.byte_of_line(1), Some(3));
+        assert_eq!(buf.line_range(1), Some(utf8_range(3, 3)));
+        assert_eq!(buf.line_text(1).as_deref(), Some(""));
+        assert_eq!(buf.line_range(2), None);
+    }
+
+    #[test]
+    fn insert_delete_at_boundaries() {
+        // Insert at the very start and at EOF of an empty buffer.
+        let mut buf = CropBuffer::new();
+        let out = buf.insert(0, "ab").expect("insert into empty");
+        assert_eq!(out.range, SourceRange::point(0));
+        assert_eq!(out.inserted_len, 2);
+        assert_eq!(buf.text(), "ab");
+        buf.insert(2, "cd").expect("insert at EOF");
+        assert_eq!(buf.text(), "abcd");
+        buf.insert(0, "Z").expect("insert at start");
+        assert_eq!(buf.text(), "Zabcd");
+
+        // Delete the whole buffer, then re-insert at the (new) EOF.
+        let out = buf.delete(utf8_range(0, 5)).expect("delete all");
+        assert_eq!(out.deleted, "Zabcd");
+        assert_eq!(buf.text(), "");
+        assert_eq!(buf.line_len(), 0);
+        buf.insert(0, "again").expect("insert after clearing");
+        assert_eq!(buf.text(), "again");
+
+        // Deleting a trailing newline merges the rope line count.
+        let mut buf = CropBuffer::from_text("a\nb");
+        assert_eq!(buf.line_len(), 2);
+        buf.delete(utf8_range(1, 2)).expect("delete newline");
+        assert_eq!(buf.text(), "ab");
+        assert_eq!(buf.line_len(), 1);
+        assert_eq!(buf.line_text(0).as_deref(), Some("ab"));
+    }
+
+    #[test]
+    fn edits_at_non_boundary_and_out_of_range_do_not_mutate() {
+        let mut buf = CropBuffer::from_text("é!");
+        let rev = buf.revision();
+        // Byte 1 is inside 'é'.
+        assert_eq!(
+            buf.insert(1, "x"),
+            Err(BufferError::NotCharBoundary { index: 1 })
+        );
+        assert_eq!(
+            buf.delete(utf8_range(0, 1)),
+            Err(BufferError::NotCharBoundary { index: 1 })
+        );
+        assert_eq!(
+            buf.replace(utf8_range(1, 3), "x"),
+            Err(BufferError::NotCharBoundary { index: 1 })
+        );
+        // Past EOF, and an inverted range built from the public fields.
+        assert!(buf.insert(4, "x").is_err());
+        assert_eq!(
+            buf.delete(utf8_range(3, 0)),
+            Err(BufferError::InvalidRange { start: 3, end: 0 })
+        );
+        assert_eq!(buf.revision(), rev, "failed edits never bump the revision");
+        assert_eq!(buf.text(), "é!");
+        // line_of_byte follows the same validation (None, never a panic).
+        assert_eq!(buf.line_of_byte(1), None);
+        assert_eq!(buf.line_of_byte(999), None);
+        assert_eq!(buf.byte_of_line(usize::MAX), None);
+        assert_eq!(buf.line_range(usize::MAX), None);
+    }
+
+    #[test]
+    fn replace_at_eof_and_empty_range_outcomes() {
+        let mut buf = CropBuffer::from_text("hi");
+        // Replacing the empty range at EOF is an append.
+        let out = buf.replace(utf8_range(2, 2), "!").expect("replace at EOF");
+        assert_eq!(out.deleted, "");
+        assert_eq!(out.inserted_len, 1);
+        assert_eq!(buf.text(), "hi!");
+        // Deleting an empty range succeeds at the buffer level (history
+        // is responsible for filtering such noops) and reports it.
+        let out = buf.delete(utf8_range(1, 1)).expect("delete empty");
+        assert!(out.is_noop());
+        assert_eq!(out.len_delta(), 0);
+        assert_eq!(buf.text(), "hi!");
+    }
 }

@@ -228,4 +228,99 @@ mod tests {
         // Empty list.
         assert_eq!(palette(0, 0, 5).visible_window(4), (0, 0));
     }
+
+    #[test]
+    fn palette_window_property_selected_always_visible_and_bounded() {
+        // Property-style sweep: for every small combination of item
+        // count, selection (including out-of-range), stale scroll
+        // offset, and capacity (including zero), the clamped selected
+        // item must lie strictly inside a bounded, full-size window.
+        for item_count in 0_usize..=12 {
+            for selected in 0_usize..=(item_count + 2) {
+                for scroll_offset in 0_usize..=(item_count + 2) {
+                    for capacity in 0_usize..=5 {
+                        let (start, end) =
+                            palette_window(item_count, selected, scroll_offset, capacity);
+                        assert!(
+                            start <= end && end <= item_count,
+                            "n={item_count} sel={selected} off={scroll_offset} cap={capacity} -> ({start},{end})"
+                        );
+                        if item_count == 0 {
+                            assert_eq!((start, end), (0, 0));
+                            continue;
+                        }
+                        let clamped_selected = selected.min(item_count - 1);
+                        assert!(
+                            start <= clamped_selected && clamped_selected < end,
+                            "selected {clamped_selected} outside ({start},{end}) n={item_count} sel={selected} off={scroll_offset} cap={capacity}"
+                        );
+                        assert_eq!(
+                            end - start,
+                            capacity.max(1).min(item_count),
+                            "window is exactly min(capacity, n) rows n={item_count} sel={selected} off={scroll_offset} cap={capacity}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn palette_window_capacity_larger_than_items_shows_all() {
+        for capacity in [1_usize, 3, 100] {
+            assert_eq!(palette_window(3, 0, 0, capacity), (0, 3));
+            assert_eq!(palette_window(3, 2, 99, capacity.max(3)), (0, 3));
+        }
+        assert_eq!(palette_window(1, 0, 0, 0), (0, 1));
+        assert_eq!(palette_window(1, 5, 5, 4), (0, 1));
+        // Selection at the window's last row keeps the offset; one row
+        // further slides the window by exactly one.
+        assert_eq!(palette_window(10, 3, 0, 4), (0, 4));
+        assert_eq!(palette_window(10, 4, 0, 4), (1, 5));
+    }
+
+    #[test]
+    fn span_source_and_line_grapheme_pairs() {
+        // No mapped graphemes -> no source span.
+        assert_eq!(Span::new("abc", "text").source(), None);
+        let mut span = Span::new("abc", "text");
+        span.grapheme_sources = vec![
+            SourceRange { start: 10, end: 11 },
+            SourceRange { start: 11, end: 13 },
+            SourceRange { start: 20, end: 21 },
+        ];
+        // source() spans first.start..last.end even across a gap.
+        assert_eq!(span.source(), SourceRange::try_new(10, 21));
+        assert_eq!(span.source().expect("source").len(), 11);
+
+        // Line::graphemes pairs display graphemes with sources across
+        // spans, skipping graphemes that have no mapped source.
+        let mut partial = Span::new("xy", "text");
+        partial.grapheme_sources = vec![SourceRange { start: 30, end: 31 }]; // only 'x' mapped
+        let line = Line::with_spans(vec![span.clone(), partial]);
+        let pairs: Vec<(&str, SourceRange)> = line.graphemes().collect();
+        assert_eq!(pairs.len(), 4, "unmapped 'y' is skipped: {pairs:?}");
+        assert_eq!(pairs[0], ("a", SourceRange { start: 10, end: 11 }));
+        assert_eq!(pairs[3], ("x", SourceRange { start: 30, end: 31 }));
+        assert_eq!(line.text(), "abcxy");
+        assert!(!line.is_empty());
+
+        assert!(Line::new().is_empty());
+        assert!(Line::with_spans(vec![Span::new("", "text")]).is_empty());
+        assert!(
+            Line::with_spans(vec![Span::new("", "text"), Span::new("z", "text")])
+                .graphemes()
+                .count()
+                == 0
+        );
+    }
+
+    #[test]
+    fn empty_model_accessors() {
+        let model = RenderModel::new(Revision(7), 80);
+        assert_eq!(model.line_count(), 0);
+        assert_eq!(model.revision, Revision(7));
+        assert_eq!(model.width, 80);
+        assert!(model.lines.is_empty());
+    }
 }

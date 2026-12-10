@@ -431,4 +431,207 @@ mod tests {
             "neighbouring item missing:\n{all}"
         );
     }
+
+    #[test]
+    fn tiny_terminal_widths_do_not_panic_with_sidebar_and_palette() {
+        // Sidebar width clamp at 1..=3 cells: the sidebar takes at
+        // most width-1 (or 1 cell at width 1), the palette box clamps
+        // to the area, and drawing must simply complete.
+        for width in 1_u16..=3 {
+            for height in 1_u16..=3 {
+                let backend = TestBackend::new(width, height);
+                let mut terminal = Terminal::new(backend).expect("terminal");
+                let mut model = RenderModel::new(Revision::INITIAL, usize::from(width));
+                model.lines = vec![Line::with_spans(vec![Span {
+                    text: "BODY".to_owned(),
+                    style: "text".to_owned(),
+                    grapheme_sources: (0..4)
+                        .map(|i| SourceRange {
+                            start: i,
+                            end: i + 1,
+                        })
+                        .collect(),
+                }])];
+                let overlay = OverlayData {
+                    sidebar: vec!["a.md".to_owned(), "b.md".to_owned()],
+                    sidebar_selected: 1,
+                    palette: Some(PaletteData {
+                        query: "a".to_owned(),
+                        items: (0..5).map(|i| format!("item-{i}.md")).collect(),
+                        selected: 4,
+                        scroll_offset: 3,
+                    }),
+                };
+                terminal
+                    .draw(|f| draw(f, &model, &Theme::dark(), 0, Some((0, 0)), "st", &overlay))
+                    .unwrap_or_else(|e| panic!("{width}x{height} draw failed: {e}"));
+            }
+        }
+    }
+
+    #[test]
+    fn tiny_width_sidebar_leaves_body_visible_at_width_3() {
+        // At width 3 the sidebar clamps to a single cell (a third of
+        // the width), leaving the remaining columns for the body.
+        let backend = TestBackend::new(3, 2);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        let mut model = RenderModel::new(Revision::INITIAL, 3);
+        model.lines = vec![Line::with_spans(vec![Span {
+            text: "BO".to_owned(),
+            style: "text".to_owned(),
+            grapheme_sources: (0..2)
+                .map(|i| SourceRange {
+                    start: i,
+                    end: i + 1,
+                })
+                .collect(),
+        }])];
+        let overlay = OverlayData {
+            sidebar: vec!["a.md".to_owned()],
+            sidebar_selected: 0,
+            palette: None,
+        };
+        terminal
+            .draw(|f| draw(f, &model, &Theme::dark(), 0, None, "", &overlay))
+            .expect("draw");
+        let buffer = terminal.backend().buffer().clone();
+        let row0 = row_text(&buffer, 0, 3);
+        assert!(
+            row0.contains("BO"),
+            "body must survive the 1-cell sidebar: {row0:?}"
+        );
+    }
+
+    #[test]
+    fn single_row_terminal_draws_body_without_status_row() {
+        // Height 1: the status row is skipped entirely and the body
+        // occupies the only row.
+        let backend = TestBackend::new(10, 1);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        let mut model = RenderModel::new(Revision::INITIAL, 10);
+        model.lines = vec![Line::with_spans(vec![Span {
+            text: "Hello".to_owned(),
+            style: "text".to_owned(),
+            grapheme_sources: (0..5)
+                .map(|i| SourceRange {
+                    start: i,
+                    end: i + 1,
+                })
+                .collect(),
+        }])];
+        terminal
+            .draw(|f| {
+                draw(
+                    f,
+                    &model,
+                    &Theme::dark(),
+                    0,
+                    None,
+                    "saved",
+                    &OverlayData::default(),
+                )
+            })
+            .expect("draw");
+        let buffer = terminal.backend().buffer().clone();
+        let row0 = row_text(&buffer, 0, 10);
+        assert!(row0.contains("Hello"), "row0: {row0:?}");
+        assert!(
+            !row0.contains("saved"),
+            "status must not overwrite the body: {row0:?}"
+        );
+    }
+
+    #[test]
+    fn scroll_past_end_and_huge_cursor_column_do_not_panic() {
+        let backend = TestBackend::new(20, 4);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        let mut model = RenderModel::new(Revision::INITIAL, 20);
+        model.lines = vec![Line::with_spans(vec![Span {
+            text: "Hello".to_owned(),
+            style: "text".to_owned(),
+            grapheme_sources: (0..5)
+                .map(|i| SourceRange {
+                    start: i,
+                    end: i + 1,
+                })
+                .collect(),
+        }])];
+        // Scroll far past the model: nothing drawn, no panic.
+        terminal
+            .draw(|f| {
+                draw(
+                    f,
+                    &model,
+                    &Theme::dark(),
+                    999,
+                    None,
+                    "",
+                    &OverlayData::default(),
+                )
+            })
+            .expect("draw scrolled past end");
+        let buffer = terminal.backend().buffer().clone();
+        assert_eq!(row_text(&buffer, 0, 20).trim(), "", "no lines past the end");
+        // Cursor column far past the body width clamps into the body.
+        terminal
+            .draw(|f| {
+                draw(
+                    f,
+                    &model,
+                    &Theme::dark(),
+                    0,
+                    Some((0, 9999)),
+                    "",
+                    &OverlayData::default(),
+                )
+            })
+            .expect("draw with huge cursor column");
+        let buffer = terminal.backend().buffer().clone();
+        assert!(row_text(&buffer, 0, 20).contains("Hello"));
+    }
+
+    #[test]
+    fn all_style_attributes_map_to_ratatui_modifiers() {
+        let theme = Theme::dark().with_style(
+            "allattrs",
+            TideStyle {
+                foreground: Some((10, 20, 30)),
+                bold: true,
+                italic: true,
+                dim: true,
+                underline: true,
+                reversed: true,
+            },
+        );
+        let backend = TestBackend::new(10, 3);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        let mut model = RenderModel::new(Revision::INITIAL, 10);
+        model.lines = vec![Line::with_spans(vec![Span {
+            text: "A".to_owned(),
+            style: "allattrs".to_owned(),
+            grapheme_sources: vec![SourceRange { start: 0, end: 1 }],
+        }])];
+        terminal
+            .draw(|f| draw(f, &model, &theme, 0, None, "", &OverlayData::default()))
+            .expect("draw");
+        let buffer = terminal.backend().buffer().clone();
+        let modifier = buffer[(0, 0)].modifier;
+        for expected in [
+            Modifier::BOLD,
+            Modifier::ITALIC,
+            Modifier::DIM,
+            Modifier::UNDERLINED,
+            Modifier::REVERSED,
+        ] {
+            assert!(
+                modifier.contains(expected),
+                "missing {expected:?} in {modifier:?}"
+            );
+        }
+        assert_eq!(
+            buffer[(0, 0)].fg,
+            ratatui::style::Color::Rgb(10, 20, 30),
+            "foreground must map through as RGB"
+        );
+    }
 }
