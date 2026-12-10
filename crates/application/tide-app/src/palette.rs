@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use tide_buffer_api::TextBuffer;
 use tide_markdown_api::MarkdownParser;
-use tide_render_model::palette_window;
+use tide_render_model::visible_window;
 use tide_search_api::FuzzyMatcher;
 use tide_terminal_api::{KeyCode, KeyEvent};
 use tide_text::prev_grapheme_boundary;
@@ -125,7 +125,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// Index into the palette's `filtered` list drawn at the terminal
     /// cell `(column, row)`, if any. Rows are counted from the box
     /// top: border (0), prompt (1), then the visible item window
-    /// (the same `palette_window` slice the renderer draws).
+    /// (the same `visible_window` slice the renderer draws).
     pub(crate) fn palette_item_at(&self, column: usize, row: usize) -> Option<usize> {
         let state = self.palette.as_ref()?;
         if state.filtered.is_empty() {
@@ -140,7 +140,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             return None;
         }
         let capacity = height.saturating_sub(3);
-        let (start, end) = palette_window(
+        let (start, end) = visible_window(
             state.filtered.len(),
             state.selected,
             state.scroll_offset,

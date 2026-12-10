@@ -21,33 +21,25 @@ fn make_app(source: &str) -> App<CropBuffer, PulldownParser> {
 }
 
 fn key(code: KC) -> TerminalEvent {
-    TerminalEvent::Key(KE {
-        code,
-        modifiers: tide_terminal_api::Modifiers::from_bits(0),
-    })
+    TerminalEvent::Key(KE::press(code, tide_terminal_api::Modifiers::from_bits(0)))
 }
 
 fn ctrl_key(c: char) -> TerminalEvent {
-    TerminalEvent::Key(KE {
-        code: KC::Char(c),
-        modifiers: tide_terminal_api::Modifiers::from_bits(0)
-            .union(tide_terminal_api::Modifiers::CONTROL),
-    })
+    TerminalEvent::Key(KE::press(
+        KC::Char(c),
+        tide_terminal_api::Modifiers::from_bits(0).union(tide_terminal_api::Modifiers::CONTROL),
+    ))
 }
 
 fn alt_enter() -> TerminalEvent {
-    TerminalEvent::Key(KE {
-        code: KC::Enter,
-        modifiers: tide_terminal_api::Modifiers::ALT,
-    })
+    TerminalEvent::Key(KE::press(KC::Enter, tide_terminal_api::Modifiers::ALT))
 }
 
 fn shift_key(code: KC) -> TerminalEvent {
-    TerminalEvent::Key(KE {
+    TerminalEvent::Key(KE::press(
         code,
-        modifiers: tide_terminal_api::Modifiers::from_bits(0)
-            .union(tide_terminal_api::Modifiers::SHIFT),
-    })
+        tide_terminal_api::Modifiers::from_bits(0).union(tide_terminal_api::Modifiers::SHIFT),
+    ))
 }
 
 fn mouse(kind: tide_terminal_api::MouseEventKind, column: u16, row: u16) -> TerminalEvent {
@@ -1117,7 +1109,8 @@ fn explorer_page_up_down_move_by_visible_page_and_clamp() {
     app.handle_event(key(KC::PageDown)).expect("page down");
     assert_eq!(app.view().overlay.sidebar_selected, 18);
     // PageDown clamps at the last entry instead of wrapping.
-    app.handle_event(key(KC::PageDown)).expect("page down clamps");
+    app.handle_event(key(KC::PageDown))
+        .expect("page down clamps");
     app.handle_event(key(KC::PageDown))
         .expect("page down stays clamped");
     assert_eq!(app.view().overlay.sidebar_selected, 19);

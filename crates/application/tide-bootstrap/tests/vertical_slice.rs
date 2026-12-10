@@ -8,17 +8,11 @@ use tide_bootstrap::{Action, build_app, builtin_theme, draw_frame};
 use tide_terminal_api::{KeyCode, KeyEvent, Modifiers, TerminalEvent};
 
 fn key(code: KeyCode) -> TerminalEvent {
-    TerminalEvent::Key(KeyEvent {
-        code,
-        modifiers: Modifiers::from_bits(0),
-    })
+    TerminalEvent::Key(KeyEvent::press(code, Modifiers::from_bits(0)))
 }
 
 fn ctrl(c: char) -> TerminalEvent {
-    TerminalEvent::Key(KeyEvent {
-        code: KeyCode::Char(c),
-        modifiers: Modifiers::CONTROL,
-    })
+    TerminalEvent::Key(KeyEvent::press(KeyCode::Char(c), Modifiers::CONTROL))
 }
 
 fn row_text(buffer: &ratatui::buffer::Buffer, y: u16, width: u16) -> String {

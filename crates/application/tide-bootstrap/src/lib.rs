@@ -106,7 +106,7 @@ pub fn build_app_with_config(
     // arboard, otherwise degrade to the in-memory clipboard so
     // headless runs still have working copy/cut/paste within the
     // session (the app's yank buffer remains as a further fallback).
-    Ok(match choose_clipboard(ArboardClipboard::probe().is_ok()) {
+    Ok(match choose_clipboard(ArboardClipboard::new().is_ok()) {
         ClipboardChoice::Arboard => match ArboardClipboard::new() {
             Ok(provider) => app.with_clipboard(provider),
             Err(_) => app.with_clipboard(MemoryClipboard::new()),
@@ -218,7 +218,7 @@ fn build_explorer_and_files<F: VirtualFileSystem, W: Walker>(
         Ok(entries) => {
             let files = entries
                 .iter()
-                .filter(|entry| !entry.is_dir)
+                .filter(|entry| !entry.is_dir())
                 .map(|entry| entry.path.clone())
                 .collect();
             Some((
@@ -355,7 +355,7 @@ fn walker() -> IgnoreWalker {
 /// event channel receiver.
 pub fn watcher()
 -> Result<(NotifyWatcher, tide_watch_api::WatchReceiver), tide_watch_api::WatchError> {
-    NotifyWatcher::with_channel()
+    NotifyWatcher::open(tide_watch_api::WatchFilter::default())
 }
 
 /// Draws one frame through the Ratatui adapter.
@@ -368,10 +368,12 @@ pub fn draw_frame(frame: &mut ratatui::Frame, view: &tide_app::AppView<'_>, them
         frame,
         view.model,
         theme,
-        view.scroll_line,
-        view.cursor,
-        view.status,
-        &view.overlay,
+        &tide_render_ratatui::FrameParams {
+            scroll_line: view.scroll_line,
+            cursor: view.cursor,
+            status: view.status,
+            overlay: &view.overlay,
+        },
     );
 }
 

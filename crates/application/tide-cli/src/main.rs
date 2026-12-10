@@ -313,7 +313,7 @@ mod tests {
             self.calls
                 .push(format!("watch {} recursive={recursive}", path.display()));
             if self.fail_watch {
-                return Err(WatchError::Failed("boom".to_owned()));
+                return Err(WatchError::failed("boom"));
             }
             self.watching.insert(path.to_path_buf());
             Ok(())

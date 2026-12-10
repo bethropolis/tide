@@ -30,7 +30,9 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         self.selection_anchor = None;
         self.scroll_line = 0;
         // Reveal the opened file in the explorer tree if it is in it.
-        self.explorer_expansion.expand_to_path(&path);
+        if let Some(tree) = &self.explorer {
+            self.explorer_expansion.expand_to_path(tree, &path);
+        }
         self.session.open(path.clone());
         self.path = Some(path);
         self.saved_revision = self.buffer.revision();
