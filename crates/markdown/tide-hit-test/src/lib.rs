@@ -473,4 +473,70 @@ mod tests {
             Some(CellPosition { line: 0, column: 0 })
         );
     }
+
+    #[test]
+    fn nerd_pua_icons_round_trip() {
+        use tide_types::SourceRange;
+        // PUA icons are ordinary 1-cell graphemes: cells (icon=0,
+        // space=1, "folder"=2..=7, space=8, icon=9, space=10,
+        // "title"=11..=15) round-trip to their exact source bytes.
+        let source = "\u{F07B} folder \u{E73E} title";
+        let folder_icon = source.find('\u{F07B}').expect("folder icon");
+        let rust_icon = source.find('\u{E73E}').expect("rust icon");
+        assert_eq!(folder_icon, 0);
+
+        // Revealed source (mirrors `revealed_source_round_trips`):
+        // every grapheme-start byte, plus EOF, round-trips exactly.
+        // Bytes strictly inside a multi-byte icon grapheme collapse to
+        // that grapheme's start (existing semantics, see
+        // `position_of_source_inside_wide_grapheme`), asserted below.
+        let m = model(source, Some(0), 40);
+        let mut starts: Vec<usize> = source.char_indices().map(|(b, _)| b).collect();
+        starts.push(source.len());
+        for byte in starts {
+            let pos = position_of_source(&m, byte).expect("position");
+            assert_eq!(
+                source_at(&m, pos),
+                Some(byte),
+                "revealed byte {byte} via {pos:?}"
+            );
+        }
+        assert_eq!(
+            position_of_source(&m, folder_icon),
+            Some(CellPosition { line: 0, column: 0 })
+        );
+        assert_eq!(
+            position_of_source(&m, rust_icon),
+            Some(CellPosition { line: 0, column: 9 })
+        );
+        assert_eq!(
+            source_range_at(&m, CellPosition { line: 0, column: 9 }),
+            Some(SourceRange {
+                start: tide_types::ByteOffset(rust_icon),
+                end: tide_types::ByteOffset(rust_icon + "\u{E73E}".len()),
+            })
+        );
+        for byte in folder_icon + 1..folder_icon + "\u{F07B}".len() {
+            let pos = position_of_source(&m, byte).expect("interior position");
+            assert_eq!(pos, CellPosition { line: 0, column: 0 });
+            assert_eq!(source_at(&m, pos), Some(folder_icon));
+        }
+
+        // Rendered mode: the icons still round-trip byte-wise. (A word
+        // following a synthetic joining space may resolve via that
+        // space's point source, so assert bytes, not its column.)
+        let rendered = model(source, None, 40);
+        for byte in [folder_icon, rust_icon] {
+            let pos = position_of_source(&rendered, byte).expect("rendered icon position");
+            assert_eq!(
+                source_at(&rendered, pos),
+                Some(byte),
+                "rendered byte {byte} via {pos:?}"
+            );
+        }
+        assert_eq!(
+            position_of_source(&rendered, folder_icon),
+            Some(CellPosition { line: 0, column: 0 })
+        );
+    }
 }

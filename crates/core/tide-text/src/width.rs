@@ -2,7 +2,7 @@
 
 use tide_types::{ByteOffset, CellColumn};
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthChar;
 
 use crate::grapheme::snap_to_char_boundary;
 
@@ -22,11 +22,39 @@ pub fn display_width(text: &str) -> usize {
     text.graphemes(true).map(grapheme_display_width).sum()
 }
 
+/// Whether `ch` is in a Unicode Private Use Area (PUA).
+///
+/// In Tide the PUA planes are the Nerd Font icon space: icon glyphs
+/// (file/folder/devicon/codicon/etc.) live at U+E000–U+F8FF,
+/// U+F0000–U+FFFFD, and U+100000–U+10FFFD. A mono Nerd Font (patcher
+/// `--mono`) renders every icon in exactly one terminal cell, so
+/// [`char_display_width`] pins PUA characters to width 1.
+#[must_use]
+pub fn is_private_use(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{E000}'..='\u{F8FF}' | '\u{F0000}'..='\u{FFFFD}' | '\u{100000}'..='\u{10FFFD}'
+    )
+}
+
 /// Display width of a single character in terminal cells (a measure).
+///
+/// All other characters delegate to `unicode-width` (non-CJK context:
+/// Ambiguous characters measure 1). Two narrow exceptions are pinned
+/// to 1 because the mono Nerd Font renders them in one cell while
+/// `unicode-width` measures them as 2: U+26A1 (Octicons) and U+2630
+/// (Powerline Extra Symbols). Only those two codepoints are pinned;
+/// their neighbours keep the upstream widths.
 #[must_use]
 pub fn char_display_width(ch: char) -> usize {
     if ch == '\t' {
         0
+    } else if is_private_use(ch) || matches!(ch, '\u{26A1}' | '\u{2630}') {
+        // Mono Nerd Font icons are exactly one cell (see `is_private_use`
+        // and the pinned U+26A1/U+2630 exceptions above). Pinning PUA
+        // here also keeps the width contract stable if an upstream
+        // `unicode-width` release reclassifies unassigned codepoints.
+        1
     } else {
         UnicodeWidthChar::width(ch).unwrap_or(0)
     }
@@ -36,8 +64,10 @@ pub fn char_display_width(ch: char) -> usize {
 /// within a single line of text.
 ///
 /// Width is measured over the prefix `text[..byte]` (snapped to a char
-/// boundary); tab characters count as `tab_width` cells each. Callers doing
-/// tab-stop arithmetic should use `tide-layout` instead.
+/// boundary) via [`char_display_width`], so this conversion agrees with
+/// [`display_col_to_byte`] for every grapheme (including pinned Nerd
+/// Font icons); tab characters count as `tab_width` cells each.
+/// Callers doing tab-stop arithmetic should use `tide-layout` instead.
 #[must_use]
 pub fn byte_to_display_col(line: &str, byte: ByteOffset, tab_width: usize) -> CellColumn {
     let byte = snap_to_char_boundary(line, byte.get().min(line.len()));
@@ -46,7 +76,7 @@ pub fn byte_to_display_col(line: &str, byte: ByteOffset, tab_width: usize) -> Ce
         if ch == '\t' {
             col += tab_width;
         } else {
-            col += UnicodeWidthStr::width(ch.to_string().as_str());
+            col += char_display_width(ch);
         }
     }
     CellColumn(col)
@@ -241,5 +271,155 @@ mod tests {
             display_col_to_byte(s, byte_to_display_col(s, ByteOffset(s.len()), 4), 4),
             ByteOffset(s.len())
         );
+    }
+    #[test]
+    fn private_use_planes() {
+        // The three PUA planes, including both endpoints of each.
+        for ch in [
+            '\u{E000}',
+            '\u{F8FF}',
+            '\u{F0000}',
+            '\u{FFFFD}',
+            '\u{100000}',
+            '\u{10FFFD}',
+            '\u{E73E}',
+            '\u{F07B}',
+            '\u{F0001}',
+        ] {
+            assert!(is_private_use(ch), "U+{:04X} is private use", ch as u32);
+        }
+        // Just outside each plane, plus ordinary and non-PUA Nerd glyphs.
+        for ch in [
+            'a',
+            ' ',
+            '\u{D7FF}',
+            '\u{F900}',
+            '\u{E0000}',
+            '\u{FFFFE}',
+            '\u{10FFFE}',
+            '\u{26A1}',
+            '\u{2630}',
+            '\u{2800}',
+        ] {
+            assert!(
+                !is_private_use(ch),
+                "U+{:04X} is not private use",
+                ch as u32
+            );
+        }
+    }
+    #[test]
+    fn nerd_font_pua_icons_measure_one_cell() {
+        // Start/middle/end of every PUA Nerd set in scope. Upstream
+        // unicode-width 0.2 measures these as 1 already; the pin in
+        // `char_display_width` keeps that contract regardless.
+        let sets: &[(&str, u32, u32)] = &[
+            ("Pomicons", 0xE000, 0xE00A),
+            ("Seti-UI", 0xE5FA, 0xE6BB),
+            ("Devicons", 0xE700, 0xE958),
+            ("Weather", 0xE300, 0xE3E3),
+            ("Codicons", 0xEA60, 0xEC84),
+            ("Font Awesome", 0xED00, 0xF2FF),
+            ("Font Awesome legacy", 0xF000, 0xF2FF),
+            ("Octicons", 0xF400, 0xF533),
+            ("Powerline symbols", 0xE0A0, 0xE0B3),
+            ("Powerline extra lone", 0xE0A3, 0xE0A3),
+            ("Powerline extra", 0xE0B4, 0xE0C8),
+            ("Material Design supplementary PUA", 0xF0001, 0xF1AF0),
+            // Supplementary plane boundaries beyond the Material range.
+            ("BMP PUA", 0xE000, 0xF8FF),
+            ("supplementary PUA-A", 0xF0000, 0xFFFFD),
+            ("supplementary PUA-B", 0x100000, 0x10FFFD),
+        ];
+        for &(name, lo, hi) in sets {
+            for cp in [lo, lo + (hi - lo) / 2, hi] {
+                let ch = char::from_u32(cp).unwrap_or_else(|| panic!("{name} U+{cp:04X}"));
+                assert!(is_private_use(ch), "{name} U+{cp:04X} is private use");
+                assert_eq!(char_display_width(ch), 1, "{name} U+{cp:04X}");
+                let text = ch.to_string();
+                assert_eq!(grapheme_display_width(&text), 1, "{name} U+{cp:04X}");
+            }
+        }
+    }
+    #[test]
+    fn nerd_font_non_pua_glyphs_measure_one_cell() {
+        // Non-PUA Nerd glyphs: Braille, Octicons heart/bolt, Powerline
+        // trigram, Hack heavy angles, and the IEC power symbols.
+        // Upstream measures all of these as 1 except U+26A1 and U+2630
+        // (2), which `char_display_width` pins narrowly (see there).
+        let glyphs: &[u32] = &[
+            0x2800, 0x287F, 0x28FF, // Braille: start/middle/end
+            0x2665, // Octicons heart
+            0x26A1, // Octicons bolt (pinned, upstream 2)
+            0x2630, // Powerline trigram (pinned, upstream 2)
+            0x276C, 0x276E, 0x2771, // Hack heavy angle brackets
+            0x23FB, 0x23FC, 0x23FE, // power symbols: start/middle/end
+            0x2B58, // power symbol
+        ];
+        for &cp in glyphs {
+            let ch = char::from_u32(cp).unwrap_or_else(|| panic!("U+{cp:04X}"));
+            assert!(!is_private_use(ch), "U+{cp:04X} is not private use");
+            assert_eq!(char_display_width(ch), 1, "U+{cp:04X}");
+        }
+    }
+    #[test]
+    fn nerd_icon_grapheme_and_display_width() {
+        assert_eq!(grapheme_display_width("\u{E73E}"), 1);
+        assert_eq!(display_width("a\u{E73E}b"), 3);
+        assert_eq!(display_width("\u{E73E}"), 1);
+        assert_eq!(display_width("\u{F07B} folder \u{E73E} title"), 16);
+        // Supplementary-plane (4-byte) Material icon.
+        assert_eq!(grapheme_display_width("\u{F0001}"), 1);
+        assert_eq!(display_width("a\u{F0001}b"), 3);
+        // Pinned non-PUA exceptions.
+        assert_eq!(display_width("\u{26A1}\u{2630}"), 2);
+    }
+    #[test]
+    fn nerd_icon_byte_col_round_trip() {
+        // Icons at the start, middle, and end of a line, plus a
+        // supplementary-plane icon and the pinned non-PUA pair: every
+        // grapheme-start byte round-trips byte -> col -> byte.
+        for s in [
+            "\u{E73E}ab",
+            "a\u{E73E}b",
+            "ab\u{E73E}",
+            "\u{F07B} folder \u{E73E} title",
+            "\u{F0001}ab",
+            "\u{26A1}\u{2630} x",
+        ] {
+            let mut byte = ByteOffset(0);
+            while byte.get() < s.len() {
+                let col = byte_to_display_col(s, byte, 4);
+                assert_eq!(
+                    display_col_to_byte(s, col, 4),
+                    byte,
+                    "{s:?} byte {byte} via col {col}"
+                );
+                byte = next_grapheme_boundary(s, byte);
+            }
+            assert_eq!(
+                display_col_to_byte(s, byte_to_display_col(s, ByteOffset(s.len()), 4), 4),
+                ByteOffset(s.len()),
+                "{s:?} end via col"
+            );
+        }
+        // Icon at line start (3 bytes, 1 cell) and at line end.
+        let at_start = "\u{E73E}ab";
+        assert_eq!(
+            byte_to_display_col(at_start, ByteOffset(0), 4),
+            CellColumn(0)
+        );
+        assert_eq!(
+            byte_to_display_col(at_start, ByteOffset(3), 4),
+            CellColumn(1)
+        );
+        assert_eq!(
+            display_col_to_byte(at_start, CellColumn(1), 4),
+            ByteOffset(3)
+        );
+        let at_end = "ab\u{E73E}";
+        assert_eq!(byte_to_display_col(at_end, ByteOffset(2), 4), CellColumn(2));
+        assert_eq!(byte_to_display_col(at_end, ByteOffset(5), 4), CellColumn(3));
+        assert_eq!(display_col_to_byte(at_end, CellColumn(3), 4), ByteOffset(5));
     }
 }

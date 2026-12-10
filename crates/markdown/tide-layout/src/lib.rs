@@ -1090,4 +1090,51 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn pua_nerd_icons_keep_exact_sources() {
+        // PUA icons are ordinary 1-cell graphemes in layout (widths
+        // delegate to `tide_text::char_display_width`): a plain-text
+        // paragraph carrying them lays out with exact per-grapheme
+        // sources, including a supplementary-plane icon's 4 bytes.
+        let source = "\u{F07B} folder \u{E73E} title";
+        assert_eq!(crate::spans::grapheme_width("\u{F07B}"), 1);
+        assert_eq!(crate::spans::grapheme_width("\u{E73E}"), 1);
+        assert_eq!(crate::spans::grapheme_width("\u{F0001}"), 1);
+
+        // Revealed source (cursor inside the block): visible text and
+        // every grapheme source, spaces included, are exact.
+        let revealed = lay(source, Some(0), 40);
+        let texts: Vec<String> = revealed.lines.iter().map(|l| l.text()).collect();
+        assert_eq!(texts, vec![source.to_owned()]);
+        let sources: Vec<SourceRange> = revealed.lines[0]
+            .spans
+            .iter()
+            .flat_map(|s| s.grapheme_sources.iter().copied())
+            .collect();
+        assert_eq!(sources, byte_ranges(0, source));
+
+        // Rendered: same visible text, and each icon grapheme keeps its
+        // exact source range. (Joining spaces are synthetic point
+        // sources in rendered mode, so no full byte_ranges equality.)
+        let rendered = lay(source, None, 40);
+        let texts: Vec<String> = rendered.lines.iter().map(|l| l.text()).collect();
+        assert_eq!(texts, vec![source.to_owned()]);
+        let sources: Vec<SourceRange> = rendered.lines[0]
+            .spans
+            .iter()
+            .flat_map(|s| s.grapheme_sources.iter().copied())
+            .collect();
+        for icon in ["\u{F07B}", "\u{E73E}"] {
+            let start = source.find(icon).expect("icon offset");
+            let range = SourceRange {
+                start: ByteOffset(start),
+                end: ByteOffset(start + icon.len()),
+            };
+            assert!(
+                sources.contains(&range),
+                "icon {icon:?} range {range:?} in {sources:?}"
+            );
+        }
+    }
 }

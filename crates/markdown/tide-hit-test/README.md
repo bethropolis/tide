@@ -33,3 +33,6 @@ floor, in both directions:
   later graphemes one column left.
 - Synthetic zero-length sources (table/selection padding) hit-test to
   their point source.
+- PUA (Nerd Font icon) glyphs hit-test as ordinary 1-cell graphemes
+  (widths delegate to `tide_text`), so their cells round-trip to their
+  exact source bytes.
