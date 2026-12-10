@@ -9,13 +9,14 @@
 //! except while the fuzzy palette is open (modal) and while the explorer
 //! captures navigation keys.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tide_buffer_api::{BufferError, SourceRange, TextBuffer};
 use tide_clipboard_api::Clipboard;
 use tide_config_model::Config;
-use tide_document::Document;
+use tide_document::{Document, TaskState};
 use tide_explorer::{ExpansionState, ExplorerFlatEntry, ExplorerTree};
 use tide_history::History;
 use tide_hit_test::{CellPosition, position_of_source, source_at, source_at_clamped};
@@ -98,12 +99,31 @@ enum EditorAction {
     Save,
     Undo,
     Redo,
+    ToggleTask,
+    CopyLinkDestination,
     Quit,
     None,
 }
 
-/// Maps a key event to an editor action. Pure; modal dispatch (palette,
+</// Maps a key event to an editor action. Pure; modal dispatch (palette,
 /// explorer) happens in the event handlers before this mapping is used.
+///
+/// Keybindings of note (normal mode; the modal palette does not
+/// honour these, while the explorer sidebar lets them fall through
+/// to normal editing like other non-navigation keys):
+///
+/// - `Ctrl+T` toggles the GFM task marker (`[ ]` <-> `[x]`) of the
+///   block containing the cursor (`ToggleTask`).
+/// - `Alt+Enter` copies the destination of the link/image span under
+///   the cursor (`CopyLinkDestination`). Alt+Enter is chosen over
+///   Ctrl+Enter because Tide does not enable the Kitty keyboard
+///   enhancement protocol: on classic terminals Ctrl+Enter sends the
+///   same CR byte as plain Enter and is indistinguishable from it,
+///   whereas Alt+Enter arrives as a distinct ESC-prefixed event that
+///   the crossterm adapter maps to `KeyCode::Enter` with the ALT
+///   modifier set.
+///
+/// `Ctrl+S`/`Ctrl+Q`/`Ctrl+Z`/`Ctrl+Y` etc. are unchanged.
 fn action_for(key: &KeyEvent) -> EditorAction {
     let ctrl = key.modifiers.control();
     let alt = key.modifiers.alt();
@@ -118,8 +138,10 @@ fn action_for(key: &KeyEvent) -> EditorAction {
         KeyCode::Char('c') if ctrl => EditorAction::Copy,
         KeyCode::Char('x') if ctrl => EditorAction::Cut,
         KeyCode::Char('v') if ctrl => EditorAction::PasteFromClipboard,
+        KeyCode::Char('t' | 'T') if ctrl => EditorAction::ToggleTask,
         KeyCode::Char(c) if !ctrl && !alt => EditorAction::InsertText(c.to_string()),
         KeyCode::Tab if !ctrl => EditorAction::InsertText("\t".to_owned()),
+        KeyCode::Enter if alt => EditorAction::CopyLinkDestination,
         KeyCode::Enter => EditorAction::InsertText("\n".to_owned()),
         KeyCode::Backspace => EditorAction::Backspace,
         KeyCode::Delete => EditorAction::Delete,
@@ -508,6 +530,72 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         self
     }
 
+    /// Replaces the explorer tree and palette file list in place, for
+    /// refreshing them from disk (e.g. after a filesystem-watcher
+    /// burst) while the app keeps running.
+    ///
+    /// Unlike [`Self::with_explorer`] (the startup builder, which
+    /// expand-alls and resets the selection to the first row), this
+    /// preserves the user's explorer state as far as the new tree
+    /// allows:
+    ///
+    /// - A directory that existed in the previous tree and was
+    ///   collapsed stays collapsed; one that was expanded stays
+    ///   expanded. Directories that did not exist before (newly
+    ///   created on disk) start expanded, so new branches are visible.
+    /// - The selected row is preserved by path when that path is
+    ///   still visible in the new tree; otherwise the previous index
+    ///   is clamped into the new visible range.
+    /// - With no previous explorer, this behaves like `with_explorer`
+    ///   (expand-all, selection reset).
+    ///
+    /// An open palette's matches are recomputed over the new file
+    /// list, exactly as in [`Self::with_files`].
+    pub fn refresh_explorer_and_files(&mut self, explorer: ExplorerTree, files: Vec<PathBuf>) {
+        let previous_selected_path = self.selected_explorer_entry().map(|entry| entry.path);
+        let previous_selected = self.explorer_selected;
+        let previous_expanded: HashSet<PathBuf> = self
+            .explorer_expansion
+            .expanded_paths()
+            .iter()
+            .cloned()
+            .collect();
+        let previous_paths: HashSet<PathBuf> = self
+            .explorer
+            .as_ref()
+            .map(|tree| tree.flatten().into_iter().map(|entry| entry.path).collect())
+            .unwrap_or_default();
+        let had_explorer = self.explorer.is_some();
+
+        let mut expansion = ExpansionState::new();
+        expansion.expand_all(&explorer);
+        if had_explorer {
+            // Re-collapse directories the user had collapsed before
+            // the refresh (only those that existed previously; new
+            // directories stay expanded).
+            for path in &previous_paths {
+                if !previous_expanded.contains(path) {
+                    expansion.collapse(path);
+                }
+            }
+        }
+        self.explorer_expansion = expansion;
+        self.explorer = Some(explorer);
+
+        let visible = self.visible_explorer_entries();
+        self.explorer_selected = match previous_selected_path
+            .and_then(|path| visible.iter().position(|entry| entry.path == path))
+        {
+            Some(index) => index,
+            None if visible.is_empty() => 0,
+            None => previous_selected.min(visible.len() - 1),
+        };
+        self.files = files;
+        if self.palette.is_some() {
+            self.recompute_palette(true);
+        }
+    }
+
     /// Whether the explorer sidebar is currently shown.
     #[must_use]
     pub fn is_explorer_open(&self) -> bool {
@@ -829,6 +917,8 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                 self.cursor = self.buffer.byte_len();
                 self.after_cursor_move()
             }
+            EditorAction::ToggleTask => self.toggle_task_at_cursor(),
+            EditorAction::CopyLinkDestination => Ok(self.copy_link_destination()),
             EditorAction::Copy => self.copy_or_cut(false),
             EditorAction::Cut => self.copy_or_cut(true),
             EditorAction::PasteFromClipboard => match self.paste_source() {
@@ -1057,7 +1147,10 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         match key.code {
             KeyCode::Esc => self.palette = None,
             KeyCode::Char(c) if ctrl && c.eq_ignore_ascii_case(&'p') => self.palette = None,
-            KeyCode::Enter => {
+            // Alt+Enter (copy-link) is a normal-mode command: ignored
+            // while the modal palette is open (Ctrl+T likewise has no
+            // arm here and is ignored).
+            KeyCode::Enter if !alt => {
                 let selected = self
                     .palette
                     .as_ref()
@@ -1136,6 +1229,11 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// to normal editing.
     fn handle_explorer_key(&mut self, key: &KeyEvent) -> Result<Option<Action>, AppError> {
         let ctrl = key.modifiers.control();
+        // Alt+Enter is the normal-mode copy-link command; let it fall
+        // through instead of toggling/opening the selected row.
+        if key.modifiers.alt() && key.code == KeyCode::Enter {
+            return Ok(None);
+        }
         match key.code {
             KeyCode::Esc => {
                 self.show_explorer = false;
@@ -1335,6 +1433,103 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         } else {
             Some(self.yank.clone())
         }
+    }
+
+    /// Toggles the GFM task marker of the block containing the cursor
+    /// (`Ctrl+T`): `[ ]` <-> `[x]`.
+    ///
+    /// The block is found via the document (`block.task` set and the
+    /// cursor inside `block.source`). The marker grapheme is grapheme
+    /// 1 of the block text (`"[ ] "` / `"[x] "`; grapheme 0 is `[`), and
+    /// its per-grapheme source range (wave-2 pulldown mapping) identifies
+    /// the single source byte to flip — the space becomes `x`, an `x`
+    /// (or `X`) becomes a space. The text prefix, the `task` state and
+    /// the source byte must all agree, otherwise this is a no-op.
+    ///
+    /// The flip goes through `history.replace` (the same edit+history
+    /// path as typing over a selection), so undo/redo and dirty
+    /// tracking behave exactly like a typed edit. It is a one-byte
+    /// replacement with a one-byte replacement, so the cursor (and any
+    /// selection anchor) is preserved unchanged. Because the edit is
+    /// made in the source, it works identically in rendered and
+    /// revealed blocks.
+    ///
+    /// When the cursor is not in a task block this is a no-op that
+    /// only sets the status line. Status mechanism: the existing
+    /// `status: String` (shown verbatim as the status line). Transient
+    /// messages written there — here, "No task at cursor", and after a
+    /// successful flip "Task checked"/"Task unchecked" — last until
+    /// the next `refresh` (edit, cursor move, reload, ...) replaces
+    /// them with the default `path  Ln/Col` status. This matches the
+    /// existing copy/save/reload messages.
+    fn toggle_task_at_cursor(&mut self) -> Result<Action, AppError> {
+        // Resolve everything needed from the (immutable) document and
+        // buffer text before taking the mutable history borrow.
+        let resolved = self.document.block_at_byte(self.cursor).and_then(|block| {
+            let task = block.task?;
+            let marker = block.grapheme_sources.get(1).copied()?;
+            let (prefix, replacement, valid_source): (&str, &str, &[&str]) = match task {
+                TaskState::Checked => ("[x] ", " ", &["x", "X"]),
+                TaskState::Unchecked => ("[ ] ", "x", &[" "]),
+            };
+            if !block.text.starts_with(prefix) {
+                return None;
+            }
+            let source = self.buffer.text();
+            let current = source.get(marker.start..marker.end)?;
+            if !valid_source.contains(&current) {
+                return None;
+            }
+            Some((marker, replacement, task))
+        });
+        let Some((marker, replacement, task)) = resolved else {
+            self.status = "No task at cursor".to_owned();
+            return Ok(Action::Redraw);
+        };
+        self.history
+            .replace(&mut self.buffer, marker, replacement, self.cursor)?;
+        self.refresh()?;
+        self.status = match task {
+            TaskState::Checked => "Task unchecked".to_owned(),
+            TaskState::Unchecked => "Task checked".to_owned(),
+        };
+        Ok(Action::Redraw)
+    }
+
+    /// Destination of the link/image span under the cursor, if any:
+    /// the block at the cursor, then the innermost inline span
+    /// containing the cursor byte with `destination.is_some()`.
+    fn link_destination_at_cursor(&self) -> Option<String> {
+        let block = self.document.block_at_byte(self.cursor)?;
+        block
+            .inlines
+            .iter()
+            .filter(|span| span.destination.is_some() && span.source.contains(self.cursor))
+            .min_by_key(|span| span.source.end.saturating_sub(span.source.start))
+            .and_then(|span| span.destination.clone())
+    }
+
+    /// Copies the destination of the link/image span under the cursor
+    /// (`Alt+Enter`) via the same path as copy/cut: the internal yank
+    /// buffer always receives it, and the clipboard provider when
+    /// attached (provider failures are ignored, yank is the fallback).
+    /// The status line then shows the destination verbatim, or
+    /// "No link at cursor" when there is no link/image span under the
+    /// cursor. No external opener is involved.
+    fn copy_link_destination(&mut self) -> Action {
+        match self.link_destination_at_cursor() {
+            Some(destination) => {
+                self.yank = destination.clone();
+                if let Some(clipboard) = self.clipboard.as_mut() {
+                    let _ = clipboard.set_text(&destination);
+                }
+                self.status = destination;
+            }
+            None => {
+                self.status = "No link at cursor".to_owned();
+            }
+        }
+        Action::Redraw
     }
 
     /// Deletes the current selection as one undoable edit.
@@ -1553,6 +1748,13 @@ mod tests {
             code: KC::Char(c),
             modifiers: tide_terminal_api::Modifiers::from_bits(0)
                 .union(tide_terminal_api::Modifiers::CONTROL),
+        })
+    }
+
+    fn alt_enter() -> TerminalEvent {
+        TerminalEvent::Key(KE {
+            code: KC::Enter,
+            modifiers: tide_terminal_api::Modifiers::ALT,
         })
     }
 
@@ -2666,5 +2868,167 @@ mod tests {
             app.handle_event(key(KC::Down)).expect("down");
         }
         assert_eq!(app.view().overlay.sidebar_selected, 2);
+    }
+
+    #[test]
+    fn ctrl_t_toggles_task_marker_back_and_forth_with_undo() {
+        let mut app = make_app("- [ ] todo\n- [x] done\n");
+        // Cursor starts at byte 0, inside the first (unchecked) task.
+        let cursor = app.cursor_byte();
+        app.handle_event(ctrl_key('t')).expect("toggle on");
+        assert_eq!(app.buffer_text(), "- [x] todo\n- [x] done\n");
+        assert_eq!(app.cursor_byte(), cursor, "cursor preserved");
+        assert!(app.is_modified(), "toggle is a normal edit (dirty)");
+        assert_eq!(app.status(), "Task checked");
+        // Toggling again (cursor now inside the task text) flips back.
+        app.handle_event(ctrl_key('t')).expect("toggle off");
+        assert_eq!(app.buffer_text(), "- [ ] todo\n- [x] done\n");
+        assert_eq!(app.cursor_byte(), cursor, "cursor preserved");
+        assert_eq!(app.status(), "Task unchecked");
+        // Undo restores the checked state, redo flips it back: the
+        // toggle went through the ordinary history path.
+        app.handle_event(ctrl_key('z')).expect("undo");
+        assert_eq!(app.buffer_text(), "- [x] todo\n- [x] done\n");
+        app.handle_event(ctrl_key('y')).expect("redo");
+        assert_eq!(app.buffer_text(), "- [ ] todo\n- [x] done\n");
+        // The second task toggles independently, checked -> unchecked.
+        app.handle_event(key(KC::Down)).expect("down to done");
+        app.handle_event(ctrl_key('t')).expect("toggle done off");
+        assert_eq!(app.buffer_text(), "- [ ] todo\n- [ ] done\n");
+    }
+
+    #[test]
+    fn ctrl_t_outside_task_is_noop_with_status() {
+        let mut app = make_app("plain text\n- [ ] todo\n");
+        // Cursor at 0 is in the plain paragraph, not a task block.
+        app.handle_event(ctrl_key('t')).expect("toggle noop");
+        assert_eq!(app.buffer_text(), "plain text\n- [ ] todo\n");
+        assert!(!app.is_modified(), "no-op must not dirty the buffer");
+        assert_eq!(app.status(), "No task at cursor");
+        // And undo has nothing from the no-op to revert.
+        app.handle_event(ctrl_key('z')).expect("undo noop");
+        assert_eq!(app.buffer_text(), "plain text\n- [ ] todo\n");
+    }
+
+    #[test]
+    fn alt_enter_copies_link_destination_to_clipboard_and_status() {
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let mut app = make_app("see [link](https://example.com) end\n")
+            .with_clipboard(SharedClipboard(shared.clone()));
+        // Move onto the link text ("see [" is 5 bytes).
+        for _ in 0..5 {
+            app.handle_event(key(KC::Right)).expect("right");
+        }
+        assert_eq!(app.cursor_byte(), 5);
+        app.handle_event(alt_enter()).expect("copy link");
+        assert_eq!(*shared.lock().expect("lock"), "https://example.com");
+        assert_eq!(app.yanked_text(), "https://example.com");
+        assert_eq!(app.status(), "https://example.com");
+        assert_eq!(
+            app.buffer_text(),
+            "see [link](https://example.com) end\n",
+            "copy-link must not edit the buffer (no newline inserted)"
+        );
+        assert!(!app.is_modified());
+    }
+
+    #[test]
+    fn alt_enter_copies_image_destination_with_yank_fallback() {
+        // No provider: the internal yank buffer is the fallback, as
+        // for Ctrl+C.
+        let mut app = make_app("![alt](img.png)\n");
+        for _ in 0..2 {
+            app.handle_event(key(KC::Right)).expect("right onto alt");
+        }
+        app.handle_event(alt_enter()).expect("copy image src");
+        assert_eq!(app.yanked_text(), "img.png");
+        assert_eq!(app.status(), "img.png");
+
+        // A failing provider still leaves yank + status correct.
+        let mut app = make_app("[x](https://plain.example)\n").with_clipboard(FailingClipboard);
+        app.handle_event(key(KC::Right)).expect("right onto [");
+        app.handle_event(key(KC::Right)).expect("right onto x");
+        app.handle_event(alt_enter()).expect("copy link");
+        assert_eq!(app.yanked_text(), "https://plain.example");
+        assert_eq!(app.status(), "https://plain.example");
+    }
+
+    #[test]
+    fn alt_enter_without_link_sets_no_link_status() {
+        let mut app = make_app("plain text\n");
+        app.handle_event(alt_enter()).expect("copy link noop");
+        assert_eq!(app.status(), "No link at cursor");
+        assert_eq!(app.yanked_text(), "");
+        assert_eq!(app.buffer_text(), "plain text\n");
+        assert!(!app.is_modified());
+    }
+
+    #[test]
+    fn refresh_explorer_and_files_preserves_collapsed_state_and_stays_functional() {
+        let root = PathBuf::from("/root");
+        let tree = tide_explorer::ExplorerTree::build(
+            root.clone(),
+            [
+                (root.join("src/main.rs"), false),
+                (root.join("a.txt"), false),
+            ],
+        );
+        let mut app = make_app("start")
+            .with_explorer(tree)
+            .with_files(vec![root.join("a.txt")]);
+        app.handle_event(ctrl_key('e')).expect("open explorer");
+        // Collapse `src` (selected row 0) via the explorer keys.
+        app.handle_event(key(KC::Left)).expect("collapse src");
+        assert_eq!(app.view().overlay.sidebar, vec!["src/", "a.txt"]);
+        assert!(!app.explorer_expansion().is_expanded(&root.join("src")));
+
+        // A watcher-style refresh: new file under src, new top file.
+        let new_tree = tide_explorer::ExplorerTree::build(
+            root.clone(),
+            [
+                (root.join("src/main.rs"), false),
+                (root.join("src/new.rs"), false),
+                (root.join("a.txt"), false),
+                (root.join("b.txt"), false),
+            ],
+        );
+        let new_files = vec![
+            root.join("src/main.rs"),
+            root.join("src/new.rs"),
+            root.join("a.txt"),
+            root.join("b.txt"),
+        ];
+        app.refresh_explorer_and_files(new_tree, new_files.clone());
+
+        // Previously-collapsed `src` stays collapsed (new.rs hidden),
+        // selection stays on `src/` (row 0), sidebar still shown.
+        assert!(app.is_explorer_open());
+        assert_eq!(app.view().overlay.sidebar, vec!["src/", "a.txt", "b.txt"]);
+        assert_eq!(app.view().overlay.sidebar_selected, 0);
+        // The app remains functional: editing still works...
+        app.handle_event(key(KC::Char('!')))
+            .expect("type after refresh");
+        assert!(app.buffer_text().starts_with('!'));
+        // ...and the palette now offers the refreshed file list.
+        app.handle_event(key(KC::Esc)).expect("close explorer");
+        app.handle_event(ctrl_key('p')).expect("open palette");
+        let palette = app.view().overlay.palette.clone().expect("palette");
+        assert_eq!(palette.items.len(), new_files.len());
+        assert!(
+            palette.items.iter().any(|item| item.ends_with("new.rs")),
+            "refreshed file must be in the palette: {:?}",
+            palette.items
+        );
+    }
+
+    #[test]
+    fn refresh_explorer_and_files_without_previous_explorer_expands_all() {
+        let root = PathBuf::from("/root");
+        let tree =
+            tide_explorer::ExplorerTree::build(root.clone(), [(root.join("src/main.rs"), false)]);
+        let mut app = make_app("");
+        app.refresh_explorer_and_files(tree, vec![root.join("src/main.rs")]);
+        app.handle_event(ctrl_key('e')).expect("open explorer");
+        assert_eq!(app.view().overlay.sidebar, vec!["src/", "  main.rs"]);
     }
 }
