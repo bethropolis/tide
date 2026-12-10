@@ -4,363 +4,21 @@
 //! [`tide_document::Document`]. Parser-specific types (pulldown-cmark events,
 //! ranges, options) never appear in this API.
 
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
+mod cache;
+mod fingerprint;
+mod parser;
+mod query;
 
+pub use cache::{CachingParser, DEFAULT_PARSE_CACHE_CAPACITY, ParseCacheStats};
+pub use fingerprint::{SourceFingerprint, document_fingerprint};
+pub use parser::{MarkdownParser, ParseError, ParserCapabilities};
+pub use query::{
+    blocks_in_range, heading_level, inlines_of_kind, links_in_block, table_rows, tasks,
+};
 pub use tide_document::{
     Block, BlockKind, Document, InlineKind, InlineSpan, TableAlign, TableCellInfo, TaskState,
 };
 pub use tide_types::{Revision, SourceRange};
-
-/// Errors returned by Markdown parsing.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum ParseError {
-    /// The parser failed with a provider-specific message.
-    #[error("markdown parse failed: {0}")]
-    Failed(String),
-}
-
-/// Provider-independent feature set reported by a [`MarkdownParser`].
-///
-/// All flags default to `false` (CommonMark only); implementations that
-/// enable GitHub Flavored Markdown extensions override
-/// [`MarkdownParser::capabilities`] to say so. Callers must not assume a
-/// feature (tables, task lists, ...) is present in the produced
-/// [`Document`] unless the parser reports it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct ParserCapabilities {
-    /// GitHub Flavored Markdown is enabled.
-    pub gfm: bool,
-    /// GFM tables are parsed into `BlockKind::TableCell` blocks.
-    pub tables: bool,
-    /// Strikethrough (`~~text~~`) is parsed into `InlineKind::Strikethrough`.
-    pub strikethrough: bool,
-    /// Task-list markers (`- [ ]`, `- [x]`) are recognised, kept in the
-    /// item's plain text as `[ ] ` / `[x] `, and mirrored in
-    /// [`Block::task`].
-    pub task_lists: bool,
-    /// Footnotes (references and definitions) are parsed rather than dropped.
-    pub footnotes: bool,
-}
-
-impl ParserCapabilities {
-    /// The full GFM feature set (as enabled by the pulldown-cmark adapter).
-    #[must_use]
-    pub const fn gfm_full() -> Self {
-        Self {
-            gfm: true,
-            tables: true,
-            strikethrough: true,
-            task_lists: true,
-            footnotes: true,
-        }
-    }
-}
-
-/// Parses Markdown source at a known buffer revision into a semantic document.
-pub trait MarkdownParser: Send + Sync {
-    /// Parses `source` (the full buffer contents at `revision`).
-    fn parse(&self, source: &str, revision: Revision) -> Result<Document, ParseError>;
-
-    /// Feature set this parser was configured with. Defaults to plain
-    /// CommonMark (no extensions).
-    fn capabilities(&self) -> ParserCapabilities {
-        ParserCapabilities::default()
-    }
-}
-
-/// Default number of parse results a [`CachingParser`] retains.
-///
-/// Two entries cover the single-document app's common bounces — a
-/// repeated `refresh` at the current revision and a step back to the
-/// previous revision (e.g. undo/redo) — without retaining many full
-/// [`Document`] clones, whose cost scales with document size.
-pub const DEFAULT_PARSE_CACHE_CAPACITY: usize = 2;
-
-/// Hit/miss evidence counters for a [`CachingParser`].
-///
-/// `hits` and `misses` are cumulative since creation or the last
-/// [`CachingParser::clear`]; `entries` is the number of results
-/// currently retained (never more than the cache capacity). A failed
-/// parse counts as a miss and is never retained.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct ParseCacheStats {
-    /// Calls served by cloning a retained document without re-parsing.
-    pub hits: u64,
-    /// Calls recomputed via the inner parser.
-    pub misses: u64,
-    /// Results currently retained.
-    pub entries: usize,
-}
-
-/// Everything a retained parse is validated against.
-///
-/// A hit requires *every* field to match; any mismatch on any field is
-/// a miss and re-parses, so different inputs never receive a stale
-/// document.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ParseCacheKey {
-    revision: Revision,
-    /// `DefaultHasher` digest of the source text.
-    ///
-    /// The hash is cache-validation only: two different sources that
-    /// collide under it (and share `source_len` and `revision`) would
-    /// be treated as the same source. That is a deliberate, documented
-    /// trade-off of keying on a hash instead of retaining a source
-    /// copy; `source_len` narrows the collision space but does not
-    /// remove it. `DefaultHasher` stability across releases does not
-    /// matter here: the cache is in-memory only and never persisted.
-    source_hash: u64,
-    source_len: usize,
-}
-
-impl ParseCacheKey {
-    fn new(source: &str, revision: Revision) -> Self {
-        let mut hasher = DefaultHasher::new();
-        source.hash(&mut hasher);
-        Self {
-            revision,
-            source_hash: hasher.finish(),
-            source_len: source.len(),
-        }
-    }
-}
-
-/// One retained parse result and the key it was computed for.
-#[derive(Debug, Clone)]
-struct ParseCacheEntry {
-    key: ParseCacheKey,
-    document: Document,
-}
-
-/// Small FIFO cache over any [`MarkdownParser`], with counters.
-///
-/// Retains up to a fixed number of recent documents (default
-/// [`DEFAULT_PARSE_CACHE_CAPACITY`]). [`parse_cached`](Self::parse_cached)
-/// returns a clone of a retained document when its key — revision,
-/// source hash, and source length — matches entirely (a hit); any
-/// mismatch re-parses via the inner parser (a miss). Hits do not
-/// promote their entry: inserting past capacity evicts the
-/// oldest-inserted entry first (FIFO).
-///
-/// Staleness contract: the same revision, source hash, and source
-/// length are assumed to be the same content. Callers must not reuse
-/// a revision for different content (each edit produces a new
-/// revision), and the hash-collision caveat on the key applies.
-/// The inner parser's identity/configuration is assumed fixed for
-/// the cache's lifetime: after changing it through
-/// [`inner_mut`](Self::inner_mut), call [`clear`](Self::clear).
-///
-/// [`parse_cached`](Self::parse_cached) takes `&mut self`: the
-/// intended owner (the app's `refresh(&mut self)` path) already holds
-/// the parser mutably, so no interior mutability is needed. This
-/// type deliberately does not implement [`MarkdownParser`] itself,
-/// whose `parse(&self, ..)` cannot update the cache.
-#[derive(Debug)]
-pub struct CachingParser<P: MarkdownParser> {
-    inner: P,
-    capacity: usize,
-    /// Front is oldest-inserted (next eviction), back is newest.
-    entries: Vec<ParseCacheEntry>,
-    hits: u64,
-    misses: u64,
-}
-
-impl<P: MarkdownParser> CachingParser<P> {
-    /// Creates an empty cache retaining up to
-    /// [`DEFAULT_PARSE_CACHE_CAPACITY`] results over `inner`.
-    #[must_use]
-    pub fn new(inner: P) -> Self {
-        Self::with_capacity(inner, DEFAULT_PARSE_CACHE_CAPACITY)
-    }
-
-    /// Creates an empty cache retaining up to `capacity` results
-    /// over `inner`.
-    ///
-    /// `capacity == 0` disables retention: every call is a miss and
-    /// no entry is ever stored.
-    #[must_use]
-    pub fn with_capacity(inner: P, capacity: usize) -> Self {
-        Self {
-            inner,
-            capacity,
-            entries: Vec::new(),
-            hits: 0,
-            misses: 0,
-        }
-    }
-
-    /// The wrapped parser.
-    #[must_use]
-    pub fn inner(&self) -> &P {
-        &self.inner
-    }
-
-    /// The wrapped parser, mutably.
-    ///
-    /// Changing the parser's configuration or replacing its behaviour
-    /// invalidates retained entries: call [`clear`](Self::clear)
-    /// afterwards so stale documents are not served.
-    #[must_use]
-    pub fn inner_mut(&mut self) -> &mut P {
-        &mut self.inner
-    }
-
-    /// Maximum number of retained results.
-    #[must_use]
-    pub fn capacity(&self) -> usize {
-        self.capacity
-    }
-
-    /// Cumulative hit/miss counters and current entry count.
-    #[must_use]
-    pub fn stats(&self) -> ParseCacheStats {
-        ParseCacheStats {
-            hits: self.hits,
-            misses: self.misses,
-            entries: self.entries.len(),
-        }
-    }
-
-    /// Drops every retained entry and resets the counters to zero.
-    ///
-    /// The capacity (and the inner parser) is preserved.
-    pub fn clear(&mut self) {
-        self.entries.clear();
-        self.hits = 0;
-        self.misses = 0;
-    }
-
-    /// Parses like the inner parser, consulting this cache first.
-    ///
-    /// On a key hit (revision, source hash, and source length all
-    /// matching a retained entry) a clone of the retained document
-    /// is returned without re-parsing. On any mismatch the document
-    /// is recomputed via the inner parser, retained (evicting the
-    /// oldest-inserted entry past capacity), and returned. A parse
-    /// error is propagated, counts as a miss, and is not retained.
-    ///
-    /// # Errors
-    ///
-    /// Returns the inner parser's [`ParseError`] unchanged.
-    pub fn parse_cached(
-        &mut self,
-        source: &str,
-        revision: Revision,
-    ) -> Result<Document, ParseError> {
-        let key = ParseCacheKey::new(source, revision);
-        if let Some(entry) = self.entries.iter().find(|entry| entry.key == key) {
-            self.hits = self.hits.saturating_add(1);
-            return Ok(entry.document.clone());
-        }
-
-        self.misses = self.misses.saturating_add(1);
-        let document = self.inner.parse(source, revision)?;
-        if self.capacity > 0 {
-            self.entries.push(ParseCacheEntry {
-                key,
-                document: document.clone(),
-            });
-            while self.entries.len() > self.capacity {
-                self.entries.remove(0);
-            }
-        }
-        Ok(document)
-    }
-}
-
-/// Heading level (1–6) of `block`, if it is a heading.
-#[must_use]
-pub fn heading_level(block: &Block) -> Option<u8> {
-    match block.kind {
-        BlockKind::Heading { level } => Some(level.clamp(1, 6)),
-        _ => None,
-    }
-}
-
-/// Blocks whose source range intersects `range`, in document order.
-///
-/// Intersection is half-open (`start < range.end && range.start < end`),
-/// matching the selection semantics used by layout: a block ending exactly
-/// at `range.start` (or starting exactly at `range.end`) does not count.
-/// An empty `range` intersects blocks strictly containing its byte offset.
-#[must_use]
-pub fn blocks_in_range(document: &Document, range: SourceRange) -> Vec<&Block> {
-    document
-        .blocks
-        .iter()
-        .filter(|block| block.source.start < range.end && range.start < block.source.end)
-        .collect()
-}
-
-/// Inline spans of `kind` inside `block`, in document order.
-#[must_use]
-pub fn inlines_of_kind(block: &Block, kind: InlineKind) -> Vec<&InlineSpan> {
-    block
-        .inlines
-        .iter()
-        .filter(|span| span.kind == kind)
-        .collect()
-}
-
-/// Link and image spans inside `block` that carry a destination, in
-/// document order.
-///
-/// Footnote-reference spans (see [`InlineSpan::label`]) are
-/// [`InlineKind::FootnoteReference`] spans with `destination: None` and
-/// are therefore excluded, as are link-kind spans a parser could not
-/// resolve.
-#[must_use]
-pub fn links_in_block(block: &Block) -> Vec<&InlineSpan> {
-    block
-        .inlines
-        .iter()
-        .filter(|span| {
-            matches!(span.kind, InlineKind::Link | InlineKind::Image) && span.destination.is_some()
-        })
-        .collect()
-}
-
-/// Task-list blocks in `document` with their [`TaskState`], in document order.
-#[must_use]
-pub fn tasks(document: &Document) -> Vec<(&Block, TaskState)> {
-    document
-        .blocks
-        .iter()
-        .filter_map(|block| block.task.map(|task| (block, task)))
-        .collect()
-}
-
-/// Table rows in `document`: consecutive table-cell blocks grouped by row.
-///
-/// A cell whose [`TableCellInfo::column`] is `0` starts a new row; a cell
-/// with a greater column appends to the current row. A non-table block
-/// closes the current row. Hand-built cells without [`TableCellInfo`]
-/// (`table_cell: None`, e.g. via [`Block::new`]) append to the current
-/// row, starting one if needed. The header row, when present, is the
-/// first row of a table (its cells have `header: true`).
-#[must_use]
-pub fn table_rows(document: &Document) -> Vec<Vec<&Block>> {
-    let mut rows: Vec<Vec<&Block>> = Vec::new();
-    let mut current: Vec<&Block> = Vec::new();
-    for block in &document.blocks {
-        let is_cell = block.kind == BlockKind::TableCell || block.table_cell.is_some();
-        if !is_cell {
-            if !current.is_empty() {
-                rows.push(std::mem::take(&mut current));
-            }
-            continue;
-        }
-        if block.table_cell.is_some_and(|info| info.column == 0) && !current.is_empty() {
-            rows.push(std::mem::take(&mut current));
-        }
-        current.push(block);
-    }
-    if !current.is_empty() {
-        rows.push(current);
-    }
-    rows
-}
 
 #[cfg(test)]
 mod tests {
@@ -822,5 +480,63 @@ mod tests {
             }
         }
         assert_eq!(GfmStub.capabilities(), ParserCapabilities::gfm_full());
+    }
+
+    #[test]
+    fn caching_parser_trait_impl_and_capabilities_key() {
+        // The cache now implements MarkdownParser itself and keys on
+        // capabilities: flipping the inner parser's reported
+        // capabilities misses without a manual clear.
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        struct MutableCaps {
+            calls: AtomicUsize,
+            gfm: AtomicBool,
+        }
+        impl MarkdownParser for MutableCaps {
+            fn parse(&self, source: &str, revision: Revision) -> Result<Document, ParseError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let mut document = Document::new(revision);
+                let mut paragraph = block(BlockKind::Paragraph, 0, source.len());
+                paragraph.text = source.to_owned();
+                document.blocks.push(paragraph);
+                Ok(document)
+            }
+            fn capabilities(&self) -> ParserCapabilities {
+                if self.gfm.load(Ordering::SeqCst) {
+                    ParserCapabilities::gfm_full()
+                } else {
+                    ParserCapabilities::default()
+                }
+            }
+        }
+        let mut parser = CachingParser::new(MutableCaps {
+            calls: AtomicUsize::new(0),
+            gfm: AtomicBool::new(false),
+        });
+        // Through the trait (shared reference) it parses and hits.
+        let as_trait: &dyn MarkdownParser = &parser;
+        let _ = as_trait
+            .parse("alpha", Revision::INITIAL)
+            .expect("trait parse");
+        let _ = as_trait
+            .parse("alpha", Revision::INITIAL)
+            .expect("trait hit");
+        assert_eq!(parser.inner().calls.load(Ordering::SeqCst), 1);
+        assert_eq!(as_trait.capabilities(), ParserCapabilities::default());
+        // Flip capabilities: next parse must miss despite identical input.
+        parser.inner().gfm.store(true, Ordering::SeqCst);
+        let _ = parser
+            .parse_cached("alpha", Revision::INITIAL)
+            .expect("caps change");
+        assert_eq!(parser.inner().calls.load(Ordering::SeqCst), 2);
+        assert_eq!(parser.capabilities(), ParserCapabilities::gfm_full());
+        assert_eq!(
+            parser.stats(),
+            ParseCacheStats {
+                hits: 1,
+                misses: 2,
+                entries: 2
+            }
+        );
     }
 }

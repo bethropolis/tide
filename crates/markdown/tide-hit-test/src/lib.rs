@@ -2,11 +2,19 @@
 //!
 //! Screen positions are terminal cell `(line, column)` pairs; this crate is
 //! the only place they are converted into source byte offsets, using the
-//! per-grapheme source mapping carried by the render model.
+//! per-grapheme source mapping carried by the render model. Source byte
+//! offsets are never conflated with grapheme indexes or cell columns.
+//!
+//! Module map: [`lookup`] (cell -> source) and [`position`]
+//! (source -> cell).
 
-use tide_render_model::RenderModel;
+mod lookup;
+mod position;
+
+pub use lookup::{source_at, source_at_clamped, source_range_at};
+pub use position::{position_of_source, position_of_source_snapped};
+
 use tide_text::char_display_width;
-use unicode_segmentation::UnicodeSegmentation;
 
 /// A position in terminal cells: zero-based visual line and column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,184 +25,10 @@ pub struct CellPosition {
     pub column: usize,
 }
 
-fn grapheme_width(grapheme: &str) -> usize {
+/// Display width of one grapheme in terminal cells (0 for zero-width
+/// graphemes such as standalone combining marks), matching layout.
+pub(crate) fn grapheme_width(grapheme: &str) -> usize {
     grapheme.chars().map(char_display_width).sum()
-}
-
-/// Source byte offset at visual `position`, if the model covers it.
-///
-/// Columns inside a wide grapheme resolve to that grapheme's start; columns
-/// past the end of a line resolve to the end of its last grapheme.
-#[must_use]
-pub fn source_at(model: &RenderModel, position: CellPosition) -> Option<usize> {
-    let line = model.lines.get(position.line)?;
-    let mut column = 0usize;
-    let mut last_end: Option<usize> = None;
-    for span in &line.spans {
-        for (i, grapheme) in span.text.graphemes(true).enumerate() {
-            let Some(source) = span.grapheme_sources.get(i).copied() else {
-                continue;
-            };
-            let width = grapheme_width(grapheme).max(1);
-            if position.column >= column && position.column < column + width {
-                return Some(source.start);
-            }
-            column += width;
-            last_end = Some(source.end);
-        }
-    }
-    last_end
-}
-
-/// Visual position of source byte `byte`, if the model covers it.
-///
-/// Finds the first grapheme whose source range contains `byte` (end
-/// inclusive, so a cursor at a grapheme boundary sits before that grapheme).
-#[must_use]
-pub fn position_of_source(model: &RenderModel, byte: usize) -> Option<CellPosition> {
-    for (line_index, line) in model.lines.iter().enumerate() {
-        let mut column = 0usize;
-        for span in &line.spans {
-            for (i, grapheme) in span.text.graphemes(true).enumerate() {
-                let Some(source) = span.grapheme_sources.get(i).copied() else {
-                    continue;
-                };
-                if byte >= source.start && byte < source.end {
-                    return Some(CellPosition {
-                        line: line_index,
-                        column,
-                    });
-                }
-                if byte == source.end && source.start == source.end {
-                    return Some(CellPosition {
-                        line: line_index,
-                        column,
-                    });
-                }
-                column += grapheme_width(grapheme).max(1);
-            }
-        }
-        // Cursor exactly at the end of the line's last grapheme.
-        let last_end = line
-            .spans
-            .iter()
-            .flat_map(|s| s.grapheme_sources.iter())
-            .last()
-            .map(|r| r.end);
-        if last_end == Some(byte) {
-            return Some(CellPosition {
-                line: line_index,
-                column,
-            });
-        }
-    }
-    None
-}
-
-/// Full source range of the grapheme under `position`, if any.
-///
-/// Like [`source_at`], columns inside a wide grapheme resolve to that
-/// grapheme; unlike it, columns past the end of a line return `None`
-/// instead of the last grapheme's end, and the returned range is the
-/// grapheme's own range rather than just its start byte.
-#[must_use]
-pub fn source_range_at(
-    model: &RenderModel,
-    position: CellPosition,
-) -> Option<tide_types::SourceRange> {
-    let line = model.lines.get(position.line)?;
-    let mut column = 0usize;
-    for span in &line.spans {
-        for (i, grapheme) in span.text.graphemes(true).enumerate() {
-            let source = span.grapheme_sources.get(i).copied()?;
-            let width = grapheme_width(grapheme).max(1);
-            if position.column >= column && position.column < column + width {
-                return Some(source);
-            }
-            column += width;
-        }
-    }
-    None
-}
-
-/// Source byte offset at `position`, clamping out-of-range coordinates.
-///
-/// The clamped counterpart of [`source_at`] for pointer input: a line past
-/// the end resolves against the last visual line, a column past the end
-/// of a line resolves to the end of its last grapheme, and a hit on an
-/// empty visual line (e.g. the blank separator between blocks) resolves
-/// to the end of the nearest preceding line with graphemes, or the first
-/// following grapheme if there is none. `None` only for an empty model.
-#[must_use]
-pub fn source_at_clamped(model: &RenderModel, position: CellPosition) -> Option<usize> {
-    let last_line = model.lines.len().checked_sub(1)?;
-    let line_index = position.line.min(last_line);
-    if let Some(byte) = source_at(
-        model,
-        CellPosition {
-            line: line_index,
-            column: position.column,
-        },
-    ) {
-        return Some(byte);
-    }
-    // Empty visual line: nearest preceding grapheme end, else the next
-    // grapheme's start.
-    for line in model.lines[..=line_index].iter().rev() {
-        if let Some(last) = line
-            .spans
-            .iter()
-            .flat_map(|s| s.grapheme_sources.iter())
-            .last()
-        {
-            return Some(last.end);
-        }
-    }
-    for line in &model.lines[line_index + 1..] {
-        if let Some(first) = line
-            .spans
-            .iter()
-            .flat_map(|s| s.grapheme_sources.iter())
-            .next()
-        {
-            return Some(first.start);
-        }
-    }
-    None
-}
-
-/// Visual position for source byte `byte`, snapping forward over gaps.
-///
-/// [`position_of_source`] returns `None` for bytes that belong to no
-/// grapheme — markup delimiters in rendered mode (the `**` around bold),
-/// or the newline bytes between blocks. This variant instead returns the
-/// position of the first grapheme starting *after* `byte` (the cursor's
-/// resting place when it sits on such a byte), or `None` only when no
-/// grapheme follows (past the end of the document / empty model).
-/// Bytes inside a grapheme resolve exactly as in [`position_of_source`].
-#[must_use]
-pub fn position_of_source_snapped(model: &RenderModel, byte: usize) -> Option<CellPosition> {
-    if let Some(pos) = position_of_source(model, byte) {
-        return Some(pos);
-    }
-    for (line_index, line) in model.lines.iter().enumerate() {
-        let mut column = 0usize;
-        for span in &line.spans {
-            for (i, grapheme) in span.text.graphemes(true).enumerate() {
-                let Some(source) = span.grapheme_sources.get(i).copied() else {
-                    continue;
-                };
-                if source.start > byte {
-                    return Some(CellPosition {
-                        line: line_index,
-                        column,
-                    });
-                }
-                column += grapheme_width(grapheme).max(1);
-            }
-        }
-    }
-    None
 }
 
 #[cfg(test)]
@@ -203,6 +37,7 @@ mod tests {
     use tide_layout::{LayoutOptions, layout};
     use tide_markdown_api::MarkdownParser;
     use tide_markdown_pulldown::PulldownParser;
+    use tide_render_model::RenderModel;
     use tide_types::Revision;
 
     fn model(source: &str, cursor: Option<usize>, width: usize) -> RenderModel {
@@ -546,6 +381,75 @@ mod tests {
         assert_eq!(
             source_at_clamped(&m, CellPosition { line: 0, column: 0 }),
             None
+        );
+    }
+
+    #[test]
+    fn sourceless_grapheme_still_occupies_its_cell() {
+        use tide_render_model::{Line, Span};
+        use tide_types::SourceRange;
+        // First span's grapheme has no source entry; the second span's
+        // grapheme is at byte 5. Both occupy one cell, so byte 5 sits
+        // at column 1 — not column 0 as the old skip-without-advance
+        // produced — and source_range_at no longer aborts the line.
+        let mut model = RenderModel::new(Revision::INITIAL, 40);
+        model.lines = vec![Line::with_spans(vec![
+            Span {
+                text: "a".to_owned(),
+                style: "text".to_owned(),
+                grapheme_sources: Vec::new(),
+            },
+            Span {
+                text: "b".to_owned(),
+                style: "text".to_owned(),
+                grapheme_sources: vec![SourceRange { start: 5, end: 6 }],
+            },
+        ])];
+        assert_eq!(
+            position_of_source(&model, 5),
+            Some(CellPosition { line: 0, column: 1 })
+        );
+        assert_eq!(
+            source_at(&model, CellPosition { line: 0, column: 1 }),
+            Some(5)
+        );
+        assert_eq!(
+            source_range_at(&model, CellPosition { line: 0, column: 0 }),
+            None
+        );
+        assert_eq!(
+            source_range_at(&model, CellPosition { line: 0, column: 1 }),
+            Some(SourceRange { start: 5, end: 6 })
+        );
+    }
+
+    #[test]
+    fn zero_width_grapheme_occupies_no_cell() {
+        use tide_render_model::{Line, Span};
+        use tide_types::SourceRange;
+        // A standalone combining mark (U+0301, width 0) followed by
+        // "a": layout measures the mark as 0 cells, so "a" is at
+        // column 0 and the mark resolves to column 0 too.
+        let mut model = RenderModel::new(Revision::INITIAL, 40);
+        model.lines = vec![Line::with_spans(vec![Span {
+            text: "\u{301}a".to_owned(),
+            style: "text".to_owned(),
+            grapheme_sources: vec![
+                SourceRange { start: 0, end: 2 },
+                SourceRange { start: 2, end: 3 },
+            ],
+        }])];
+        assert_eq!(
+            position_of_source(&model, 2),
+            Some(CellPosition { line: 0, column: 0 })
+        );
+        assert_eq!(
+            source_at(&model, CellPosition { line: 0, column: 0 }),
+            Some(2)
+        );
+        assert_eq!(
+            position_of_source(&model, 0),
+            Some(CellPosition { line: 0, column: 0 })
         );
     }
 }
