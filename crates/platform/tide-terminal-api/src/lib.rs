@@ -109,11 +109,56 @@ pub struct KeyEvent {
     pub modifiers: Modifiers,
 }
 
+/// A mouse button, backend-neutral.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MouseButton {
+    /// Primary (left) button.
+    Left,
+    /// Middle button.
+    Middle,
+    /// Secondary (right) button.
+    Right,
+}
+
+/// What happened with the mouse, backend-neutral.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MouseEventKind {
+    /// A button was pressed.
+    Down(MouseButton),
+    /// A button was released.
+    Up(MouseButton),
+    /// A button is held while the pointer moves.
+    Drag(MouseButton),
+    /// The pointer moved with no button held.
+    Move,
+    /// The wheel scrolled up (towards earlier content).
+    ScrollUp,
+    /// The wheel scrolled down (towards later content).
+    ScrollDown,
+}
+
+/// A mouse interaction at a terminal cell position. Coordinates are
+/// zero-based terminal cells (column, row from the top-left), matching
+/// the frame geometry the backend draws into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MouseEvent {
+    /// What happened.
+    pub kind: MouseEventKind,
+    /// Terminal cell column.
+    pub column: u16,
+    /// Terminal cell row.
+    pub row: u16,
+    /// Modifiers held (e.g. Shift for shift-click selection extension).
+    pub modifiers: Modifiers,
+}
+
 /// Backend-neutral terminal events.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TerminalEvent {
     /// A key press.
     Key(KeyEvent),
+    /// A mouse interaction.
+    Mouse(MouseEvent),
     /// Terminal size changed, in cells.
     Resize {
         /// New width in terminal cells.
@@ -159,5 +204,40 @@ pub trait Terminal: Send {
     ) -> Result<Option<TerminalEvent>, TerminalError> {
         let _ = timeout;
         Ok(Some(self.next_event()?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mouse_event_carries_kind_position_and_modifiers() {
+        let event = TerminalEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 3,
+            row: 2,
+            modifiers: Modifiers::SHIFT,
+        });
+        let TerminalEvent::Mouse(mouse) = event else {
+            panic!("expected mouse event");
+        };
+        assert_eq!(mouse.kind, MouseEventKind::Down(MouseButton::Left));
+        assert_eq!((mouse.column, mouse.row), (3, 2));
+        assert!(mouse.modifiers.shift());
+        assert!(!mouse.modifiers.control());
+    }
+
+    #[test]
+    fn mouse_kinds_are_distinct_by_button_and_direction() {
+        assert_ne!(
+            MouseEventKind::Drag(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left)
+        );
+        assert_ne!(MouseEventKind::ScrollUp, MouseEventKind::ScrollDown);
+        assert_ne!(
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Down(MouseButton::Right)
+        );
     }
 }

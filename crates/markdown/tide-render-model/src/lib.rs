@@ -132,6 +132,54 @@ pub struct PaletteData {
     pub items: Vec<String>,
     /// Index of the currently selected item.
     pub selected: usize,
+    /// Index of the first visible item. The application maintains this
+    /// so `selected` is always inside the drawn window; renderers draw
+    /// the slice `items[scroll_offset..]` (windowed to the available
+    /// inner height, adjusting the offset if needed).
+    pub scroll_offset: usize,
+}
+
+impl PaletteData {
+    /// The `(start, end)` window of `items` to draw for a given number
+    /// of visible item rows (`capacity`, clamped to at least 1).
+    ///
+    /// `scroll_offset` is clamped so the window never starts past the
+    /// last full window, and is then adjusted so `selected` lies inside
+    /// the window. An empty item list yields `(0, 0)`.
+    #[must_use]
+    pub fn visible_window(&self, capacity: usize) -> (usize, usize) {
+        palette_window(
+            self.items.len(),
+            self.selected,
+            self.scroll_offset,
+            capacity,
+        )
+    }
+}
+
+/// Computes the visible `(start, end)` item window; see
+/// [`PaletteData::visible_window`].
+#[must_use]
+pub fn palette_window(
+    item_count: usize,
+    selected: usize,
+    scroll_offset: usize,
+    capacity: usize,
+) -> (usize, usize) {
+    if item_count == 0 {
+        return (0, 0);
+    }
+    let capacity = capacity.max(1);
+    let selected = selected.min(item_count - 1);
+    let last_start = item_count.saturating_sub(capacity);
+    let mut start = scroll_offset.min(last_start);
+    if selected < start {
+        start = selected;
+    } else if selected >= start + capacity {
+        start = selected + 1 - capacity;
+    }
+    let end = (start + capacity).min(item_count);
+    (start, end)
 }
 
 /// Transient UI overlays drawn on top of (or beside) the document body.
@@ -146,4 +194,38 @@ pub struct OverlayData {
     pub sidebar_selected: usize,
     /// Fuzzy palette, when open.
     pub palette: Option<PaletteData>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn palette(items: usize, selected: usize, scroll_offset: usize) -> PaletteData {
+        PaletteData {
+            query: String::new(),
+            items: (0..items).map(|i| i.to_string()).collect(),
+            selected,
+            scroll_offset,
+        }
+    }
+
+    #[test]
+    fn palette_window_keeps_selected_visible() {
+        // Fits entirely: no scrolling.
+        assert_eq!(palette(3, 2, 0).visible_window(6), (0, 3));
+        // Selected far below the window: window slides down to it.
+        assert_eq!(palette(10, 9, 0).visible_window(4), (6, 10));
+        // Selected above the window: window slides up to it.
+        assert_eq!(palette(10, 1, 6).visible_window(4), (1, 5));
+        // Selected inside the window: offset is preserved.
+        assert_eq!(palette(10, 5, 4).visible_window(4), (4, 8));
+        // Stale offset past the end clamps to the last full window.
+        assert_eq!(palette(10, 9, 99).visible_window(4), (6, 10));
+        // Out-of-range selection clamps to the last item.
+        assert_eq!(palette(10, 99, 0).visible_window(4), (6, 10));
+        // Capacity of zero behaves as one row.
+        assert_eq!(palette(3, 2, 0).visible_window(0), (2, 3));
+        // Empty list.
+        assert_eq!(palette(0, 0, 5).visible_window(4), (0, 0));
+    }
 }

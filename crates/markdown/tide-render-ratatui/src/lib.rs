@@ -189,7 +189,15 @@ fn draw_palette(
         format!("> {}", palette.query),
         base,
     ))];
-    for (i, item) in palette.items.iter().enumerate() {
+    // Inner height minus the prompt line bounds the visible items; the
+    // window honours `scroll_offset` while guaranteeing the selected
+    // item is drawn.
+    let capacity = usize::from(height.saturating_sub(3));
+    let (start, end) = palette.visible_window(capacity);
+    for i in start..end {
+        let Some(item) = palette.items.get(i) else {
+            continue;
+        };
         let style = if i == palette.selected {
             base.add_modifier(Modifier::REVERSED)
         } else {
@@ -350,6 +358,7 @@ mod tests {
                 query: "alp".to_owned(),
                 items: vec!["alpha.md".to_owned(), "beta.md".to_owned()],
                 selected: 1,
+                scroll_offset: 0,
             }),
         };
         terminal
@@ -384,6 +393,42 @@ mod tests {
         assert!(
             !unselected_reversed,
             "unselected palette item must not be reversed"
+        );
+    }
+
+    #[test]
+    fn palette_draws_windowed_slice_around_selected() {
+        let backend = TestBackend::new(40, 10);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        let model = RenderModel::new(Revision::INITIAL, 40);
+        let overlay = OverlayData {
+            sidebar: Vec::new(),
+            sidebar_selected: 0,
+            palette: Some(PaletteData {
+                query: String::new(),
+                items: (0..10).map(|i| format!("item-{i}.md")).collect(),
+                selected: 9,
+                scroll_offset: 0,
+            }),
+        };
+        terminal
+            .draw(|f| draw(f, &model, &Theme::dark(), 0, None, "", &overlay))
+            .expect("draw");
+        let buffer = terminal.backend().buffer().clone();
+        let all: String = (0..10u16)
+            .map(|y| row_text(&buffer, y, 40))
+            .collect::<Vec<_>>()
+            .join("\n");
+        // The window slid so the selected last item is visible, even
+        // though `scroll_offset` still points at the first item.
+        assert!(all.contains("item-9.md"), "selected item missing:\n{all}");
+        assert!(
+            !all.contains("item-0.md"),
+            "first item must scroll off:\n{all}"
+        );
+        assert!(
+            all.contains("item-8.md"),
+            "neighbouring item missing:\n{all}"
         );
     }
 }

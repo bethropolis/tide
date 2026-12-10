@@ -9,12 +9,16 @@ use crossterm::{
     ExecutableCommand,
     event::{
         self, Event as CrosstermEvent, KeyCode as CrosstermKeyCode, KeyEventKind, KeyModifiers,
+        MouseButton as CrosstermMouseButton, MouseEventKind as CrosstermMouseKind,
     },
     execute,
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use ratatui::{Frame, Terminal as RatatuiTerminal, backend::CrosstermBackend};
-use tide_terminal_api::{KeyCode, KeyEvent, Modifiers, Terminal, TerminalError, TerminalEvent};
+use tide_terminal_api::{
+    KeyCode, KeyEvent, Modifiers, MouseButton, MouseEvent, MouseEventKind, Terminal, TerminalError,
+    TerminalEvent,
+};
 
 fn err<E: std::fmt::Display>(e: E) -> TerminalError {
     TerminalError::Failed(e.to_string())
@@ -60,6 +64,9 @@ impl Terminal for CrosstermTerminal {
         stdout
             .execute(crossterm::event::EnableBracketedPaste)
             .map_err(err)?;
+        stdout
+            .execute(crossterm::event::EnableMouseCapture)
+            .map_err(err)?;
         stdout.execute(crossterm::cursor::Hide).map_err(err)?;
         self.started = true;
         Ok(())
@@ -71,6 +78,7 @@ impl Terminal for CrosstermTerminal {
         }
         let mut stdout = io::stdout();
         let _ = stdout.execute(crossterm::event::DisableBracketedPaste);
+        let _ = stdout.execute(crossterm::event::DisableMouseCapture);
         let _ = stdout.execute(LeaveAlternateScreen);
         let _ = stdout.execute(crossterm::cursor::Show);
         let _ = execute!(stdout, crossterm::cursor::SetCursorStyle::DefaultUserShape);
@@ -87,7 +95,7 @@ impl Terminal for CrosstermTerminal {
         loop {
             match map_event(event::read().map_err(err)?) {
                 Some(event) => return Ok(event),
-                // Key releases and mouse/focus events are ignored.
+                // Key releases and focus events are ignored.
                 None => continue,
             }
         }
@@ -117,7 +125,8 @@ impl Terminal for CrosstermTerminal {
 }
 
 /// Converts a crossterm event into a Tide event, returning `None` for
-/// events the editor ignores (key releases, mouse/focus events).
+/// events the editor ignores (key releases, focus events, horizontal
+/// wheel scrolling, and mouse buttons with no Tide equivalent).
 fn map_event(event: CrosstermEvent) -> Option<TerminalEvent> {
     match event {
         CrosstermEvent::Key(key) => {
@@ -129,9 +138,39 @@ fn map_event(event: CrosstermEvent) -> Option<TerminalEvent> {
                 modifiers: map_modifiers(key.modifiers),
             }))
         }
+        CrosstermEvent::Mouse(mouse) => map_mouse(mouse).map(TerminalEvent::Mouse),
         CrosstermEvent::Resize(width, height) => Some(TerminalEvent::Resize { width, height }),
         CrosstermEvent::Paste(text) => Some(TerminalEvent::Paste(text)),
         _ => None,
+    }
+}
+
+/// Converts a crossterm mouse event into a Tide-owned mouse event.
+/// Horizontal wheel ticks and non-left/middle/right buttons have no
+/// Tide equivalent and are dropped (`None`).
+fn map_mouse(mouse: crossterm::event::MouseEvent) -> Option<MouseEvent> {
+    let kind = match mouse.kind {
+        CrosstermMouseKind::Down(button) => MouseEventKind::Down(map_mouse_button(button)?),
+        CrosstermMouseKind::Up(button) => MouseEventKind::Up(map_mouse_button(button)?),
+        CrosstermMouseKind::Drag(button) => MouseEventKind::Drag(map_mouse_button(button)?),
+        CrosstermMouseKind::Moved => MouseEventKind::Move,
+        CrosstermMouseKind::ScrollUp => MouseEventKind::ScrollUp,
+        CrosstermMouseKind::ScrollDown => MouseEventKind::ScrollDown,
+        _ => return None,
+    };
+    Some(MouseEvent {
+        kind,
+        column: mouse.column,
+        row: mouse.row,
+        modifiers: map_modifiers(mouse.modifiers),
+    })
+}
+
+fn map_mouse_button(button: CrosstermMouseButton) -> Option<MouseButton> {
+    match button {
+        CrosstermMouseButton::Left => Some(MouseButton::Left),
+        CrosstermMouseButton::Middle => Some(MouseButton::Middle),
+        CrosstermMouseButton::Right => Some(MouseButton::Right),
     }
 }
 
@@ -177,5 +216,90 @@ fn map_key_code(code: CrosstermKeyCode) -> KeyCode {
         CrosstermKeyCode::Esc => KeyCode::Esc,
         CrosstermKeyCode::F(n) => KeyCode::F(n),
         _ => KeyCode::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{MouseButton as ButtonCode, MouseEvent as CrosstermMouseEvent};
+
+    fn mouse(kind: CrosstermMouseKind) -> TerminalEvent {
+        map_event(CrosstermEvent::Mouse(CrosstermMouseEvent {
+            kind,
+            column: 4,
+            row: 2,
+            modifiers: KeyModifiers::SHIFT,
+        }))
+        .expect("mouse maps")
+    }
+
+    #[test]
+    fn mouse_down_up_drag_and_wheel_map_to_tide_events() {
+        assert_eq!(
+            mouse(CrosstermMouseKind::Down(ButtonCode::Left)),
+            TerminalEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 4,
+                row: 2,
+                modifiers: Modifiers::SHIFT,
+            })
+        );
+        assert_eq!(
+            mouse(CrosstermMouseKind::Up(ButtonCode::Right)),
+            TerminalEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Right),
+                column: 4,
+                row: 2,
+                modifiers: Modifiers::SHIFT,
+            })
+        );
+        assert_eq!(
+            mouse(CrosstermMouseKind::Drag(ButtonCode::Middle)),
+            TerminalEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Middle),
+                column: 4,
+                row: 2,
+                modifiers: Modifiers::SHIFT,
+            })
+        );
+        assert_eq!(
+            mouse(CrosstermMouseKind::Moved),
+            TerminalEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::Move,
+                column: 4,
+                row: 2,
+                modifiers: Modifiers::SHIFT,
+            })
+        );
+        assert_eq!(
+            mouse(CrosstermMouseKind::ScrollUp),
+            TerminalEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: 4,
+                row: 2,
+                modifiers: Modifiers::SHIFT,
+            })
+        );
+        assert_eq!(
+            mouse(CrosstermMouseKind::ScrollDown),
+            TerminalEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 4,
+                row: 2,
+                modifiers: Modifiers::SHIFT,
+            })
+        );
+    }
+
+    #[test]
+    fn horizontal_wheel_ticks_are_ignored() {
+        let event = CrosstermEvent::Mouse(CrosstermMouseEvent {
+            kind: CrosstermMouseKind::ScrollLeft,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(map_event(event), None);
     }
 }
