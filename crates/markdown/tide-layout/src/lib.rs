@@ -13,6 +13,7 @@
 
 use tide_document::{Block, BlockKind, Document};
 use tide_render_model::{Line, RenderModel, Span};
+use tide_syntax_api::{HighlightedSpan, SyntaxHighlighter};
 use tide_text::char_display_width;
 use tide_types::{Revision, SourceRange};
 use unicode_segmentation::UnicodeSegmentation;
@@ -24,15 +25,22 @@ pub struct LayoutOptions {
     pub width: usize,
     /// Columns a tab character expands to.
     pub tab_width: usize,
+    /// Selected source range (`[start, end)` UTF-8 byte offsets), if any.
+    ///
+    /// Graphemes whose source range intersects this range are laid out
+    /// with the `"selection"` style, overriding their usual style.
+    /// `None` (the default) leaves styles unchanged.
+    pub selection: Option<SourceRange>,
 }
 
 impl LayoutOptions {
-    /// Options for a terminal of the given width (tab width 4).
+    /// Options for a terminal of the given width (tab width 4, no selection).
     #[must_use]
     pub fn new(width: usize) -> Self {
         Self {
             width: width.max(1),
             tab_width: 4,
+            selection: None,
         }
     }
 }
@@ -49,15 +57,100 @@ pub fn layout(
     cursor: Option<usize>,
     opts: LayoutOptions,
 ) -> RenderModel {
+    layout_with_syntax(document, source, cursor, opts, None)
+}
+
+/// Lays out `document` like [`layout`], additionally syntax-highlighting
+/// code-block contents through `highlighter` when it is `Some`.
+///
+/// Highlight spans partition `block.text` by byte offset; each content
+/// grapheme takes the style of the span covering its byte offset in
+/// `block.text`, while its recorded source range still points into the
+/// original document `source`. This applies both to rendered code
+/// blocks and to revealed (cursor inside, fenced) code blocks, where
+/// the fence lines keep the `"source"` style. With `None` the plain
+/// `"code"` style is used, exactly as [`layout`] does.
+///
+/// When `opts.selection` is `Some`, every generated visual line —
+/// rendered or revealed — has its spans split at the selection
+/// boundaries: graphemes intersecting the selection get the
+/// `"selection"` style.
+#[must_use]
+pub fn layout_with_syntax(
+    document: &Document,
+    source: &str,
+    cursor: Option<usize>,
+    opts: LayoutOptions,
+    highlighter: Option<&dyn tide_syntax_api::SyntaxHighlighter>,
+) -> RenderModel {
     let width = opts.width.max(1);
     let mut model = RenderModel::new(document.revision, width);
     for (i, block) in document.blocks.iter().enumerate() {
         if i > 0 {
             model.lines.push(Line::new());
         }
-        model.lines.extend(block_lines(block, source, cursor, opts));
+        let mut lines = block_lines(block, source, cursor, opts, highlighter);
+        if let Some(selection) = opts.selection {
+            for line in &mut lines {
+                apply_selection(line, selection);
+            }
+        }
+        model.lines.extend(lines);
     }
     model
+}
+
+/// Splits each span of `line` at the selection boundaries.
+///
+/// A grapheme whose source range intersects `selection` (half-open
+/// overlap: `grapheme.start < selection.end && selection.start <
+/// grapheme.end`, so a zero-length synthetic source strictly inside
+/// the selection also counts) is restyled `"selection"`. Consecutive
+/// graphemes sharing a style within a span are grouped into one span,
+/// preserving per-grapheme sources and order.
+fn apply_selection(line: &mut Line, selection: SourceRange) {
+    if selection.is_empty() {
+        return;
+    }
+    let mut new_spans: Vec<Span> = Vec::with_capacity(line.spans.len());
+    for span in std::mem::take(&mut line.spans) {
+        if span.text.is_empty() {
+            new_spans.push(span);
+            continue;
+        }
+        let mut run: Option<Span> = None;
+        let mut flush = |run: &mut Option<Span>| {
+            if let Some(done) = run.take() {
+                new_spans.push(done);
+            }
+        };
+        for (i, grapheme) in span.text.graphemes(true).enumerate() {
+            let source = span.grapheme_sources.get(i).copied();
+            let selected = source
+                .is_some_and(|range| range.start < selection.end && selection.start < range.end);
+            let style = if selected {
+                "selection"
+            } else {
+                span.style.as_str()
+            };
+            let matches = run.as_ref().is_some_and(|r| r.style == style);
+            if !matches {
+                flush(&mut run);
+                run = Some(Span {
+                    text: String::new(),
+                    style: style.to_owned(),
+                    grapheme_sources: Vec::new(),
+                });
+            }
+            let current = run.as_mut().expect("run just created or matched");
+            current.text.push_str(grapheme);
+            if let Some(source) = source {
+                current.grapheme_sources.push(source);
+            }
+        }
+        flush(&mut run);
+    }
+    line.spans = new_spans;
 }
 
 fn block_lines(
@@ -65,6 +158,7 @@ fn block_lines(
     source: &str,
     cursor: Option<usize>,
     opts: LayoutOptions,
+    highlighter: Option<&dyn SyntaxHighlighter>,
 ) -> Vec<Line> {
     let inside = cursor.is_some_and(|c| block.source.contains(c));
     match &block.kind {
@@ -78,19 +172,22 @@ fn block_lines(
                 grapheme_sources: sources,
             }])]
         }
-        BlockKind::CodeBlock { fenced, .. } => {
+        BlockKind::CodeBlock {
+            fenced, language, ..
+        } => {
+            // Highlight spans partition `block.text` by byte offset.
+            let syntax = highlighter.map(|h| h.highlight(&block.text, language.as_deref()));
             if inside && *fenced {
                 // Reveal the fences too: layout straight from source.
-                source_lines(block, source, "source", opts.tab_width)
+                // Fence lines keep "source"; content lines get syntax
+                // styles when a highlighter is present.
+                match &syntax {
+                    Some(spans) => revealed_code_lines(block, source, spans, opts.tab_width),
+                    None => source_lines(block, source, "source", opts.tab_width),
+                }
             } else {
                 // Literal code contents, one visual line per source line.
-                split_mapped_lines(&block.text, &block.grapheme_sources)
-                    .into_iter()
-                    .map(|(text, sources)| {
-                        let (text, sources) = expand_tabs(&text, &sources, opts.tab_width);
-                        Line::with_spans(vec![make_span(text, "code", sources)])
-                    })
-                    .collect()
+                code_lines(block, opts.tab_width, syntax.as_deref())
             }
         }
         BlockKind::HtmlBlock => source_lines(block, source, "source", opts.tab_width),
@@ -144,25 +241,169 @@ fn source_lines(block: &Block, source: &str, style: &str, tab_width: usize) -> V
     lines
 }
 
-/// Splits plain text (with per-grapheme sources) at `'\n'` graphemes.
-fn split_mapped_lines(
-    text: &str,
-    grapheme_sources: &[SourceRange],
-) -> Vec<(String, Vec<SourceRange>)> {
-    let mut lines: Vec<(String, Vec<SourceRange>)> = Vec::new();
-    let mut current = (String::new(), Vec::new());
-    for (i, grapheme) in text.graphemes(true).enumerate() {
-        if grapheme == "\n" {
-            lines.push(std::mem::take(&mut current));
-            continue;
+/// One grapheme with its resolved style and original source range.
+struct StyledGrapheme {
+    text: String,
+    style: String,
+    source: SourceRange,
+}
+
+/// Style of the highlighted span covering byte offset `offset` in
+/// `block.text`, if any span covers it. Spans are in ascending order
+/// and partition the text, so binary search applies.
+fn syntax_style_at(spans: &[HighlightedSpan], offset: usize) -> Option<&str> {
+    let idx = spans.partition_point(|span| span.range.end <= offset);
+    spans
+        .get(idx)
+        .filter(|span| span.range.start <= offset && offset < span.range.end)
+        .map(|span| span.style.as_str())
+}
+
+/// Groups styled graphemes into spans of consecutive equal style,
+/// expanding tabs to `tab_width` spaces (each expansion keeps the
+/// tab's style and source). An empty line yields a single empty span
+/// in `empty_style`, matching the previous single-span behaviour.
+fn spans_from_styled(
+    graphemes: Vec<StyledGrapheme>,
+    tab_width: usize,
+    empty_style: &str,
+) -> Vec<Span> {
+    let mut spans: Vec<Span> = Vec::new();
+    let push_grapheme = |spans: &mut Vec<Span>, text: &str, style: &str, source: SourceRange| {
+        match spans.last_mut() {
+            Some(last) if last.style == style => {
+                last.text.push_str(text);
+                last.grapheme_sources.push(source);
+            }
+            _ => spans.push(Span {
+                text: text.to_owned(),
+                style: style.to_owned(),
+                grapheme_sources: vec![source],
+            }),
         }
-        current.0.push_str(grapheme);
-        if let Some(source) = grapheme_sources.get(i) {
-            current.1.push(*source);
+    };
+    for entry in graphemes {
+        if entry.text == "\t" {
+            for _ in 0..tab_width.max(1) {
+                push_grapheme(&mut spans, " ", &entry.style, entry.source);
+            }
+        } else {
+            push_grapheme(&mut spans, &entry.text, &entry.style, entry.source);
         }
     }
-    if !current.0.is_empty() || lines.is_empty() {
-        lines.push(current);
+    if spans.is_empty() {
+        spans.push(make_span(String::new(), empty_style, Vec::new()));
+    }
+    spans
+}
+
+/// Lays out literal code-block contents, one visual line per source
+/// line (splitting `block.text` at `'\n'` graphemes). With syntax
+/// spans, each grapheme is styled by the span covering its cumulative
+/// byte offset in `block.text`; without, every grapheme is `"code"`,
+/// exactly as before.
+fn code_lines(block: &Block, tab_width: usize, syntax: Option<&[HighlightedSpan]>) -> Vec<Line> {
+    let fallback = if syntax.is_some() { "plain" } else { "code" };
+    let mut lines: Vec<Line> = Vec::new();
+    let mut current: Vec<StyledGrapheme> = Vec::new();
+    let mut byte_offset = 0usize;
+    for (i, grapheme) in block.text.graphemes(true).enumerate() {
+        let offset = byte_offset;
+        byte_offset += grapheme.len();
+        if grapheme == "\n" {
+            lines.push(Line::with_spans(spans_from_styled(
+                std::mem::take(&mut current),
+                tab_width,
+                fallback,
+            )));
+            continue;
+        }
+        let style = match syntax {
+            Some(spans) => syntax_style_at(spans, offset).unwrap_or(fallback),
+            None => "code",
+        };
+        current.push(StyledGrapheme {
+            text: grapheme.to_owned(),
+            style: style.to_owned(),
+            source: block
+                .grapheme_sources
+                .get(i)
+                .copied()
+                .unwrap_or(SourceRange::point(0)),
+        });
+    }
+    if !current.is_empty() || lines.is_empty() {
+        lines.push(Line::with_spans(spans_from_styled(
+            current, tab_width, fallback,
+        )));
+    }
+    lines
+}
+
+/// Lays out a revealed fenced code block straight from its source
+/// slice (like [`source_lines`]), but styles content graphemes with
+/// the syntax style of the corresponding `block.text` grapheme.
+/// Fence graphemes have no `block.text` counterpart and keep
+/// `"source"`.
+///
+/// The source-offset → `block.text`-offset map is built from
+/// `block.grapheme_sources` (sorted by source start for code blocks)
+/// paired with cumulative grapheme byte offsets in `block.text`.
+fn revealed_code_lines(
+    block: &Block,
+    source: &str,
+    syntax: &[HighlightedSpan],
+    tab_width: usize,
+) -> Vec<Line> {
+    let mut source_to_text: Vec<(usize, usize)> = Vec::with_capacity(block.grapheme_sources.len());
+    let mut text_offset = 0usize;
+    for (i, grapheme) in block.text.graphemes(true).enumerate() {
+        if let Some(src) = block.grapheme_sources.get(i) {
+            source_to_text.push((src.start, text_offset));
+        }
+        text_offset += grapheme.len();
+    }
+    // Defensive: `grapheme_sources` are in document order for code
+    // blocks; sorting keeps the binary search valid regardless.
+    source_to_text.sort_unstable();
+
+    let start = block.source.start.min(source.len());
+    let end = block.source.end.min(source.len());
+    let slice = &source[start..end];
+    let mut lines = Vec::new();
+    let mut offset = start;
+    for chunk in slice.split_inclusive('\n') {
+        let chunk = chunk.strip_suffix('\n').unwrap_or(chunk);
+        let chunk = chunk.strip_suffix('\r').unwrap_or(chunk);
+        let mut entries: Vec<StyledGrapheme> = Vec::new();
+        let mut cursor = offset;
+        for grapheme in chunk.graphemes(true) {
+            let source_range = SourceRange {
+                start: cursor,
+                end: cursor + grapheme.len(),
+            };
+            let style = source_to_text
+                .binary_search_by_key(&cursor, |(src_start, _)| *src_start)
+                .ok()
+                .and_then(|idx| syntax_style_at(syntax, source_to_text[idx].1))
+                .unwrap_or("source");
+            entries.push(StyledGrapheme {
+                text: grapheme.to_owned(),
+                style: style.to_owned(),
+                source: source_range,
+            });
+            cursor += grapheme.len();
+        }
+        lines.push(Line::with_spans(spans_from_styled(
+            entries, tab_width, "source",
+        )));
+        offset += chunk.len() + 1; // + the '\n' (or '\r\n' approximation, as in `source_lines`)
+        if offset > end {
+            offset = end;
+        }
+    }
+    if lines.is_empty() {
+        lines.push(Line::new());
     }
     lines
 }
@@ -397,12 +638,46 @@ mod tests {
     use tide_types::Revision;
 
     fn lay(source: &str, cursor: Option<usize>, width: usize) -> RenderModel {
+        lay_with(source, cursor, width, None, None)
+    }
+
+    fn lay_with(
+        source: &str,
+        cursor: Option<usize>,
+        width: usize,
+        selection: Option<SourceRange>,
+        highlighter: Option<&dyn SyntaxHighlighter>,
+    ) -> RenderModel {
         let buf = CropBuffer::from_text(source);
         let text = buf.text();
         let doc = PulldownParser::new()
             .parse(&text, buf.revision())
             .expect("parse");
-        layout(&doc, &text, cursor, LayoutOptions::new(width))
+        let mut opts = LayoutOptions::new(width);
+        opts.selection = selection;
+        layout_with_syntax(&doc, &text, cursor, opts, highlighter)
+    }
+
+    fn spans_with_style<'a>(model: &'a RenderModel, style: &str) -> Vec<&'a Span> {
+        model
+            .lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .filter(|span| span.style == style)
+            .collect()
+    }
+
+    fn byte_ranges(start: usize, text: &str) -> Vec<SourceRange> {
+        let mut ranges = Vec::new();
+        let mut offset = start;
+        for grapheme in text.graphemes(true) {
+            ranges.push(SourceRange {
+                start: offset,
+                end: offset + grapheme.len(),
+            });
+            offset += grapheme.len();
+        }
+        ranges
     }
 
     #[test]
@@ -439,6 +714,158 @@ mod tests {
         let revealed = lay(src, Some(src.find("let x").expect("code offset")), 40);
         let rtexts: Vec<String> = revealed.lines.iter().map(|l| l.text()).collect();
         assert!(rtexts.iter().any(|t| t == "```rust"), "{rtexts:?}");
+    }
+
+    #[test]
+    fn selection_splits_span_with_exact_text_and_sources() {
+        assert_eq!(LayoutOptions::new(40).selection, None);
+
+        let source = "Hello brave world";
+        let start = source.find("brave").expect("brave offset");
+        let selection = SourceRange {
+            start,
+            end: start + "brave".len(),
+        };
+        let model = lay_with(source, None, 40, Some(selection), None);
+
+        // Display text is unchanged; only styles split.
+        let texts: Vec<String> = model.lines.iter().map(|l| l.text()).collect();
+        assert_eq!(texts, vec!["Hello brave world".to_owned()]);
+
+        let selected = spans_with_style(&model, "selection");
+        assert_eq!(selected.len(), 1, "model: {model:?}");
+        assert_eq!(selected[0].text, "brave");
+        assert_eq!(
+            selected[0].grapheme_sources,
+            byte_ranges(start, "brave"),
+            "selection span must keep per-grapheme sources"
+        );
+
+        // Neighbouring graphemes keep the paragraph style.
+        let line_texts: Vec<&str> = model.lines[0]
+            .spans
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect();
+        assert_eq!(line_texts, ["Hello ", "brave", " world"]);
+    }
+
+    #[test]
+    fn selection_applies_to_revealed_source_lines() {
+        let source = "Hello **brave** world";
+        let start = source.find("brave").expect("brave offset");
+        let selection = SourceRange {
+            start,
+            end: start + "brave".len(),
+        };
+        // Cursor inside the bold span reveals the raw source line.
+        let model = lay_with(source, Some(start + 1), 40, Some(selection), None);
+        let joined = model
+            .lines
+            .iter()
+            .map(|l| l.text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("**brave**"), "revealed: {joined:?}");
+
+        let selected = spans_with_style(&model, "selection");
+        assert_eq!(selected.len(), 1, "model: {model:?}");
+        assert_eq!(selected[0].text, "brave");
+        assert_eq!(selected[0].grapheme_sources, byte_ranges(start, "brave"));
+    }
+
+    const CODE_SOURCE: &str = "```rust\nfn main() {}\n```";
+
+    #[test]
+    fn syntax_keyword_span_covers_exact_graphemes() {
+        let highlighter = tide_syntax_syntect::SyntectHighlighter::new();
+        let model = lay_with(CODE_SOURCE, None, 40, None, Some(&highlighter));
+        let texts: Vec<String> = model.lines.iter().map(|l| l.text()).collect();
+        assert!(texts.iter().any(|t| t == "fn main() {}"), "{texts:?}");
+        assert!(
+            spans_with_style(&model, "code").is_empty(),
+            "highlighted code must not keep the plain code style: {model:?}"
+        );
+
+        let start = CODE_SOURCE.find("fn main").expect("fn offset");
+        let keywords: Vec<&Span> = spans_with_style(&model, "keyword")
+            .into_iter()
+            .filter(|span| span.text == "fn")
+            .collect();
+        assert_eq!(keywords.len(), 1, "model: {model:?}");
+        assert_eq!(keywords[0].grapheme_sources, byte_ranges(start, "fn"));
+    }
+
+    #[test]
+    fn no_highlighter_falls_back_to_code_style() {
+        let model = lay_with(CODE_SOURCE, None, 40, None, None);
+        let code_spans = spans_with_style(&model, "code");
+        assert_eq!(code_spans.len(), 1, "model: {model:?}");
+        assert_eq!(code_spans[0].text, "fn main() {}");
+        let start = CODE_SOURCE.find("fn main").expect("fn offset");
+        assert_eq!(
+            code_spans[0].grapheme_sources,
+            byte_ranges(start, "fn main() {}")
+        );
+        assert!(spans_with_style(&model, "keyword").is_empty());
+    }
+
+    #[test]
+    fn revealed_fence_stays_source_while_content_is_highlighted() {
+        let highlighter = tide_syntax_syntect::SyntectHighlighter::new();
+        let fn_start = CODE_SOURCE.find("fn main").expect("fn offset");
+        let model = lay_with(
+            CODE_SOURCE,
+            Some(fn_start + 1),
+            40,
+            None,
+            Some(&highlighter),
+        );
+        let texts: Vec<String> = model.lines.iter().map(|l| l.text()).collect();
+        assert!(texts.iter().any(|t| t == "```rust"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "```"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "fn main() {}"), "{texts:?}");
+
+        for fence in ["```rust", "```"] {
+            let line = model
+                .lines
+                .iter()
+                .find(|l| l.text() == fence)
+                .unwrap_or_else(|| panic!("fence line {fence:?} in {texts:?}"));
+            assert!(
+                line.spans.iter().all(|s| s.style == "source"),
+                "fence {fence:?} must stay source-styled: {line:?}"
+            );
+        }
+
+        let keywords: Vec<&Span> = spans_with_style(&model, "keyword")
+            .into_iter()
+            .filter(|span| span.text == "fn")
+            .collect();
+        assert_eq!(keywords.len(), 1, "model: {model:?}");
+        assert_eq!(keywords[0].grapheme_sources, byte_ranges(fn_start, "fn"));
+    }
+
+    #[test]
+    fn selection_overrides_syntax_style() {
+        let highlighter = tide_syntax_syntect::SyntectHighlighter::new();
+        let start = CODE_SOURCE.find("fn main").expect("fn offset");
+        let selection = SourceRange {
+            start,
+            end: start + 2,
+        };
+        let model = lay_with(CODE_SOURCE, None, 40, Some(selection), Some(&highlighter));
+
+        let selected = spans_with_style(&model, "selection");
+        assert_eq!(selected.len(), 1, "model: {model:?}");
+        assert_eq!(selected[0].text, "fn");
+        assert_eq!(selected[0].grapheme_sources, byte_ranges(start, "fn"));
+        assert!(
+            spans_with_style(&model, "keyword")
+                .iter()
+                .all(|span| span.text != "fn"),
+            "selected keyword graphemes must not keep the keyword style: {model:?}"
+        );
     }
 
     #[test]

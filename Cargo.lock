@@ -1501,6 +1501,8 @@ dependencies = [
  "tide-markdown-api",
  "tide-markdown-pulldown",
  "tide-render-model",
+ "tide-syntax-api",
+ "tide-syntax-syntect",
  "tide-text",
  "tide-types",
  "unicode-segmentation",

@@ -19,6 +19,8 @@ pub struct Style {
     pub dim: bool,
     /// Underlined text.
     pub underline: bool,
+    /// Reversed video: foreground and background are swapped when drawn.
+    pub reversed: bool,
 }
 
 impl Style {
@@ -135,6 +137,52 @@ impl Theme {
                 ..Style::default()
             },
         );
+        // Selection: reversed video over a dark foreground, so the
+        // highlight renders as a dark block with light (terminal
+        // default background) text swapped in by the renderer.
+        put(
+            "selection",
+            Style {
+                foreground: Some((30, 30, 46)),
+                reversed: true,
+                ..Style::default()
+            },
+        );
+        // Semantic syntax token styles (names emitted by
+        // `tide-syntax-api` implementations such as the syntect one).
+        put(
+            "keyword",
+            Style {
+                foreground: Some((203, 166, 247)),
+                bold: true,
+                ..Style::default()
+            },
+        );
+        put("string", Style::fg((166, 227, 161)));
+        put(
+            "comment",
+            Style {
+                foreground: Some((108, 112, 134)),
+                italic: true,
+                dim: true,
+                ..Style::default()
+            },
+        );
+        put("number", Style::fg((245, 194, 231)));
+        put("function", Style::fg((137, 180, 250)));
+        put("type", Style::fg((249, 226, 175)));
+        put("variable", Style::fg(text));
+        put("operator", Style::fg((148, 226, 213)));
+        put(
+            "punctuation",
+            Style {
+                foreground: Some(text),
+                dim: true,
+                ..Style::default()
+            },
+        );
+        put("constant", Style::fg((250, 179, 135)));
+        put("plain", Style::fg(text));
         Self {
             name: "dark".to_owned(),
             styles,
@@ -177,5 +225,65 @@ mod tests {
         assert!(theme.style("heading1").bold);
         assert_eq!(theme.style("code").foreground, Some((166, 227, 161)));
         assert_eq!(theme.style("nope"), theme.default_style());
+    }
+
+    #[test]
+    fn selection_style_is_reversed_dark() {
+        let theme = Theme::dark();
+        let selection = theme.style("selection");
+        assert!(selection.reversed, "{selection:?}");
+        assert_eq!(selection.foreground, Some((30, 30, 46)));
+        assert!(!selection.bold);
+        assert!(!selection.italic);
+    }
+
+    #[test]
+    fn syntax_token_styles() {
+        let theme = Theme::dark();
+        let text = (205, 214, 244);
+
+        let keyword = theme.style("keyword");
+        assert!(keyword.bold, "{keyword:?}");
+        assert_eq!(keyword.foreground, Some((203, 166, 247)));
+
+        assert_eq!(theme.style("string").foreground, Some((166, 227, 161)));
+
+        let comment = theme.style("comment");
+        assert!(comment.italic, "{comment:?}");
+        assert!(comment.dim, "{comment:?}");
+        assert_eq!(comment.foreground, Some((108, 112, 134)));
+
+        assert_eq!(theme.style("number").foreground, Some((245, 194, 231)));
+        assert_eq!(theme.style("function").foreground, Some((137, 180, 250)));
+        assert_eq!(theme.style("type").foreground, Some((249, 226, 175)));
+
+        // `variable` and `plain` fall back to the default text colour;
+        // the remaining tokens get distinct colours.
+        assert_eq!(theme.style("variable").foreground, Some(text));
+        assert_eq!(theme.style("plain").foreground, Some(text));
+        assert_eq!(theme.style("operator").foreground, Some((148, 226, 213)));
+        let punctuation = theme.style("punctuation");
+        assert_eq!(punctuation.foreground, Some(text));
+        assert!(punctuation.dim, "{punctuation:?}");
+        assert_eq!(theme.style("constant").foreground, Some((250, 179, 135)));
+
+        // Syntax styles are not reversed and unknown names still
+        // resolve to the default style.
+        for name in [
+            "keyword",
+            "string",
+            "comment",
+            "number",
+            "function",
+            "type",
+            "variable",
+            "operator",
+            "punctuation",
+            "constant",
+            "plain",
+        ] {
+            assert!(!theme.style(name).reversed, "{name}");
+        }
+        assert!(!Style::default().reversed);
     }
 }
