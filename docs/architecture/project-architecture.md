@@ -463,8 +463,6 @@ presence, and epoch; parsing remains full-document per edit.
 
 ### Known gaps
 
-- `tide-plugin-api`'s crate docs reference `docs/architecture/plugin-contract.md`;
-  that page is tracked but skeletal. Expand it in a code-owning wave.
 - `tide-bootstrap::builtin_theme`'s doc comment says "until configuration
   loading lands (Phase 4)" — stale wording; config loading has landed, but
   `theme_for_config` still always returns dark. Flagged; the function
@@ -473,5 +471,4 @@ presence, and epoch; parsing remains full-document per edit.
   `build_app_with_config`. There is no filesystem-change refresh of those
   lists (the watcher only reloads the current buffer and re-aims its
   directory).
-- ADRs 0001-0006 under `docs/architecture/adr/` are skeletal one-decision
-  records. Record supersession in a new ADR rather than rewriting history.
+- Record ADR supersession in a new ADR rather than rewriting history.
