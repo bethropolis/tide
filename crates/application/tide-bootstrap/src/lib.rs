@@ -50,15 +50,32 @@ pub fn build_app(path: Option<PathBuf>, width: u16, height: u16) -> Result<Edito
 ///
 /// Wires the concrete providers: syntect syntax highlighting, nucleo
 /// fuzzy matching, the system clipboard (when a display backend is
-/// available), and an explorer tree + palette file list built from the
-/// opened file's parent directory (or the current directory when no file
-/// was opened).
+/// available), and an explorer tree + palette file list. The explorer
+/// root is chosen by [`initial_explorer_root`] from the original
+/// explicit path alone, independently of any restored session: an
+/// explicit directory roots the explorer there and opens no file
+/// (empty, unbound buffer; session restore is suppressed), an explicit
+/// file roots it at that file's parent, and with no argument it is the
+/// current directory — even when a restored document elsewhere opens
+/// in the buffer.
 pub fn build_app_with_config(
     path: Option<PathBuf>,
     config: tide_config_model::Config,
     width: u16,
     height: u16,
 ) -> Result<EditorApp, AppError> {
+    // An explicit directory argument is not a file to open: it roots
+    // the explorer (see `initial_explorer_root`) and yields an empty,
+    // unbound buffer. It also suppresses session restore entirely:
+    // `restored` only loads when no explicit path was given, so a
+    // directory (like an explicit file) never picks up the restored
+    // session's document or view state.
+    let explicit_is_dir = path.as_deref().is_some_and(|p| p.is_dir());
+    // Explorer root from the original explicit path alone — computed
+    // before `path` is shadowed by the chosen initial file so a
+    // restored document opened from elsewhere cannot move the root
+    // (no-arg launches root at the cwd; see `initial_explorer_root`).
+    let root = initial_explorer_root(path.as_deref());
     // Session restore (non-fatal): only when the caller passed no
     // explicit path. A missing/unreadable/malformed session file
     // simply means "start fresh" — never a startup failure. An
@@ -71,7 +88,11 @@ pub fn build_app_with_config(
     } else {
         None
     };
-    let path = choose_initial_path(path.as_deref(), restored.as_ref(), |p| p.exists());
+    let path = if explicit_is_dir {
+        None
+    } else {
+        choose_initial_path(path.as_deref(), restored.as_ref(), |p| p.exists())
+    };
     let text = match &path {
         Some(p) => match std::fs::read_to_string(p) {
             Ok(text) => text,
@@ -82,7 +103,6 @@ pub fn build_app_with_config(
         },
         None => String::new(),
     };
-    let root = explorer_root(path.as_deref());
     let buffer = CropBuffer::from_text(text);
     let app = TideApp::new(buffer, PulldownParser::new(), path, width, height)?
         .with_config(config)
@@ -176,8 +196,35 @@ pub(crate) fn choose_clipboard(probe_ok: bool) -> ClipboardChoice {
     }
 }
 
-/// Directory the explorer/palette file list is built from: the opened
-/// file's parent, else the current directory.
+/// Explorer root for a fresh launch, derived from the *explicit*
+/// startup path alone (never from a restored session's document):
+///
+/// * `Some(dir)` for an existing directory: the directory itself.
+/// * `Some(file)`: [`explorer_root`] — the file's parent, or the
+///   current directory for a bare relative filename.
+/// * `None` (no-arg launch): the current directory, falling back to
+///   `"."` when it cannot be determined.
+///
+/// A restored document may still open in the buffer on a no-arg
+/// launch, but it does not move this root: the explorer stays at the
+/// cwd the user launched from.
+#[must_use]
+pub fn initial_explorer_root(explicit: Option<&Path>) -> PathBuf {
+    if let Some(dir) = explicit
+        && dir.is_dir()
+    {
+        return dir.to_path_buf();
+    }
+    explorer_root(explicit)
+}
+
+/// Fallback explorer root derived from a file path: the file's
+/// parent, else the current directory (also the fallback for a bare
+/// relative filename, whose parent is empty).
+///
+/// This is the explicit-file case of [`initial_explorer_root`] and
+/// the refresh fallback used when the app has no explorer tree wired
+/// yet; startup root selection itself is [`initial_explorer_root`].
 pub fn explorer_root(path: Option<&Path>) -> PathBuf {
     if let Some(parent) = path.and_then(Path::parent)
         && !parent.as_os_str().is_empty()
@@ -424,6 +471,33 @@ mod tests {
         assert_eq!(choose_initial_path(None, Some(&session), |_| false), None);
         // No session at all: no file.
         assert_eq!(choose_initial_path(None, None, |_| true), None);
+    }
+
+    #[test]
+    fn initial_explorer_root_covers_dir_file_and_no_arg_cases() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "tide-bootstrap-test-initial-root-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let file = dir.join("note.md");
+        std::fs::write(&file, "hi").expect("seed note");
+
+        // Explicit directory: the directory itself is the root.
+        assert_eq!(initial_explorer_root(Some(&dir)), dir);
+        // Explicit file: its parent directory is the root.
+        assert_eq!(initial_explorer_root(Some(&file)), dir);
+        // Bare relative filename and no-arg launch both root at the
+        // cwd (read here, inside the test; no `chdir` — tests run in
+        // parallel).
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        assert_eq!(initial_explorer_root(Some(Path::new("note.md"))), cwd);
+        assert_eq!(initial_explorer_root(None), cwd);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
