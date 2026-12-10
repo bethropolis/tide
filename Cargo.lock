@@ -1587,6 +1587,9 @@ dependencies = [
 [[package]]
 name = "tide-session"
 version = "0.1.0"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "tide-syntax-api"
@@ -1682,6 +1685,9 @@ dependencies = [
 [[package]]
 name = "tide-workspace"
 version = "0.1.0"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "tiff"

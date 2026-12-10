@@ -17,6 +17,64 @@
 
 use std::path::{Path, PathBuf};
 
+/// Per-document view state, restored when a document is reopened.
+///
+/// Coordinates stay in their own systems: `cursor_byte` and
+/// `anchor_byte` are UTF-8 byte offsets (source coordinates, to be
+/// snapped to grapheme boundaries by the editor on restore), while
+/// `scroll_line` is a zero-based line index. Pure data — the
+/// integrator serialises it (serde derives are provided) and owns
+/// any clamping against the restored buffer's length.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DocumentViewState {
+    /// Document this state belongs to.
+    pub path: PathBuf,
+    /// Cursor position as a UTF-8 byte offset.
+    pub cursor_byte: usize,
+    /// Selection anchor as a UTF-8 byte offset, if a selection was active.
+    pub anchor_byte: Option<usize>,
+    /// First visible line (zero-based line index) for scroll restore.
+    pub scroll_line: usize,
+}
+
+impl DocumentViewState {
+    /// A fresh view state: cursor at 0, no selection, scrolled to top.
+    #[must_use]
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            cursor_byte: 0,
+            anchor_byte: None,
+            scroll_line: 0,
+        }
+    }
+
+    /// The active selection range as byte offsets, if both ends are set.
+    #[must_use]
+    pub fn selection_range(&self) -> Option<(usize, usize)> {
+        let anchor = self.anchor_byte?;
+        Some((anchor.min(self.cursor_byte), anchor.max(self.cursor_byte)))
+    }
+}
+
+/// A serialisation-ready snapshot of a [`Session`].
+///
+/// Produced by [`Session::snapshot`] and consumed by
+/// [`Session::restore`], which sanitises inconsistent snapshots
+/// (duplicates, dangling MRU/active/view entries) instead of
+/// trusting them.
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct SessionSnapshot {
+    /// Open paths in first-opened order.
+    pub open: Vec<PathBuf>,
+    /// Most-recently-used order, most recent first.
+    pub mru: Vec<PathBuf>,
+    /// Active path, if any.
+    pub active: Option<PathBuf>,
+    /// Per-document view states, in first-recorded order.
+    pub views: Vec<DocumentViewState>,
+}
+
 /// Open-document session state.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Session {
@@ -26,6 +84,8 @@ pub struct Session {
     mru: Vec<PathBuf>,
     /// Currently active path, if any.
     active: Option<PathBuf>,
+    /// Per-document view states, in first-recorded order.
+    views: Vec<DocumentViewState>,
 }
 
 impl Session {
@@ -74,6 +134,9 @@ impl Session {
         self.open.remove(index);
         if let Some(mru_index) = self.mru.iter().position(|p| p == path) {
             self.mru.remove(mru_index);
+        }
+        if let Some(view_index) = self.views.iter().position(|v| v.path == path) {
+            self.views.remove(view_index);
         }
         if self.active.as_deref() == Some(path) {
             self.active = self.mru.first().cloned();
@@ -125,6 +188,138 @@ impl Session {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.open.is_empty()
+    }
+
+    /// Position of `path` in first-opened order, if open.
+    #[must_use]
+    pub fn index_of(&self, path: &Path) -> Option<usize> {
+        self.open.iter().position(|p| p == path)
+    }
+
+    /// Activates the next (`forward == true`) or previous open path
+    /// in first-opened order, wrapping around at both ends, and
+    /// returns it. With zero or one open path this is a no-op that
+    /// returns the active path (or `None`).
+    pub fn cycle_active(&mut self, forward: bool) -> Option<PathBuf> {
+        if self.open.is_empty() {
+            return None;
+        }
+        let current = self
+            .active
+            .as_ref()
+            .and_then(|active| self.open.iter().position(|p| p == active))
+            .unwrap_or(0);
+        let len = self.open.len();
+        let next = if forward {
+            (current + 1) % len
+        } else {
+            (current + len - 1) % len
+        };
+        let path = self.open[next].clone();
+        self.touch_mru(&path);
+        self.active = Some(path.clone());
+        Some(path)
+    }
+
+    /// Records view state for an open `state.path`.
+    ///
+    /// Returns `false` (and stores nothing) if the path is not open,
+    /// so view state can never outlive its document in the session.
+    /// Re-recording a path replaces its previous state in place.
+    pub fn set_view_state(&mut self, state: DocumentViewState) -> bool {
+        if !self.is_open(&state.path) {
+            return false;
+        }
+        match self.views.iter_mut().find(|v| v.path == state.path) {
+            Some(existing) => *existing = state,
+            None => self.views.push(state),
+        }
+        true
+    }
+
+    /// Stored view state for `path`, if any was recorded.
+    #[must_use]
+    pub fn view_state(&self, path: &Path) -> Option<&DocumentViewState> {
+        self.views.iter().find(|v| v.path == path)
+    }
+
+    /// All stored view states, in first-recorded order.
+    #[must_use]
+    pub fn view_states(&self) -> &[DocumentViewState] {
+        &self.views
+    }
+
+    /// Forgets any view state stored for `path` (the document stays
+    /// open). Returns `true` if state was removed.
+    pub fn clear_view_state(&mut self, path: &Path) -> bool {
+        let Some(index) = self.views.iter().position(|v| v.path == path) else {
+            return false;
+        };
+        self.views.remove(index);
+        true
+    }
+
+    /// Captures a serialisation-ready snapshot of this session.
+    #[must_use]
+    pub fn snapshot(&self) -> SessionSnapshot {
+        SessionSnapshot {
+            open: self.open.clone(),
+            mru: self.mru.clone(),
+            active: self.active.clone(),
+            views: self.views.clone(),
+        }
+    }
+
+    /// Rebuilds a session from `snapshot`, sanitising it so the
+    /// session invariants hold regardless of input:
+    ///
+    /// * `open` is de-duplicated (first occurrence wins);
+    /// * `mru` keeps only open paths (de-duplicated, snapshot order),
+    ///   with any remaining open paths appended in open order;
+    /// * `active` falls back to the MRU front when it is missing or
+    ///   not open;
+    /// * view states for non-open or duplicate paths are dropped
+    ///   (first state per path wins).
+    #[must_use]
+    pub fn restore(snapshot: SessionSnapshot) -> Self {
+        let mut open: Vec<PathBuf> = Vec::new();
+        for path in snapshot.open {
+            if !open.contains(&path) {
+                open.push(path);
+            }
+        }
+
+        let mut mru: Vec<PathBuf> = Vec::new();
+        for path in &snapshot.mru {
+            if open.contains(path) && !mru.contains(path) {
+                mru.push(path.clone());
+            }
+        }
+        for path in &open {
+            if !mru.contains(path) {
+                mru.push(path.clone());
+            }
+        }
+
+        let active = snapshot
+            .active
+            .filter(|path| open.contains(path))
+            .or_else(|| mru.first().cloned());
+
+        let mut views: Vec<DocumentViewState> = Vec::new();
+        for view in snapshot.views {
+            if open.contains(&view.path) && !views.iter().any(|existing| existing.path == view.path)
+            {
+                views.push(view);
+            }
+        }
+
+        Self {
+            open,
+            mru,
+            active,
+            views,
+        }
     }
 
     fn touch_mru(&mut self, path: &Path) {
@@ -231,5 +426,113 @@ mod tests {
         assert_eq!(s.active_path(), Some(Path::new("/a")));
         assert_eq!(s.close_active(), Some(PathBuf::from("/a")));
         assert_eq!(s.close_active(), None);
+    }
+
+    #[test]
+    fn view_state_lifecycle() {
+        let mut s = Session::new();
+        s.open("/a.md");
+        s.open("/b.md");
+
+        let mut view = DocumentViewState::new("/a.md");
+        view.cursor_byte = 42;
+        view.anchor_byte = Some(10);
+        view.scroll_line = 7;
+        assert_eq!(view.selection_range(), Some((10, 42)));
+
+        assert!(!s.set_view_state(DocumentViewState::new("/missing.md")));
+        assert!(s.set_view_state(view));
+        assert_eq!(
+            s.view_state(Path::new("/a.md")).expect("view").scroll_line,
+            7
+        );
+        assert_eq!(s.view_state(Path::new("/b.md")), None);
+        assert_eq!(s.index_of(Path::new("/b.md")), Some(1));
+
+        // Re-recording replaces in place rather than duplicating.
+        let mut updated = DocumentViewState::new("/a.md");
+        updated.cursor_byte = 1;
+        assert!(s.set_view_state(updated));
+        assert_eq!(s.view_states().len(), 1);
+        assert_eq!(
+            s.view_state(Path::new("/a.md")).expect("view").cursor_byte,
+            1
+        );
+
+        // Closing drops the view state with the document.
+        assert!(s.close(Path::new("/a.md")));
+        assert_eq!(s.view_state(Path::new("/a.md")), None);
+        assert!(!s.clear_view_state(Path::new("/b.md")));
+    }
+
+    #[test]
+    fn cycle_active_wraps_in_open_order() {
+        let mut s = Session::new();
+        assert_eq!(s.cycle_active(true), None);
+        s.open("/a");
+        s.open("/b");
+        s.open("/c");
+        assert_eq!(s.active_path(), Some(Path::new("/c")));
+        assert_eq!(s.cycle_active(true), Some(PathBuf::from("/a")), "wraps");
+        assert_eq!(s.cycle_active(true), Some(PathBuf::from("/b")));
+        assert_eq!(s.cycle_active(false), Some(PathBuf::from("/a")));
+        assert_eq!(
+            s.cycle_active(false),
+            Some(PathBuf::from("/c")),
+            "wraps back"
+        );
+        assert_eq!(s.mru_paths()[0], PathBuf::from("/c"));
+    }
+
+    #[test]
+    fn snapshot_restore_round_trip() {
+        let mut s = Session::new();
+        s.open("/a");
+        s.open("/b");
+        s.set_active(Path::new("/a"));
+        let mut view = DocumentViewState::new("/b");
+        view.cursor_byte = 5;
+        assert!(s.set_view_state(view));
+
+        let restored = Session::restore(s.snapshot());
+        assert_eq!(restored, s);
+    }
+
+    #[test]
+    fn restore_sanitises_inconsistent_snapshot() {
+        let mut stale = DocumentViewState::new("/ghost");
+        stale.cursor_byte = 99;
+        let mut duplicate = DocumentViewState::new("/a");
+        duplicate.cursor_byte = 3;
+        let snapshot = SessionSnapshot {
+            open: vec![
+                PathBuf::from("/a"),
+                PathBuf::from("/b"),
+                PathBuf::from("/a"),
+            ],
+            mru: vec![
+                PathBuf::from("/ghost"),
+                PathBuf::from("/b"),
+                PathBuf::from("/b"),
+            ],
+            active: Some(PathBuf::from("/ghost")),
+            views: vec![stale, DocumentViewState::new("/a"), duplicate],
+        };
+        let s = Session::restore(snapshot);
+        assert_eq!(paths(s.open_paths()), ["/a", "/b"]);
+        // MRU: snapshot order for known paths, then missing open paths.
+        assert_eq!(paths(s.mru_paths()), ["/b", "/a"]);
+        assert_eq!(
+            s.active_path(),
+            Some(Path::new("/b")),
+            "dangling active falls back to MRU front"
+        );
+        assert_eq!(s.view_states().len(), 1);
+        assert_eq!(
+            s.view_state(Path::new("/a")).expect("view").cursor_byte,
+            0,
+            "first view state per path wins"
+        );
+        assert_eq!(s.view_state(Path::new("/ghost")), None);
     }
 }

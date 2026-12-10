@@ -169,6 +169,202 @@ impl Document {
     pub fn block_at_byte(&self, byte: usize) -> Option<&Block> {
         self.blocks.iter().find(|block| block.source.contains(byte))
     }
+
+    /// Index of the block whose source range contains `byte`, if any.
+    #[must_use]
+    pub fn block_index_at_byte(&self, byte: usize) -> Option<usize> {
+        self.blocks
+            .iter()
+            .position(|block| block.source.contains(byte))
+    }
+
+    /// Blocks whose source ranges overlap `range` (half-open).
+    pub fn blocks_overlapping(&self, range: SourceRange) -> impl Iterator<Item = &Block> {
+        self.blocks
+            .iter()
+            .filter(move |block| block.source.overlaps(range))
+    }
+
+    /// Whether this document was computed from a different revision
+    /// than `current`, i.e. its derived data is stale and must be
+    /// discarded (AGENTS.md rule: tag background results with the
+    /// source revision used to compute them).
+    #[must_use]
+    pub fn is_stale(&self, current: Revision) -> bool {
+        self.revision != current
+    }
+
+    /// Whether every block's `grapheme_sources` length matches its
+    /// plain-text grapheme count (the mapping invariant layout and
+    /// hit-testing rely on).
+    #[must_use]
+    pub fn grapheme_sources_consistent(&self) -> bool {
+        self.blocks
+            .iter()
+            .all(|block| block.grapheme_sources.len() == block.grapheme_count())
+    }
+}
+
+/// Tracks the revision last written to disk, for dirty detection.
+///
+/// Pure value type: the caller saves the buffer, then calls
+/// [`mark_saved`](Self::mark_saved) with the buffer's revision at
+/// save time. Edits after that point make the document dirty again;
+/// undoing back to the saved revision makes it clean again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirtyTracker {
+    saved_revision: Revision,
+}
+
+impl DirtyTracker {
+    /// Creates a tracker whose saved revision is `revision`
+    /// (typically the buffer's initial revision).
+    #[must_use]
+    pub fn new(revision: Revision) -> Self {
+        Self {
+            saved_revision: revision,
+        }
+    }
+
+    /// The revision most recently marked saved.
+    #[must_use]
+    pub fn saved_revision(&self) -> Revision {
+        self.saved_revision
+    }
+
+    /// Whether `current` differs from the saved revision.
+    #[must_use]
+    pub fn is_dirty(&self, current: Revision) -> bool {
+        current != self.saved_revision
+    }
+
+    /// Records `revision` (the buffer revision at save time) as saved.
+    pub fn mark_saved(&mut self, revision: Revision) {
+        self.saved_revision = revision;
+    }
+
+    /// Forgets any saved state, treating `revision` as the new
+    /// baseline — e.g. after loading a different file into the buffer.
+    pub fn reset(&mut self, revision: Revision) {
+        self.saved_revision = revision;
+    }
+}
+
+impl Default for DirtyTracker {
+    fn default() -> Self {
+        Self::new(Revision::INITIAL)
+    }
+}
+
+/// Byte-offset line index over a text snapshot.
+///
+/// `line_of_byte` / `line_range` are in UTF-8 byte offsets (source
+/// coordinates), never grapheme or cell coordinates. Lines are split
+/// after each `\n` (so a `\r\n` terminator belongs to the line it
+/// ends); a trailing newline starts a final empty line, matching
+/// how editors count lines in `"a\n"`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineIndex {
+    /// Byte offset where each line starts; always starts with `0`.
+    starts: Vec<usize>,
+    /// Byte offset where each line's content ends, excluding any
+    /// trailing `\n` or `\r\n`; parallel to `starts`.
+    content_ends: Vec<usize>,
+    /// Total text length in bytes the index was built from.
+    len: usize,
+}
+
+impl LineIndex {
+    /// Builds an index over `text`.
+    #[must_use]
+    pub fn from_text(text: &str) -> Self {
+        let mut starts = vec![0];
+        let mut content_ends = Vec::new();
+        for (byte, ch) in text.char_indices() {
+            if ch == '\n' {
+                // `\r` is ASCII, so it can never be a UTF-8
+                // continuation byte of a preceding scalar.
+                let crlf = byte > 0 && text.as_bytes()[byte - 1] == b'\r';
+                content_ends.push(if crlf { byte - 1 } else { byte });
+                starts.push(byte + 1);
+            }
+        }
+        content_ends.push(text.len());
+        Self {
+            starts,
+            content_ends,
+            len: text.len(),
+        }
+    }
+
+    /// Byte length of the text this index was built from.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether the indexed text was empty.
+    ///
+    /// Note an empty text still has one (empty) line:
+    /// [`line_count`](Self::line_count) returns 1.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Number of lines, including a final empty line after a
+    /// trailing newline.
+    #[must_use]
+    pub fn line_count(&self) -> usize {
+        self.starts.len()
+    }
+
+    /// Zero-based line containing byte offset `byte`.
+    ///
+    /// Offsets past the end clamp to the last line; the byte of a
+    /// `\n` itself belongs to the line it terminates.
+    #[must_use]
+    pub fn line_of_byte(&self, byte: usize) -> usize {
+        let byte = byte.min(self.len);
+        match self.starts.binary_search(&byte) {
+            Ok(line) => line,
+            Err(next) => next - 1,
+        }
+    }
+
+    /// Byte offset where line `line` starts.
+    ///
+    /// Out-of-range lines clamp to the closest valid line (the first
+    /// line for underflow — impossible for `usize` — and the last
+    /// line otherwise).
+    #[must_use]
+    pub fn byte_of_line(&self, line: usize) -> usize {
+        let index = line.min(self.starts.len() - 1);
+        self.starts[index]
+    }
+
+    /// Byte range of line `line`, including its trailing line break.
+    ///
+    /// Out-of-range lines clamp as in [`byte_of_line`](Self::byte_of_line).
+    #[must_use]
+    pub fn line_range(&self, line: usize) -> SourceRange {
+        let line = line.min(self.starts.len() - 1);
+        let end = self.starts.get(line + 1).copied().unwrap_or(self.len);
+        SourceRange {
+            start: self.starts[line],
+            end,
+        }
+    }
+
+    /// Byte range of line `line` without its trailing `\n` or `\r\n`.
+    #[must_use]
+    pub fn line_content_range(&self, line: usize) -> SourceRange {
+        let line = line.min(self.starts.len() - 1);
+        SourceRange {
+            start: self.starts[line],
+            end: self.content_ends[line],
+        }
+    }
 }
 
 #[cfg(test)]
@@ -194,5 +390,129 @@ mod tests {
         assert_eq!(block.byte_of_grapheme(99), 15);
         assert_eq!(block.grapheme_at_byte(13), Some(1));
         assert_eq!(block.grapheme_at_byte(0), None);
+    }
+
+    fn sample_document() -> Document {
+        let mut doc = Document::new(Revision(3));
+        let mut first = Block::new(BlockKind::Paragraph, SourceRange { start: 0, end: 4 });
+        first.text = "ab".to_owned();
+        first.grapheme_sources = vec![
+            SourceRange { start: 0, end: 1 },
+            SourceRange { start: 1, end: 2 },
+        ];
+        let mut second = Block::new(
+            BlockKind::Heading { level: 1 },
+            SourceRange { start: 5, end: 9 },
+        );
+        second.text = "cd".to_owned();
+        second.grapheme_sources = vec![
+            SourceRange { start: 6, end: 7 },
+            SourceRange { start: 7, end: 8 },
+        ];
+        doc.blocks = vec![first, second];
+        doc
+    }
+
+    #[test]
+    fn document_queries_and_staleness() {
+        let doc = sample_document();
+        assert!(!doc.is_stale(Revision(3)));
+        assert!(doc.is_stale(Revision(4)));
+        assert_eq!(doc.block_index_at_byte(6), Some(1));
+        assert_eq!(
+            doc.block_index_at_byte(4),
+            Some(0),
+            "end-inclusive containment"
+        );
+        assert_eq!(doc.block_at_byte(50), None);
+        let overlapping: Vec<_> = doc
+            .blocks_overlapping(SourceRange { start: 3, end: 6 })
+            .map(|b| b.source)
+            .collect();
+        assert_eq!(overlapping.len(), 2);
+        let none: Vec<_> = doc
+            .blocks_overlapping(SourceRange { start: 4, end: 5 })
+            .collect();
+        assert!(none.is_empty(), "the gap between blocks overlaps neither");
+        assert!(doc.grapheme_sources_consistent());
+
+        let mut broken = sample_document();
+        broken.blocks[0].grapheme_sources.pop();
+        assert!(!broken.grapheme_sources_consistent());
+    }
+
+    #[test]
+    fn dirty_tracker_round_trip() {
+        let mut tracker = DirtyTracker::new(Revision::INITIAL);
+        assert!(!tracker.is_dirty(Revision::INITIAL));
+        assert!(tracker.is_dirty(Revision(1)));
+        tracker.mark_saved(Revision(2));
+        assert_eq!(tracker.saved_revision(), Revision(2));
+        assert!(!tracker.is_dirty(Revision(2)));
+        assert!(tracker.is_dirty(Revision(3)));
+        assert!(
+            !tracker.is_dirty(Revision(2)),
+            "undo back to the saved revision is clean again"
+        );
+        tracker.reset(Revision(9));
+        assert!(!tracker.is_dirty(Revision(9)));
+        assert_eq!(DirtyTracker::default().saved_revision(), Revision::INITIAL);
+    }
+
+    #[test]
+    fn line_index_offsets() {
+        let text = "foo\nbär\r\nbaz\n"; // lines: 0:"foo\n" 1:"bär\r\n" 2:"baz\n" 3:""
+        let index = LineIndex::from_text(text);
+        assert_eq!(index.len(), text.len());
+        assert!(!index.is_empty());
+        assert_eq!(index.line_count(), 4);
+        assert_eq!(index.line_of_byte(0), 0);
+        assert_eq!(index.line_of_byte(3), 0, "the '\\n' byte belongs to line 0");
+        assert_eq!(index.line_of_byte(4), 1);
+        assert_eq!(index.line_of_byte(9), 1, "byte of '\\n' in CRLF");
+        assert_eq!(index.line_of_byte(10), 2);
+        assert_eq!(index.line_of_byte(text.len()), 3);
+        assert_eq!(index.line_of_byte(999), 3, "clamps to the last line");
+
+        assert_eq!(index.byte_of_line(0), 0);
+        assert_eq!(index.byte_of_line(1), 4);
+        assert_eq!(index.byte_of_line(2), 10);
+        assert_eq!(index.byte_of_line(3), text.len());
+        assert_eq!(
+            index.byte_of_line(99),
+            text.len(),
+            "clamps to the last line start"
+        );
+
+        assert_eq!(index.line_range(1), SourceRange { start: 4, end: 10 });
+        assert_eq!(
+            &text[4..10],
+            "bär\r\n",
+            "line_range includes the terminator"
+        );
+        let content = index.line_content_range(1);
+        assert_eq!(&text[content.start..content.end], "bär");
+        let lf = index.line_content_range(0);
+        assert_eq!(&text[lf.start..lf.end], "foo");
+        let last = index.line_content_range(3);
+        assert!(last.is_empty() && last.start == text.len());
+    }
+
+    #[test]
+    fn line_index_empty_and_unterminated() {
+        let empty = LineIndex::from_text("");
+        assert!(empty.is_empty());
+        assert_eq!(empty.line_count(), 1);
+        assert_eq!(empty.line_of_byte(5), 0);
+        assert_eq!(empty.line_range(0), SourceRange::point(0));
+
+        let index = LineIndex::from_text("a\nb");
+        assert_eq!(index.line_count(), 2);
+        assert_eq!(index.line_range(1), SourceRange { start: 2, end: 3 });
+        assert_eq!(
+            index.line_content_range(1),
+            SourceRange { start: 2, end: 3 }
+        );
+        assert_eq!(index.line_of_byte(3), 1);
     }
 }
