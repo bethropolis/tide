@@ -14,7 +14,7 @@ use std::sync::mpsc::Sender;
 // Anonymous import: brings `notify::Watcher` methods into scope for the
 // concrete backend type without clashing with `tide_watch_api::Watcher`.
 use notify::Watcher as _;
-use tide_watch_api::{WatchError, WatchEvent, WatchKind, WatchReceiver, Watcher};
+use tide_watch_api::{WatchError, WatchEvent, WatchFilter, WatchKind, WatchReceiver, Watcher};
 
 fn failed<E: std::fmt::Display>(e: E) -> WatchError {
     WatchError::Failed(e.to_string())
@@ -61,15 +61,30 @@ fn map_event(event: &notify::Event) -> Option<WatchEvent> {
 pub struct NotifyWatcher {
     inner: notify::RecommendedWatcher,
     watched: HashSet<PathBuf>,
+    filter: WatchFilter,
 }
 
 impl NotifyWatcher {
     /// Creates a watcher delivering events to `sender`.
     pub fn new(sender: Sender<WatchEvent>) -> Result<Self, WatchError> {
+        Self::new_filtered(sender, WatchFilter::new())
+    }
+
+    /// Creates a watcher delivering only events accepted by `filter`
+    /// (see [`WatchFilter::accepts`]). Filtering happens in the backend
+    /// callback, so rejected events never reach the channel. For
+    /// debounce-style burst folding, feed the receiver into
+    /// `tide_watch_api::EventCoalescer` on the consumer side.
+    pub fn new_filtered(
+        sender: Sender<WatchEvent>,
+        filter: WatchFilter,
+    ) -> Result<Self, WatchError> {
+        let callback_filter = filter.clone();
         let inner = notify::recommended_watcher(move |result| {
             // Must not panic: backend callbacks run on notify's threads.
             if let Ok(event) = result
                 && let Some(mapped) = map_event(&event)
+                && callback_filter.accepts(&mapped)
             {
                 // A dropped receiver just ends delivery.
                 let _ = sender.send(mapped);
@@ -80,6 +95,7 @@ impl NotifyWatcher {
         Ok(Self {
             inner,
             watched: HashSet::new(),
+            filter,
         })
     }
 
@@ -87,6 +103,18 @@ impl NotifyWatcher {
     pub fn with_channel() -> Result<(Self, WatchReceiver), WatchError> {
         let (sender, receiver) = std::sync::mpsc::channel();
         Ok((Self::new(sender)?, receiver))
+    }
+
+    /// Creates a filtered watcher together with its event receiver.
+    pub fn with_channel_filtered(filter: WatchFilter) -> Result<(Self, WatchReceiver), WatchError> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        Ok((Self::new_filtered(sender, filter)?, receiver))
+    }
+
+    /// The filter applied to events from this watcher.
+    #[must_use]
+    pub fn filter(&self) -> &WatchFilter {
+        &self.filter
     }
 
     /// Paths currently passed to [`Watcher::watch`] and not yet
@@ -328,6 +356,28 @@ mod tests {
 
         watcher.stop_watching(dir.path()).expect("stop watching");
         assert!(watcher.watched_paths().is_empty());
+    }
+
+    #[test]
+    fn filtered_watcher_keeps_its_filter_and_default_accepts_all() {
+        let filter = WatchFilter::only_kinds([WatchKind::Removed]);
+        let (watcher, _receiver) =
+            NotifyWatcher::with_channel_filtered(filter.clone()).expect("watcher");
+        assert_eq!(watcher.filter(), &filter);
+
+        let (watcher, _receiver) = NotifyWatcher::with_channel().expect("watcher");
+        assert_eq!(watcher.filter(), &WatchFilter::new());
+        // The default filter accepts what map_event produces.
+        let mapped = map_event(&notify_event(
+            notify::EventKind::Remove(notify::event::RemoveKind::File),
+            &["gone.md"],
+        ))
+        .expect("maps");
+        assert!(watcher.filter().accepts(&mapped));
+        assert!(!filter.accepts(&WatchEvent::new(
+            WatchKind::Changed,
+            vec![PathBuf::from("a.md")]
+        )));
     }
 
     #[test]

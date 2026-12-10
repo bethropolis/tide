@@ -127,7 +127,139 @@ impl Default for Config {
     }
 }
 
+/// Partial editor settings: a layer merged over a base [`EditorConfig`].
+///
+/// `None` fields leave the base value untouched, so unlike a deserialized
+/// [`EditorConfig`] an overlay can distinguish "unset" from "set to the
+/// default". Validate with [`EditorConfigOverlay::validate`] or rely on
+/// [`Config::validate`] after [`ConfigOverlay::apply_to`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EditorConfigOverlay {
+    /// Replacement tab width, if set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_width: Option<usize>,
+    /// Replacement scroll offset, if set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scroll_off: Option<usize>,
+}
+
+impl EditorConfigOverlay {
+    /// Whether no field is set (merging it is a no-op).
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.tab_width.is_none() && self.scroll_off.is_none()
+    }
+
+    /// Validates only the fields that are set.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::InvalidTabWidth`] for a set `tab_width` of
+    /// `0` or above [`MAX_TAB_WIDTH`].
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if let Some(tab_width) = self.tab_width
+            && (tab_width == 0 || tab_width > MAX_TAB_WIDTH)
+        {
+            return Err(ConfigError::InvalidTabWidth { value: tab_width });
+        }
+        Ok(())
+    }
+
+    /// Returns `base` with every set field replaced.
+    #[must_use]
+    pub fn apply_to(&self, base: &EditorConfig) -> EditorConfig {
+        EditorConfig {
+            tab_width: self.tab_width.unwrap_or(base.tab_width),
+            scroll_off: self.scroll_off.unwrap_or(base.scroll_off),
+        }
+    }
+}
+
+/// Partial top-level configuration: a layer merged over a base [`Config`]
+/// (typically defaults, or an earlier layer). See [`EditorConfigOverlay`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ConfigOverlay {
+    /// Editor layer, if any editor key is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor: Option<EditorConfigOverlay>,
+    /// Replacement theme, if set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
+    /// Replacement log level, if set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_level: Option<String>,
+}
+
+impl ConfigOverlay {
+    /// Whether no field is set (merging it is a no-op).
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.editor
+            .as_ref()
+            .is_none_or(EditorConfigOverlay::is_empty)
+            && self.theme.is_none()
+            && self.log_level.is_none()
+    }
+
+    /// Validates only the fields that are set.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first problem: editor, then theme, then log level.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if let Some(editor) = &self.editor {
+            editor.validate()?;
+        }
+        if let Some(theme) = &self.theme
+            && theme.trim().is_empty()
+        {
+            return Err(ConfigError::EmptyTheme);
+        }
+        if let Some(log_level) = &self.log_level
+            && log_level.trim().is_empty()
+        {
+            return Err(ConfigError::EmptyLogLevel);
+        }
+        Ok(())
+    }
+
+    /// Returns `base` with every set field replaced. The result is not
+    /// validated; call [`Config::validate`] on it.
+    #[must_use]
+    pub fn apply_to(&self, base: &Config) -> Config {
+        Config {
+            editor: match &self.editor {
+                Some(editor) => editor.apply_to(&base.editor),
+                None => base.editor.clone(),
+            },
+            theme: self.theme.clone().unwrap_or_else(|| base.theme.clone()),
+            log_level: self
+                .log_level
+                .clone()
+                .unwrap_or_else(|| base.log_level.clone()),
+        }
+    }
+}
+
 impl Config {
+    /// Every validation problem in this configuration, in the order
+    /// [`Config::validate`] checks them (editor, theme, log level). Empty
+    /// when valid. Unlike `validate`, this does not stop at the first error.
+    #[must_use]
+    pub fn problems(&self) -> Vec<ConfigError> {
+        let mut problems = Vec::new();
+        if let Err(error) = self.editor.validate() {
+            problems.push(error);
+        }
+        if self.theme.trim().is_empty() {
+            problems.push(ConfigError::EmptyTheme);
+        }
+        if self.log_level.trim().is_empty() {
+            problems.push(ConfigError::EmptyLogLevel);
+        }
+        problems
+    }
+
     /// Validates the whole configuration.
     ///
     /// # Errors
@@ -230,6 +362,77 @@ mod tests {
             };
             assert_eq!(config.validate(), Err(ConfigError::EmptyLogLevel));
         }
+    }
+
+    #[test]
+    fn overlay_only_replaces_set_fields() {
+        let base = Config {
+            editor: EditorConfig {
+                tab_width: 8,
+                scroll_off: 9,
+            },
+            theme: "base".to_owned(),
+            log_level: "warn".to_owned(),
+        };
+        let overlay = ConfigOverlay {
+            editor: Some(EditorConfigOverlay {
+                tab_width: Some(2),
+                scroll_off: None,
+            }),
+            theme: Some("over".to_owned()),
+            log_level: None,
+        };
+        let merged = overlay.apply_to(&base);
+        assert_eq!(merged.editor.tab_width, 2);
+        assert_eq!(merged.editor.scroll_off, 9);
+        assert_eq!(merged.theme, "over");
+        assert_eq!(merged.log_level, "warn");
+        assert_eq!(merged.validate(), Ok(()));
+        assert!(ConfigOverlay::default().is_empty());
+        assert!(!overlay.is_empty());
+    }
+
+    #[test]
+    fn overlay_validation_checks_only_set_fields() {
+        let bad = ConfigOverlay {
+            editor: Some(EditorConfigOverlay {
+                tab_width: Some(0),
+                scroll_off: None,
+            }),
+            theme: Some(" ".to_owned()),
+            log_level: None,
+        };
+        assert_eq!(
+            bad.validate(),
+            Err(ConfigError::InvalidTabWidth { value: 0 })
+        );
+        let bad_theme = ConfigOverlay {
+            theme: Some(String::new()),
+            ..ConfigOverlay::default()
+        };
+        assert_eq!(bad_theme.validate(), Err(ConfigError::EmptyTheme));
+        assert_eq!(ConfigOverlay::default().validate(), Ok(()));
+    }
+
+    #[test]
+    fn problems_reports_every_invalid_field() {
+        let config = Config {
+            editor: EditorConfig {
+                tab_width: 0,
+                scroll_off: 0,
+            },
+            theme: String::new(),
+            log_level: " ".to_owned(),
+        };
+        assert_eq!(
+            config.problems(),
+            vec![
+                ConfigError::InvalidTabWidth { value: 0 },
+                ConfigError::EmptyTheme,
+                ConfigError::EmptyLogLevel,
+            ]
+        );
+        assert!(Config::default().problems().is_empty());
     }
 
     #[test]
