@@ -62,13 +62,11 @@ thiserror = "2"
 anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = "0.3"
-crossbeam_channel = { package = "crossbeam-channel", version = "0.5" }
 notify = "9"
 arboard = "3"
 usage_rs = { package = "usage-rs", version = "7" }
 unicode_segmentation = { package = "unicode-segmentation", version = "1.14" }
 unicode_width = { package = "unicode-width", version = "0.2" }
-tide_cli = { package = "tide-cli", path = "crates/application/tide-cli" }
 tide_app = { package = "tide-app", path = "crates/application/tide-app" }
 tide_bootstrap = { package = "tide-bootstrap", path = "crates/application/tide-bootstrap" }
 tide_types = { package = "tide-types", path = "crates/core/tide-types" }
@@ -77,7 +75,6 @@ tide_buffer_api = { package = "tide-buffer-api", path = "crates/core/tide-buffer
 tide_buffer_crop = { package = "tide-buffer-crop", path = "crates/core/tide-buffer-crop" }
 tide_history = { package = "tide-history", path = "crates/core/tide-history" }
 tide_document = { package = "tide-document", path = "crates/core/tide-document" }
-tide_workspace = { package = "tide-workspace", path = "crates/core/tide-workspace" }
 tide_session = { package = "tide-session", path = "crates/core/tide-session" }
 tide_markdown_api = { package = "tide-markdown-api", path = "crates/markdown/tide-markdown-api" }
 tide_markdown_pulldown = { package = "tide-markdown-pulldown", path = "crates/markdown/tide-markdown-pulldown" }
