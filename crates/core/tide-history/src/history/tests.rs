@@ -510,8 +510,10 @@ fn discarded_transaction_preserves_redo_and_open_txn_blocks_undo_redo() {
     assert_eq!(buf.text(), "xz");
     assert!(hist.redo(&mut buf).expect("redo still applies").is_some());
     // Buffer is "x" after undo, then txn inserted z bypassing redo history;
-    // redo of y targets 1..2 which is "z" — replace yields "xy".
-    assert_eq!(buf.text(), "xy");
+    // discard drops z's history entry but not its buffer effect ("xz").
+    // Redoing the y-insert has an empty deleted range, so it inserts "y"
+    // at byte 1 ahead of the "z": "xyz".
+    assert_eq!(buf.text(), "xyz");
 }
 
 #[test]

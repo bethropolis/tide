@@ -1728,7 +1728,8 @@ fn key_repeat_behaves_exactly_like_press() {
     assert_eq!(app.cursor_byte(), 2, "autorepeat moves like a press");
     app.handle_event(repeat(KC::Backspace))
         .expect("repeat backspace");
-    assert_eq!(app.buffer_text(), "xa");
+    // Cursor was after "xa" (byte 2), so Backspace deletes "a".
+    assert_eq!(app.buffer_text(), "xb");
 
     // Modal (palette) dispatch sees repeats the same way.
     let mut app =
