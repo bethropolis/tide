@@ -11,5 +11,9 @@ manifest **requests** the capability and the host has **granted** it:
 - `grant` / `grant_many` / `revoke` / `revoke_all` / `is_granted` /
   `granted_capabilities` / `ungranted_requests`.
 
-No runtime or dispatch exists yet; when one is chosen, every privileged
-operation must route through these checks.
+`PluginHost` also carries an in-process registry: `register` validates and
+authorizes a plugin's manifest and contributions, and `dispatch_command`
+re-checks the command's required capability at dispatch time (so revocation
+takes effect immediately). No plugin code is executed — there is no runtime,
+loader, or I/O; when one is chosen, every privileged operation must route
+through these checks. See `docs/architecture/plugin-contract.md`.
