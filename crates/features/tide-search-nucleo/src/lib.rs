@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 use std::cmp::Reverse;
+use std::path::Path;
 use std::sync::Mutex;
 
 use nucleo::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
@@ -37,6 +38,24 @@ impl NucleoFuzzyMatcher {
         Self {
             engine: Mutex::new(EngineMatcher::new(Config::DEFAULT)),
         }
+    }
+
+    /// Searches filesystem `paths` by their lossy string form (for
+    /// example `"src/main.rs"`), so path separators are matched
+    /// literally and a query such as `"src/main"` or `"smain"` finds
+    /// nested files.
+    ///
+    /// Returned [`FuzzyMatch`] `index` values refer to `paths`, and
+    /// `matched_indices` are UTF-8 byte offsets into the *lossy*
+    /// string form of each path (non-UTF-8 components are replaced).
+    #[must_use]
+    pub fn search_paths(&self, query: &str, paths: &[impl AsRef<Path>]) -> Vec<FuzzyMatch> {
+        let labels: Vec<String> = paths
+            .iter()
+            .map(|p| p.as_ref().to_string_lossy().into_owned())
+            .collect();
+        let borrowed: Vec<&str> = labels.iter().map(String::as_str).collect();
+        self.search(query, &borrowed)
     }
 }
 
@@ -220,6 +239,30 @@ mod tests {
         let matcher = NucleoFuzzyMatcher::new();
         let matches = matcher.search("^foo", &["^foobar", "foo"]);
         assert_eq!(order(&matches), vec![0], "{matches:?}");
+    }
+
+    #[test]
+    fn path_search_matches_separators_and_nested_names() {
+        use std::path::PathBuf;
+        let matcher = NucleoFuzzyMatcher::new();
+        let paths = vec![
+            PathBuf::from("src/main.rs"),
+            PathBuf::from("docs/guide.md"),
+            PathBuf::from("src/lib.rs"),
+        ];
+        // Literal separator in the query.
+        let got = matcher.search_paths("src/main", &paths);
+        assert_eq!(order(&got), vec![0], "{got:?}");
+        // Fuzzy across the separator.
+        let got = matcher.search_paths("smain", &paths);
+        assert_eq!(order(&got), vec![0], "{got:?}");
+        // Empty query lists every path unfiltered.
+        let got = matcher.search_paths("", &paths);
+        assert_eq!(order(&got), vec![0, 1, 2]);
+        assert!(got.iter().all(FuzzyMatch::is_unfiltered));
+        // Trait default limit helper composes with this matcher.
+        let got = matcher.search_limited("src", &["src/a", "src/b", "other"], 1);
+        assert_eq!(got.len(), 1);
     }
 
     #[test]

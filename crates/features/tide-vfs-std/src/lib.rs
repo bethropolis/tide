@@ -47,6 +47,13 @@ impl VirtualFileSystem for StdFileSystem {
         fs::read(path).map_err(|e| VfsError::from_io(path, e))
     }
 
+    fn write_file(&self, path: &Path, contents: &[u8]) -> Result<(), VfsError> {
+        // `fs::write` creates/truncates; a missing parent yields
+        // NotFound and a directory path yields IsADirectory, both mapped
+        // by `VfsError::from_io`.
+        fs::write(path, contents).map_err(|e| VfsError::from_io(path, e))
+    }
+
     fn list_dir(&self, path: &Path) -> Result<Vec<DirEntry>, VfsError> {
         let metadata = fs::metadata(path).map_err(|e| VfsError::from_io(path, e))?;
         if !metadata.is_dir() {
@@ -185,6 +192,43 @@ mod tests {
             .list_dir(&dir.path.join("a.txt"))
             .expect_err("listing a file must fail");
         assert!(matches!(err, VfsError::NotADirectory { .. }), "got {err:?}");
+    }
+
+    #[test]
+    fn write_creates_truncates_and_round_trips() {
+        let fs = StdFileSystem::new();
+        let dir = TempDir::new("write");
+        let path = dir.path.join("out.txt");
+
+        fs.write_file(&path, b"hello").expect("create");
+        assert_eq!(fs.read_file(&path).expect("read back"), b"hello");
+
+        fs.write_to_string(&path, "hi").expect("overwrite");
+        assert_eq!(
+            fs.read_to_string(&path).expect("read str back"),
+            "hi",
+            "second write must truncate the first"
+        );
+        assert_eq!(fs.metadata(&path).expect("meta").len, 2);
+    }
+
+    #[test]
+    fn write_error_mapping() {
+        let fs = StdFileSystem::new();
+        let dir = TempDir::new("write-err");
+        fs::create_dir(dir.path.join("sub")).expect("mkdir");
+
+        let err = fs
+            .write_file(&dir.path.join("sub"), b"x")
+            .expect_err("writing a directory must fail");
+        assert!(matches!(err, VfsError::NotAFile { .. }), "got {err:?}");
+
+        let missing_parent = dir.path.join("nope").join("f.txt");
+        let err = fs
+            .write_file(&missing_parent, b"x")
+            .expect_err("missing parent must fail");
+        assert!(matches!(err, VfsError::NotFound { .. }), "got {err:?}");
+        assert_eq!(err.path(), missing_parent.as_path());
     }
 
     #[test]

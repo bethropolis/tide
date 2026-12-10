@@ -15,7 +15,7 @@
 use std::fs;
 use std::path::Path;
 
-use tide_walker_api::{WalkEntry, WalkError, WalkOptions, Walker};
+use tide_walker_api::{WalkEntry, WalkError, WalkOptions, WalkSort, Walker};
 
 /// A [`Walker`] backed by the `ignore` crate.
 #[derive(Debug, Default, Clone, Copy)]
@@ -68,13 +68,21 @@ impl Walker for IgnoreWalker {
             .max_depth(options.max_depth)
             .follow_links(options.follow_links)
             .hidden(!options.include_hidden)
-            .git_ignore(true)
+            .git_ignore(options.respect_ignore_files)
             .git_global(false)
-            .git_exclude(true)
-            .ignore(true)
+            .git_exclude(options.respect_ignore_files)
+            .ignore(options.respect_ignore_files)
             .parents(false)
-            .require_git(false)
-            .sort_by_file_path(|a, b| a.cmp(b));
+            .require_git(false);
+        match options.sort {
+            WalkSort::None => {}
+            WalkSort::PathAscending => {
+                builder.sort_by_file_path(|a, b| a.cmp(b));
+            }
+            WalkSort::PathDescending => {
+                builder.sort_by_file_path(|a, b| b.cmp(a));
+            }
+        }
 
         let mut entries = Vec::new();
         for result in builder.build() {
@@ -244,6 +252,82 @@ mod tests {
             .walk(&dir.path, &WalkOptions::default().with_max_entries(Some(0)))
             .expect("walk zero");
         assert!(zero.is_empty());
+    }
+
+    #[test]
+    fn respect_ignore_files_false_includes_ignored_paths() {
+        let walker = IgnoreWalker::new();
+        let dir = fixture("no-ignore");
+        let entries = walker
+            .walk(
+                &dir.path,
+                &WalkOptions::default().with_respect_ignore_files(false),
+            )
+            .expect("walk");
+        let rel = rel_paths(&dir.path, &entries);
+        // Ignore rules are off, but hidden files are still excluded.
+        for expected in [
+            "ignored.txt",
+            "app.log",
+            "ignored_dir",
+            "ignored_dir/secret.txt",
+            "src/notes.log",
+        ] {
+            assert!(rel.contains(&expected.to_string()), "{expected} in {rel:?}");
+        }
+        assert!(!rel.contains(&".hidden.txt".to_string()), "{rel:?}");
+        assert!(!rel.contains(&".gitignore".to_string()), "{rel:?}");
+    }
+
+    #[test]
+    fn descending_sort_reverses_ascending_order() {
+        let walker = IgnoreWalker::new();
+        let dir = fixture("sort");
+        let asc = walker
+            .walk(&dir.path, &WalkOptions::default())
+            .expect("walk asc");
+        let desc = walker
+            .walk(
+                &dir.path,
+                &WalkOptions::default().with_sort(WalkSort::PathDescending),
+            )
+            .expect("walk desc");
+        assert_eq!(asc.len(), desc.len());
+        assert!(asc.len() > 1, "fixture needs >1 entry: {asc:?}");
+        let mut reversed: Vec<PathBuf> = asc.iter().map(|e| e.path.clone()).collect();
+        reversed.reverse();
+        let desc_paths: Vec<PathBuf> = desc.iter().map(|e| e.path.clone()).collect();
+        assert_eq!(desc_paths, reversed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn follow_links_descends_into_symlinked_dir() {
+        let walker = IgnoreWalker::new();
+        let dir = TempDir::new("links");
+        fs::create_dir(dir.path.join("real")).expect("mkdir real");
+        fs::write(dir.path.join("real").join("inside.txt"), b"x").expect("write inside");
+        std::os::unix::fs::symlink(dir.path.join("real"), dir.path.join("link"))
+            .expect("symlink dir");
+
+        let no_follow = walker
+            .walk(&dir.path, &WalkOptions::default())
+            .expect("walk no follow");
+        let descended_via_link = no_follow
+            .iter()
+            .any(|e| e.path.to_string_lossy().contains("/link/"));
+        assert!(
+            !descended_via_link,
+            "must not descend through link: {no_follow:?}"
+        );
+
+        let follow = walker
+            .walk(&dir.path, &WalkOptions::default().with_follow_links(true))
+            .expect("walk follow");
+        let via_link = follow
+            .iter()
+            .any(|e| e.path.to_string_lossy().contains("/link/inside.txt"));
+        assert!(via_link, "must descend through link: {follow:?}");
     }
 
     #[test]

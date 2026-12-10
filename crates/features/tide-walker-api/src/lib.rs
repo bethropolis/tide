@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -50,10 +51,33 @@ impl WalkError {
             Self::Io { path, source }
         }
     }
+
+    /// Returns the path associated with this error, if known.
+    #[must_use]
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            Self::RootNotFound { path } | Self::Io { path, .. } => Some(path),
+            Self::Other { path, .. } => path.as_deref(),
+        }
+    }
+}
+
+/// Order in which [`Walker::walk`] yields entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WalkSort {
+    /// Provider-defined traversal order (no sorting guarantee).
+    None,
+    /// Ascending full-path order within each directory. This is the
+    /// default, preserving the order `tide-walker-ignore`-style
+    /// providers have always produced.
+    #[default]
+    PathAscending,
+    /// Descending full-path order within each directory.
+    PathDescending,
 }
 
 /// Options controlling a [`Walker::walk`] traversal.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WalkOptions {
     /// Maximum depth to descend to, where the root is depth `0` and its
     /// direct children are depth `1`. `Some(1)` therefore yields only
@@ -68,10 +92,32 @@ pub struct WalkOptions {
     /// Whether hidden entries (names starting with `.`) are included.
     /// The root itself is unaffected.
     pub include_hidden: bool,
+    /// Whether ignore files found under the root (for example
+    /// `.gitignore`, `.ignore`, `.git/info/exclude`) should be honoured.
+    /// Providers without ignore-file support may ignore this flag.
+    /// Defaults to `true`.
+    pub respect_ignore_files: bool,
+    /// Order in which entries are yielded. Defaults to
+    /// [`WalkSort::PathAscending`].
+    pub sort: WalkSort,
+}
+
+impl Default for WalkOptions {
+    fn default() -> Self {
+        Self {
+            max_depth: None,
+            max_entries: None,
+            follow_links: false,
+            include_hidden: false,
+            respect_ignore_files: true,
+            sort: WalkSort::PathAscending,
+        }
+    }
 }
 
 impl WalkOptions {
-    /// Creates options with no limits and hidden entries excluded.
+    /// Creates options with no limits, hidden entries excluded, and
+    /// ignore files honoured (see [`WalkOptions::default`]).
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -104,6 +150,20 @@ impl WalkOptions {
         self.include_hidden = include_hidden;
         self
     }
+
+    /// Sets [`respect_ignore_files`](Self::respect_ignore_files) and returns `self`.
+    #[must_use]
+    pub fn with_respect_ignore_files(mut self, respect_ignore_files: bool) -> Self {
+        self.respect_ignore_files = respect_ignore_files;
+        self
+    }
+
+    /// Sets [`sort`](Self::sort) and returns `self`.
+    #[must_use]
+    pub fn with_sort(mut self, sort: WalkSort) -> Self {
+        self.sort = sort;
+        self
+    }
 }
 
 /// One entry yielded by a walk.
@@ -120,6 +180,20 @@ pub struct WalkEntry {
     pub is_dir: bool,
 }
 
+impl WalkEntry {
+    /// Whether this entry is not a directory.
+    #[must_use]
+    pub fn is_file(&self) -> bool {
+        !self.is_dir
+    }
+
+    /// Final component of `path`, if it has one.
+    #[must_use]
+    pub fn name(&self) -> Option<&OsStr> {
+        self.path.file_name()
+    }
+}
+
 /// The Tide traversal contract.
 pub trait Walker {
     /// Walks `root` according to `options`, yielding every entry below
@@ -134,4 +208,64 @@ pub trait Walker {
     /// a `WalkError` on the first provider/IO failure encountered during
     /// traversal (no partial results are returned).
     fn walk(&self, root: &Path, options: &WalkOptions) -> Result<Vec<WalkEntry>, WalkError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_preserve_historical_shape() {
+        let opts = WalkOptions::default();
+        assert_eq!(opts.max_depth, None);
+        assert_eq!(opts.max_entries, None);
+        assert!(!opts.follow_links);
+        assert!(!opts.include_hidden);
+        assert!(opts.respect_ignore_files);
+        assert_eq!(opts.sort, WalkSort::PathAscending);
+        assert_eq!(WalkOptions::new(), opts);
+    }
+
+    #[test]
+    fn builders_set_each_field() {
+        let opts = WalkOptions::new()
+            .with_max_depth(Some(2))
+            .with_max_entries(Some(9))
+            .with_follow_links(true)
+            .with_include_hidden(true)
+            .with_respect_ignore_files(false)
+            .with_sort(WalkSort::PathDescending);
+        assert_eq!(opts.max_depth, Some(2));
+        assert_eq!(opts.max_entries, Some(9));
+        assert!(opts.follow_links);
+        assert!(opts.include_hidden);
+        assert!(!opts.respect_ignore_files);
+        assert_eq!(opts.sort, WalkSort::PathDescending);
+    }
+
+    #[test]
+    fn walk_entry_helpers_and_error_path() {
+        let entry = WalkEntry {
+            path: PathBuf::from("/r/src/main.rs"),
+            depth: 2,
+            is_dir: false,
+        };
+        assert!(entry.is_file());
+        assert_eq!(
+            entry.name().map(|n| n.to_string_lossy()),
+            Some("main.rs".into())
+        );
+
+        let err = WalkError::from_io(
+            "/r/missing",
+            io::Error::new(io::ErrorKind::NotFound, "gone"),
+        );
+        assert!(matches!(err, WalkError::RootNotFound { .. }));
+        assert_eq!(err.path(), Some(Path::new("/r/missing")));
+        let other = WalkError::Other {
+            path: None,
+            message: "boom".to_string(),
+        };
+        assert_eq!(other.path(), None);
+    }
 }

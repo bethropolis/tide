@@ -11,7 +11,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 use tide_vfs_api::DirEntry;
@@ -31,6 +31,105 @@ pub struct ExplorerNode {
     pub is_dir: bool,
     /// Child nodes, sorted directories-first by name.
     pub children: Vec<ExplorerNode>,
+}
+
+impl ExplorerNode {
+    /// Whether this node has no children (in this tree).
+    #[must_use]
+    pub fn is_leaf(&self) -> bool {
+        self.children.is_empty()
+    }
+}
+
+/// Expand/collapse state for an [`ExplorerTree`], keyed by node path.
+///
+/// Directories are collapsed unless present in this set; files are
+/// always leaves. The tree root itself is not a node, so its children
+/// are always visible regardless of this state.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExpansionState {
+    expanded: HashSet<PathBuf>,
+}
+
+impl ExpansionState {
+    /// Creates an empty state (every directory collapsed).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Marks `path` expanded. Returns `true` if it was newly added.
+    pub fn expand(&mut self, path: impl Into<PathBuf>) -> bool {
+        self.expanded.insert(path.into())
+    }
+
+    /// Marks `path` collapsed. Returns `true` if it was expanded.
+    pub fn collapse(&mut self, path: &Path) -> bool {
+        self.expanded.remove(path)
+    }
+
+    /// Toggles `path`; returns the new expanded state.
+    pub fn toggle(&mut self, path: impl Into<PathBuf>) -> bool {
+        let path: PathBuf = path.into();
+        if self.expanded.remove(&path) {
+            false
+        } else {
+            self.expanded.insert(path);
+            true
+        }
+    }
+
+    /// Whether `path` is currently expanded.
+    #[must_use]
+    pub fn is_expanded(&self, path: &Path) -> bool {
+        self.expanded.contains(path)
+    }
+
+    /// Collapses every directory.
+    pub fn collapse_all(&mut self) {
+        self.expanded.clear();
+    }
+
+    /// Expands every directory in `tree`.
+    pub fn expand_all(&mut self, tree: &ExplorerTree) {
+        fn walk(nodes: &[ExplorerNode], out: &mut HashSet<PathBuf>) {
+            for node in nodes {
+                if node.is_dir {
+                    out.insert(node.path.clone());
+                }
+                walk(&node.children, out);
+            }
+        }
+        walk(tree.roots(), &mut self.expanded);
+    }
+
+    /// Expands every ancestor of `path` (not `path` itself), so that
+    /// flattening with this state reveals `path`.
+    pub fn expand_to_path(&mut self, path: &Path) {
+        let mut current = path.parent();
+        while let Some(ancestor) = current {
+            self.expanded.insert(ancestor.to_path_buf());
+            current = ancestor.parent();
+        }
+    }
+
+    /// Number of expanded directories.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.expanded.len()
+    }
+
+    /// Whether no directory is expanded.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.expanded.is_empty()
+    }
+
+    /// Expanded directory paths.
+    #[must_use]
+    pub fn expanded_paths(&self) -> &HashSet<PathBuf> {
+        &self.expanded
+    }
 }
 
 /// A flattened [`ExplorerNode`] (pre-order), without children.
@@ -217,6 +316,95 @@ impl ExplorerTree {
         walk(&self.roots, &mut out);
         out
     }
+
+    /// Finds the node at `path`, if present in this tree.
+    #[must_use]
+    pub fn find(&self, path: &Path) -> Option<&ExplorerNode> {
+        fn search<'a>(nodes: &'a [ExplorerNode], path: &Path) -> Option<&'a ExplorerNode> {
+            for node in nodes {
+                if node.path == path {
+                    return Some(node);
+                }
+                if let Some(found) = search(&node.children, path) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        search(&self.roots, path)
+    }
+
+    /// Returns a tree containing only nodes for which `keep` returns
+    /// `true`, plus the ancestors of retained nodes (so a retained
+    /// node's path from the root stays intact). A matching directory
+    /// does not by itself retain its non-matching children.
+    ///
+    /// Order and sorting of the source tree are preserved.
+    #[must_use]
+    pub fn filter(&self, keep: impl Fn(&ExplorerNode) -> bool) -> Self {
+        fn filter_nodes(
+            nodes: &[ExplorerNode],
+            keep: &dyn Fn(&ExplorerNode) -> bool,
+        ) -> Vec<ExplorerNode> {
+            let mut out = Vec::new();
+            for node in nodes {
+                let children = filter_nodes(&node.children, keep);
+                if keep(node) || !children.is_empty() {
+                    out.push(ExplorerNode {
+                        name: node.name.clone(),
+                        path: node.path.clone(),
+                        depth: node.depth,
+                        is_dir: node.is_dir,
+                        children,
+                    });
+                }
+            }
+            out
+        }
+        Self {
+            root: self.root.clone(),
+            roots: filter_nodes(&self.roots, &keep),
+        }
+    }
+
+    /// Filters to nodes whose name contains `needle`
+    /// (case-insensitive), retaining ancestors of matches. An empty
+    /// `needle` returns an unfiltered clone.
+    #[must_use]
+    pub fn filter_by_name(&self, needle: &str) -> Self {
+        if needle.is_empty() {
+            return self.clone();
+        }
+        let needle = needle.to_lowercase();
+        self.filter(|node| node.name.to_lowercase().contains(&needle))
+    }
+
+    /// Pre-order flattening honouring `expansion`: children of
+    /// collapsed directories are omitted. Top-level nodes are always
+    /// visible.
+    #[must_use]
+    pub fn flatten_visible(&self, expansion: &ExpansionState) -> Vec<ExplorerFlatEntry> {
+        fn walk(
+            nodes: &[ExplorerNode],
+            expansion: &ExpansionState,
+            out: &mut Vec<ExplorerFlatEntry>,
+        ) {
+            for node in nodes {
+                out.push(ExplorerFlatEntry {
+                    name: node.name.clone(),
+                    path: node.path.clone(),
+                    depth: node.depth,
+                    is_dir: node.is_dir,
+                });
+                if node.is_dir && expansion.is_expanded(&node.path) {
+                    walk(&node.children, expansion, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.roots, expansion, &mut out);
+        out
+    }
 }
 
 fn insert_into(nodes: &mut Vec<ExplorerNode>, root: &Path, path: &Path, node: ExplorerNode) {
@@ -373,6 +561,85 @@ mod tests {
         let names: Vec<&str> = tree.roots().iter().map(|n| n.name.as_str()).collect();
         assert_eq!(names, vec!["Cherry", "apple.txt", "Banana.txt"]);
         assert_eq!(tree.root(), root.as_path());
+    }
+
+    fn sample_tree() -> (PathBuf, ExplorerTree) {
+        let root = p("/root");
+        let tree = ExplorerTree::build(
+            root.clone(),
+            [
+                (root.join("src/main.rs"), false),
+                (root.join("src/lib.rs"), false),
+                (root.join("docs/guide.md"), false),
+                (root.join("README.md"), false),
+            ],
+        );
+        (root, tree)
+    }
+
+    #[test]
+    fn find_locates_nested_node_and_leaf() {
+        let (root, tree) = sample_tree();
+        let main = tree.find(&root.join("src/main.rs")).expect("find main");
+        assert_eq!(main.depth, 2);
+        assert!(main.is_leaf());
+        assert!(tree.find(&root.join("src")).expect("find src").is_dir);
+        assert!(tree.find(&root.join("nope")).is_none());
+    }
+
+    #[test]
+    fn filter_by_name_retains_ancestors_only() {
+        let (root, tree) = sample_tree();
+        let filtered = tree.filter_by_name("MAIN");
+        // src retained as ancestor, lib.rs and docs dropped.
+        assert_eq!(filtered.node_count(), 2);
+        assert_eq!(filtered.roots()[0].name, "src");
+        assert_eq!(filtered.roots()[0].children[0].name, "main.rs");
+        assert!(filtered.find(&root.join("src/lib.rs")).is_none());
+        // Empty needle is identity.
+        assert_eq!(tree.filter_by_name(""), tree);
+        // Predicate filter: files only (dirs retained as ancestors).
+        let files = tree.filter(|n| !n.is_dir);
+        assert_eq!(files.node_count(), tree.node_count());
+        assert!(files.flatten().iter().all(|e| !e.is_dir || e.depth < 3));
+    }
+
+    #[test]
+    fn expansion_state_controls_visible_flat_entries() {
+        let (root, tree) = sample_tree();
+        let mut state = ExpansionState::new();
+        assert!(state.is_empty());
+        // All collapsed: only top level visible.
+        let flat = tree.flatten_visible(&state);
+        let visible: Vec<&str> = flat.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(visible, vec!["docs", "src", "README.md"]);
+
+        assert!(state.expand(root.join("src")));
+        assert!(!state.expand(root.join("src")), "second expand is a no-op");
+        let flat = tree.flatten_visible(&state);
+        let visible: Vec<&str> = flat.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            visible,
+            vec!["docs", "src", "lib.rs", "main.rs", "README.md"]
+        );
+
+        assert!(!state.toggle(root.join("src")));
+        assert!(!state.is_expanded(&root.join("src")));
+
+        state.expand_to_path(&root.join("docs/guide.md"));
+        assert!(state.is_expanded(&root.join("docs")));
+        let visible = tree.flatten_visible(&state);
+        assert!(visible.iter().any(|e| e.path == root.join("docs/guide.md")));
+
+        state.expand_all(&tree);
+        assert_eq!(
+            tree.flatten_visible(&state).len(),
+            tree.node_count(),
+            "expand_all must reveal every node"
+        );
+        state.collapse_all();
+        assert!(state.is_empty());
+        assert!(!state.collapse(&root.join("src")));
     }
 
     #[test]

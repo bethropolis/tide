@@ -14,7 +14,7 @@
 use std::sync::OnceLock;
 
 use syntect::parsing::{ParseState, ScopeStack, SyntaxSet};
-use tide_syntax_api::{HighlightedSpan, SourceRange, SyntaxHighlighter};
+use tide_syntax_api::{HighlightedSpan, SourceRange, SyntaxHighlighter, style};
 
 /// Shared default syntax set, loaded (decompressed) at most once.
 /// Parsing against a shared set is read-only; per-highlight state
@@ -63,7 +63,7 @@ impl SyntaxHighlighter for SyntectHighlighter {
                         start: line_start,
                         end: line_start + line.len(),
                     },
-                    "plain",
+                    style::PLAIN,
                     line,
                 ),
             }
@@ -82,25 +82,23 @@ fn find_syntax<'a>(
         return None;
     }
     set.find_syntax_by_token(hint).or_else(|| {
-        hint.rsplit('.').next().and_then(|ext| {
-            if ext == hint {
-                None
-            } else {
-                set.find_syntax_by_extension(ext)
-            }
-        })
+        let ext = hint.rsplit('.').next()?;
+        // Extension lookup, then a lower-cased retry so hints like
+        // "MAIN.RS" still resolve (syntax file extensions are
+        // conventionally lowercase in the bundled grammars).
+        set.find_syntax_by_extension(ext)
+            .or_else(|| set.find_syntax_by_extension(&ext.to_lowercase()))
     })
 }
 
 fn plain_span(source: &str) -> HighlightedSpan {
-    HighlightedSpan {
-        range: SourceRange {
+    HighlightedSpan::plain(
+        SourceRange {
             start: 0,
             end: source.len(),
         },
-        style: "plain".to_string(),
-        text: source.to_string(),
-    }
+        source.to_string(),
+    )
 }
 
 /// Appends one merged span, extending the previous span when it is
@@ -192,15 +190,15 @@ fn style_for_stack(stack: &ScopeStack) -> &'static str {
     let mut punctuation_seen = false;
     for scope in stack.as_slice().iter().rev() {
         match semantic_style(&scope.build_string()) {
-            Some("punctuation") => punctuation_seen = true,
-            Some(style) => return style,
+            Some(s) if s == style::PUNCTUATION => punctuation_seen = true,
+            Some(s) => return s,
             None => {}
         }
     }
     if punctuation_seen {
-        "punctuation"
+        style::PUNCTUATION
     } else {
-        "plain"
+        style::PLAIN
     }
 }
 
@@ -208,37 +206,46 @@ fn style_for_stack(stack: &ScopeStack) -> &'static str {
 /// `storage.type.function.rust` or `string.quoted.double.rust` to a
 /// Tide semantic style name.
 fn semantic_style(scope: &str) -> Option<&'static str> {
+    if scope.starts_with("invalid") {
+        return None;
+    }
     if scope.starts_with("comment") {
-        return Some("comment");
+        return Some(style::COMMENT);
     }
     if scope.starts_with("string") {
-        return Some("string");
+        return Some(style::STRING);
     }
     if scope.starts_with("constant.numeric")
         || scope.contains(".numeric")
         || scope.ends_with(".numeric")
     {
-        return Some("number");
+        return Some(style::NUMBER);
     }
     if scope.starts_with("constant") || scope.starts_with("support.constant") {
-        return Some("constant");
+        return Some(style::CONSTANT);
     }
     if scope.starts_with("punctuation") {
-        return Some("punctuation");
+        return Some(style::PUNCTUATION);
     }
     if scope.contains("operator") {
-        return Some("operator");
+        return Some(style::OPERATOR);
+    }
+    if scope.contains(".primitive") || scope.contains("primitive.") {
+        // `storage.type.primitive.rust` (`u32`, `bool`, ...) is a type
+        // name, not the `struct`/`fn` keywords the `storage` rule below
+        // covers.
+        return Some(style::TYPE);
     }
     if scope.starts_with("keyword") || scope.starts_with("storage") {
         // `storage.type`/`storage.modifier` cover Rust's `let`, `fn`,
         // `pub`, `struct`, ... in the bundled grammars.
-        return Some("keyword");
+        return Some(style::KEYWORD);
     }
     let entity_or_support = scope.starts_with("entity")
         || scope.starts_with("support")
         || scope.starts_with("variable");
     if entity_or_support && (scope.contains("function") || scope.contains("macro")) {
-        return Some("function");
+        return Some(style::FUNCTION);
     }
     if (scope.starts_with("entity")
         || scope.starts_with("support.class")
@@ -248,12 +255,14 @@ fn semantic_style(scope: &str) -> Option<&'static str> {
             || scope.contains("struct")
             || scope.contains("enum")
             || scope.contains("trait")
-            || scope.contains("interface"))
+            || scope.contains("interface")
+            || scope.contains("namespace")
+            || scope.contains(".tag"))
     {
-        return Some("type");
+        return Some(style::TYPE);
     }
-    if scope.starts_with("variable") {
-        return Some("variable");
+    if scope.starts_with("variable") || scope.starts_with("support.variable") {
+        return Some(style::VARIABLE);
     }
     None
 }
@@ -282,6 +291,46 @@ mod tests {
 
     fn find_style<'a>(spans: &'a [HighlightedSpan], text: &str) -> Option<&'a HighlightedSpan> {
         spans.iter().find(|s| s.text == text)
+    }
+
+    #[test]
+    fn semantic_style_covers_every_token_kind() {
+        let cases: &[(&str, Option<&str>)] = &[
+            ("comment.line.double-slash.rust", Some("comment")),
+            ("string.quoted.double.rust", Some("string")),
+            ("constant.numeric.integer.decimal.rust", Some("number")),
+            ("constant.language.rust", Some("constant")),
+            ("support.constant.rust", Some("constant")),
+            (
+                "punctuation.definition.string.begin.rust",
+                Some("punctuation"),
+            ),
+            ("keyword.operator.comparison.rust", Some("operator")),
+            ("keyword.control.rust", Some("keyword")),
+            ("storage.type.function.rust", Some("keyword")),
+            ("storage.type.primitive.rust", Some("type")),
+            ("entity.name.function.rust", Some("function")),
+            ("support.function.builtin.rust", Some("function")),
+            ("entity.name.struct.rust", Some("type")),
+            ("support.type.primitive.rust", Some("type")),
+            ("entity.name.tag.html", Some("type")),
+            ("variable.other.rust", Some("variable")),
+            ("variable.language.self.rust", Some("variable")),
+            ("support.variable.rust", Some("variable")),
+            ("source.rust", None),
+            ("invalid.illegal.rust", None),
+            ("meta.function-call.rust", None),
+        ];
+        for (scope, want) in cases {
+            assert_eq!(semantic_style(scope), *want, "scope {scope}");
+        }
+        // Every documented style is reachable from `ALL`.
+        for name in style::ALL {
+            assert!(
+                name == "plain" || cases.iter().any(|(_, got)| *got == Some(name)),
+                "no scope case covers style {name}"
+            );
+        }
     }
 
     #[test]
@@ -332,12 +381,30 @@ mod tests {
     fn hint_forms_all_resolve_to_rust() {
         let highlighter = SyntectHighlighter::new();
         let source = "pub fn f() {}\n";
-        for hint in ["rs", ".rs", "Rust", "rust"] {
+        for hint in [
+            "rs",
+            ".rs",
+            "Rust",
+            "rust",
+            "main.rs",
+            "src/main.rs",
+            "MAIN.RS",
+        ] {
             let spans = highlighter.highlight(source, Some(hint));
             let pub_span =
                 find_style(&spans, "pub").unwrap_or_else(|| panic!("hint {hint:?}: {spans:?}"));
             assert_eq!(pub_span.style, "keyword", "hint {hint:?}");
         }
+    }
+
+    #[test]
+    fn rust_primitive_type_is_type_not_keyword() {
+        let highlighter = SyntectHighlighter::new();
+        let source = "let n: u32 = 1;\n";
+        let spans = highlighter.highlight(source, Some("rs"));
+        assert_partitions(source, &spans);
+        let prim = find_style(&spans, "u32").unwrap_or_else(|| panic!("u32 span in {spans:?}"));
+        assert_eq!(prim.style, "type", "{spans:?}");
     }
 
     #[test]

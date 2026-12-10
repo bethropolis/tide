@@ -60,15 +60,18 @@ pub enum VfsError {
 impl VfsError {
     /// Maps an [`io::Error`] for `path` onto a `VfsError`.
     ///
-    /// `ErrorKind::NotFound` becomes [`VfsError::NotFound`]; everything
-    /// else becomes [`VfsError::Io`].
+    /// `ErrorKind::NotFound` becomes [`VfsError::NotFound`],
+    /// `ErrorKind::IsADirectory` becomes [`VfsError::NotAFile`], and
+    /// `ErrorKind::NotADirectory` becomes [`VfsError::NotADirectory`];
+    /// everything else becomes [`VfsError::Io`].
     #[must_use]
     pub fn from_io(path: impl Into<PathBuf>, source: io::Error) -> Self {
         let path = path.into();
-        if source.kind() == io::ErrorKind::NotFound {
-            Self::NotFound { path }
-        } else {
-            Self::Io { path, source }
+        match source.kind() {
+            io::ErrorKind::NotFound => Self::NotFound { path },
+            io::ErrorKind::IsADirectory => Self::NotAFile { path },
+            io::ErrorKind::NotADirectory => Self::NotADirectory { path },
+            _ => Self::Io { path, source },
         }
     }
 
@@ -154,6 +157,12 @@ impl DirEntry {
     pub fn is_file(&self) -> bool {
         self.kind == FileKind::File
     }
+
+    /// Whether this entry is a symbolic link.
+    #[must_use]
+    pub fn is_symlink(&self) -> bool {
+        self.kind == FileKind::Symlink
+    }
 }
 
 /// The Tide virtual-filesystem contract.
@@ -183,6 +192,36 @@ pub trait VirtualFileSystem {
         })
     }
 
+    /// Writes `contents` to the file at `path`, creating it if needed
+    /// and truncating it if it already exists. Parent directories are
+    /// not created.
+    ///
+    /// The default implementation reports an unsupported-operation
+    /// [`VfsError::Io`] (existing implementors keep compiling);
+    /// filesystem implementations override it.
+    ///
+    /// # Errors
+    /// Returns [`VfsError::NotFound`] if the parent directory does not
+    /// exist and [`VfsError::NotAFile`] if `path` is a directory.
+    fn write_file(&self, path: &Path, contents: &[u8]) -> Result<(), VfsError> {
+        let _ = contents;
+        Err(VfsError::Io {
+            path: path.to_path_buf(),
+            source: io::Error::new(io::ErrorKind::Unsupported, "write_file not supported"),
+        })
+    }
+
+    /// Writes `contents` to `path` as UTF-8 text.
+    ///
+    /// Default implementation: [`write_file`](Self::write_file) with
+    /// the string's bytes.
+    ///
+    /// # Errors
+    /// As [`write_file`](Self::write_file).
+    fn write_to_string(&self, path: &Path, contents: &str) -> Result<(), VfsError> {
+        self.write_file(path, contents.as_bytes())
+    }
+
     /// Lists the direct entries of the directory at `path` (non-recursive).
     ///
     /// Order is implementation-defined unless an implementation documents
@@ -203,5 +242,113 @@ pub trait VirtualFileSystem {
     /// matching `metadata` succeeding).
     fn exists(&self, path: &Path) -> bool {
         self.metadata(path).is_ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    /// Minimal in-memory filesystem exercising the default methods.
+    #[derive(Debug, Default)]
+    struct MemFs {
+        files: Mutex<BTreeMap<PathBuf, Vec<u8>>>,
+    }
+
+    impl VirtualFileSystem for MemFs {
+        fn read_file(&self, path: &Path) -> Result<Vec<u8>, VfsError> {
+            self.files
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(path)
+                .cloned()
+                .ok_or_else(|| VfsError::NotFound {
+                    path: path.to_path_buf(),
+                })
+        }
+
+        fn list_dir(&self, _path: &Path) -> Result<Vec<DirEntry>, VfsError> {
+            Ok(Vec::new())
+        }
+
+        fn metadata(&self, path: &Path) -> Result<Metadata, VfsError> {
+            if self
+                .files
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains_key(path)
+            {
+                Ok(Metadata {
+                    path: path.to_path_buf(),
+                    kind: FileKind::File,
+                    len: 0,
+                })
+            } else {
+                Err(VfsError::NotFound {
+                    path: path.to_path_buf(),
+                })
+            }
+        }
+        // Intentionally no write_file override: default must be exercised.
+    }
+
+    #[test]
+    fn from_io_maps_kinds() {
+        let p = PathBuf::from("/x");
+        let e = VfsError::from_io(&p, io::Error::new(io::ErrorKind::NotFound, "x"));
+        assert!(matches!(e, VfsError::NotFound { .. }));
+        let e = VfsError::from_io(&p, io::Error::new(io::ErrorKind::IsADirectory, "x"));
+        assert!(matches!(e, VfsError::NotAFile { .. }), "{e:?}");
+        let e = VfsError::from_io(&p, io::Error::new(io::ErrorKind::NotADirectory, "x"));
+        assert!(matches!(e, VfsError::NotADirectory { .. }), "{e:?}");
+        let e = VfsError::from_io(&p, io::Error::new(io::ErrorKind::PermissionDenied, "x"));
+        assert!(matches!(e, VfsError::Io { .. }), "{e:?}");
+        assert_eq!(e.path(), p.as_path());
+    }
+
+    #[test]
+    fn default_read_to_string_validates_utf8() {
+        let fs = MemFs::default();
+        fs.files
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(PathBuf::from("/bad"), vec![0xff]);
+        let err = fs
+            .read_to_string(Path::new("/bad"))
+            .expect_err("invalid utf8 must fail");
+        assert!(matches!(err, VfsError::InvalidUtf8 { .. }), "{err:?}");
+        assert_eq!(err.path(), Path::new("/bad"));
+    }
+
+    #[test]
+    fn default_write_file_is_unsupported_not_panic() {
+        let fs = MemFs::default();
+        let err = fs
+            .write_file(Path::new("/a"), b"hi")
+            .expect_err("default write must fail");
+        assert!(matches!(err, VfsError::Io { .. }), "{err:?}");
+        let err = fs
+            .write_to_string(Path::new("/a"), "hi")
+            .expect_err("default write_to_string must fail");
+        assert!(matches!(err, VfsError::Io { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn entry_and_metadata_helpers() {
+        let e = DirEntry {
+            path: PathBuf::from("/a/link"),
+            name: "link".into(),
+            kind: FileKind::Symlink,
+        };
+        assert!(e.is_symlink());
+        assert!(!e.is_file() && !e.is_dir());
+        let m = Metadata {
+            path: PathBuf::from("/a"),
+            kind: FileKind::Directory,
+            len: 0,
+        };
+        assert!(m.is_dir() && !m.is_file() && !m.is_symlink());
     }
 }
