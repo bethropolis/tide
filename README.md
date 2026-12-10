@@ -28,7 +28,10 @@ Requires Rust 1.100.0 (pinned in `rust-toolchain.toml`), edition 2024.
 | Backspace / Delete | Delete grapheme before / after cursor |
 | Ctrl+S | Save |
 | Ctrl+Q or Esc | Quit |
-| Ctrl+Z / Ctrl+Y | Undo / redo |
+| Ctrl+Z / Ctrl+Y (or Ctrl+Shift+Z) | Undo / redo |
+| Shift+arrows/Home/End/PgUp/PgDn, Ctrl+A | Extend selection / select all |
+| Typing, Backspace, Delete (with a selection) | Replace / delete the selection |
+| Ctrl+C / Ctrl+X / Ctrl+V | Copy / cut / paste selection (system clipboard when available, else internal buffer) |
 
 ## Architecture decisions
 

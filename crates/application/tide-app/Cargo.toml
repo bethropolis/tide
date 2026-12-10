@@ -20,6 +20,7 @@ tide_hit_test = { workspace = true }
 tide_markdown_api = { workspace = true }
 tide_render_model = { workspace = true }
 tide_terminal_api = { workspace = true }
+tide_clipboard_api = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

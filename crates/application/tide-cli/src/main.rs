@@ -82,6 +82,7 @@ fn run(
             let status = view.status.to_owned();
             let scroll_line = view.scroll_line;
             let cursor = view.cursor;
+            let selection = view.selection;
             terminal
                 .draw(|frame| {
                     tide_bootstrap::draw_frame(
@@ -90,6 +91,7 @@ fn run(
                             model: view.model,
                             scroll_line,
                             cursor,
+                            selection,
                             status: &status,
                         },
                         &theme,

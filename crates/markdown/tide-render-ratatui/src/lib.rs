@@ -14,6 +14,8 @@ use ratatui::{
 };
 use tide_render_model::RenderModel;
 use tide_theme::{Style as TideStyle, Theme};
+use tide_types::SourceRange;
+use unicode_segmentation::UnicodeSegmentation;
 
 fn ratatui_style(style: TideStyle) -> Style {
     let mut out = Style::default();
@@ -48,6 +50,21 @@ pub fn draw(
     cursor: Option<(usize, usize)>,
     status: &str,
 ) {
+    draw_with_selection(frame, model, theme, scroll_line, cursor, status, None);
+}
+
+/// Like [`draw`], but graphemes whose source range intersects `selection`
+/// are drawn reversed (highlighted). `None` (or an empty range) draws no
+/// highlight.
+pub fn draw_with_selection(
+    frame: &mut Frame,
+    model: &RenderModel,
+    theme: &Theme,
+    scroll_line: usize,
+    cursor: Option<(usize, usize)>,
+    status: &str,
+    selection: Option<SourceRange>,
+) {
     let area = frame.area();
     if area.width == 0 || area.height == 0 {
         return;
@@ -63,12 +80,31 @@ pub fn draw(
         let Some(line) = model.lines.get(scroll_line + row) else {
             break;
         };
-        let spans: Vec<UiSpan> = line
-            .spans
-            .iter()
-            .filter(|span| !span.text.is_empty())
-            .map(|span| UiSpan::styled(span.text.clone(), ratatui_style(theme.style(&span.style))))
-            .collect();
+        let mut spans: Vec<UiSpan> = Vec::new();
+        for span in &line.spans {
+            if span.text.is_empty() {
+                continue;
+            }
+            let base = ratatui_style(theme.style(&span.style));
+            let highlighted = selection.filter(|range| !range.is_empty());
+            match highlighted {
+                None => spans.push(UiSpan::styled(span.text.clone(), base)),
+                Some(range) => {
+                    // Split per grapheme so only selected graphemes reverse.
+                    for (i, grapheme) in span.text.graphemes(true).enumerate() {
+                        let source = span.grapheme_sources.get(i).copied();
+                        let selected =
+                            source.is_some_and(|s| s.start < range.end && range.start < s.end);
+                        let style = if selected {
+                            base.add_modifier(Modifier::REVERSED)
+                        } else {
+                            base
+                        };
+                        spans.push(UiSpan::styled(grapheme.to_owned(), style));
+                    }
+                }
+            }
+        }
         ui_lines.push(UiLine::from(spans));
     }
     frame.render_widget(Paragraph::new(ui_lines), body);
@@ -134,5 +170,34 @@ mod tests {
             .collect();
         assert!(status.contains("saved"), "status row: {status:?}");
         assert_eq!(buffer[(5, 0)].symbol(), " ");
+    }
+
+    #[test]
+    fn selection_highlights_graphemes_reversed() {
+        let backend = TestBackend::new(20, 4);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        let mut model = RenderModel::new(Revision::INITIAL, 20);
+        // "héllo": grapheme sources are byte ranges; select "él" (bytes 1..4).
+        model.lines = vec![Line::with_spans(vec![Span {
+            text: "héllo".to_owned(),
+            style: "text".to_owned(),
+            grapheme_sources: vec![
+                SourceRange { start: 0, end: 1 },
+                SourceRange { start: 1, end: 3 },
+                SourceRange { start: 3, end: 4 },
+                SourceRange { start: 4, end: 5 },
+                SourceRange { start: 5, end: 6 },
+            ],
+        }])];
+        let selection = SourceRange { start: 1, end: 4 };
+        terminal
+            .draw(|f| draw_with_selection(f, &model, &Theme::dark(), 0, None, "", Some(selection)))
+            .expect("draw");
+        let buffer = terminal.backend().buffer().clone();
+        let reversed = |x: u16| buffer[(x, 0)].modifier.contains(Modifier::REVERSED);
+        assert!(!reversed(0), "h must not be highlighted");
+        assert!(reversed(1), "é must be highlighted");
+        assert!(reversed(2), "l must be highlighted");
+        assert!(!reversed(3), "second l must not be highlighted");
     }
 }

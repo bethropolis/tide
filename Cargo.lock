@@ -1356,6 +1356,7 @@ dependencies = [
  "thiserror",
  "tide-buffer-api",
  "tide-buffer-crop",
+ "tide-clipboard-api",
  "tide-document",
  "tide-history",
  "tide-hit-test",
@@ -1557,6 +1558,7 @@ dependencies = [
  "tide-render-model",
  "tide-theme",
  "tide-types",
+ "unicode-segmentation",
 ]
 
 [[package]]

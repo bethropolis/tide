@@ -41,7 +41,13 @@ pub fn build_app(path: Option<PathBuf>, width: u16, height: u16) -> Result<Edito
         None => String::new(),
     };
     let buffer = CropBuffer::from_text(text);
-    TideApp::new(buffer, PulldownParser::new(), path, width, height)
+    let app = TideApp::new(buffer, PulldownParser::new(), path, width, height)?;
+    // Wire the system clipboard when a display backend is available;
+    // otherwise copy/cut/paste fall back to the app's internal yank buffer.
+    Ok(match clipboard() {
+        Ok(provider) => app.with_clipboard(provider),
+        Err(_) => app,
+    })
 }
 
 /// Builds (but does not start) the concrete terminal.
@@ -110,12 +116,13 @@ pub fn plugin_host() -> tide_plugin_host::PluginHost {
 /// here (to adapt `AppView` into the render adapter's arguments) is wiring,
 /// not domain logic.
 pub fn draw_frame(frame: &mut ratatui::Frame, view: &tide_app::AppView<'_>, theme: &Theme) {
-    tide_render_ratatui::draw(
+    tide_render_ratatui::draw_with_selection(
         frame,
         view.model,
         theme,
         view.scroll_line,
         view.cursor,
         view.status,
+        view.selection,
     );
 }
