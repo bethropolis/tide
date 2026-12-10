@@ -131,6 +131,43 @@ pub fn load_merged_over(path: &Path, base: &Config) -> Result<Config, ConfigToml
     }
 }
 
+/// Loads any TOML-deserialisable value from a string (generic,
+/// additive helper; the [`Config`]-specific loaders above remain the
+/// validating entry points for configuration). Unknown fields are
+/// ignored by serde unless `T` opts into denying them.
+///
+/// # Errors
+///
+/// Returns [`ConfigTomlError::ParseStr`] for malformed TOML or a
+/// shape mismatch with `T`.
+pub fn load_toml_str<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, ConfigTomlError> {
+    Ok(toml::from_str(text)?)
+}
+
+/// Loads any TOML-deserialisable value from `path`. A missing file
+/// yields `Ok(None)`; other I/O failures and malformed content are
+/// errors. Generic counterpart of [`load`], without [`Config`]
+/// defaults/validation.
+///
+/// # Errors
+///
+/// Returns [`ConfigTomlError::Io`] or [`ConfigTomlError::Parse`].
+pub fn load_toml_file<T: serde::de::DeserializeOwned>(
+    path: &Path,
+) -> Result<Option<T>, ConfigTomlError> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => load_toml_str(&text).map_err(|err| match err {
+            ConfigTomlError::ParseStr(source) => ConfigTomlError::Parse {
+                path: path.to_path_buf(),
+                source,
+            },
+            other => other,
+        }),
+        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(ConfigTomlError::io(path, source)),
+    }
+}
+
 /// Loads a TOML string as a [`ConfigOverlay`] over `base` and validates
 /// the merged result.
 ///
@@ -431,6 +468,54 @@ mod tests {
         let base = custom_config();
         let loaded = load_merged_over(&dir.join("nope.toml"), &base).expect("missing ok");
         assert_eq!(loaded, base);
+    }
+
+    #[test]
+    fn generic_load_toml_str_and_file() {
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        struct Custom {
+            name: String,
+            #[serde(default)]
+            count: usize,
+        }
+
+        let value: Custom =
+            load_toml_str("name = \"x\"\ncount = 3\nextra = true\n").expect("generic str parses");
+        assert_eq!(
+            value,
+            Custom {
+                name: "x".to_owned(),
+                count: 3
+            }
+        );
+
+        let err = load_toml_str::<Custom>("name = [\n").expect_err("must fail");
+        assert!(matches!(err, ConfigTomlError::ParseStr(_)), "{err:?}");
+
+        let dir = unique_temp_dir("generic-file");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let missing: Option<Custom> =
+            load_toml_file(&dir.join("nope.toml")).expect("missing is Ok(None)");
+        assert_eq!(missing, None);
+
+        let path = dir.join("custom.toml");
+        std::fs::write(&path, "name = \"y\"\n").expect("write fixture");
+        let loaded: Option<Custom> = load_toml_file(&path).expect("loads");
+        assert_eq!(
+            loaded,
+            Some(Custom {
+                name: "y".to_owned(),
+                count: 0
+            })
+        );
+
+        std::fs::write(&path, "count = \"nope\"\nname = 1\n").expect("write bad fixture");
+        let err = load_toml_file::<Custom>(&path).expect_err("must fail");
+        assert!(
+            matches!(&err, ConfigTomlError::Parse { path: p, .. } if *p == path),
+            "{err:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

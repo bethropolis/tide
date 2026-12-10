@@ -1589,6 +1589,8 @@ name = "tide-session"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "thiserror",
+ "toml",
 ]
 
 [[package]]
@@ -1687,6 +1689,8 @@ name = "tide-workspace"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "thiserror",
+ "toml",
 ]
 
 [[package]]

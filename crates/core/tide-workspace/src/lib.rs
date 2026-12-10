@@ -9,10 +9,19 @@
 
 use std::path::{Path, PathBuf};
 
+pub mod store;
+pub use store::{
+    WORKSPACE_FILE_NAME, WorkspaceStoreError, WorkspaceTomlError, default_workspace_path,
+    load_restored_workspace, load_workspace_snapshot, resolve_config_dir, save_workspace_snapshot,
+    workspace_path_with_config_dir, workspace_snapshot_from_toml_str,
+    workspace_snapshot_to_toml_string,
+};
+
 /// A serialisation-ready snapshot of a [`Workspace`]'s roots.
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct WorkspaceSnapshot {
     /// Roots in insertion order.
+    #[serde(default)]
     pub roots: Vec<PathBuf>,
 }
 

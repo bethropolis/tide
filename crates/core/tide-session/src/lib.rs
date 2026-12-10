@@ -17,6 +17,13 @@
 
 use std::path::{Path, PathBuf};
 
+pub mod store;
+pub use store::{
+    SESSION_FILE_NAME, SessionStoreError, SessionTomlError, default_session_path,
+    load_restored_session, load_session, resolve_config_dir, save_session,
+    session_path_with_config_dir, snapshot_from_toml_str, snapshot_to_toml_string,
+};
+
 /// Per-document view state, restored when a document is reopened.
 ///
 /// Coordinates stay in their own systems: `cursor_byte` and
@@ -30,10 +37,13 @@ pub struct DocumentViewState {
     /// Document this state belongs to.
     pub path: PathBuf,
     /// Cursor position as a UTF-8 byte offset.
+    #[serde(default)]
     pub cursor_byte: usize,
     /// Selection anchor as a UTF-8 byte offset, if a selection was active.
+    #[serde(default)]
     pub anchor_byte: Option<usize>,
     /// First visible line (zero-based line index) for scroll restore.
+    #[serde(default)]
     pub scroll_line: usize,
 }
 
@@ -66,12 +76,16 @@ impl DocumentViewState {
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct SessionSnapshot {
     /// Open paths in first-opened order.
+    #[serde(default)]
     pub open: Vec<PathBuf>,
     /// Most-recently-used order, most recent first.
+    #[serde(default)]
     pub mru: Vec<PathBuf>,
     /// Active path, if any.
+    #[serde(default)]
     pub active: Option<PathBuf>,
     /// Per-document view states, in first-recorded order.
+    #[serde(default)]
     pub views: Vec<DocumentViewState>,
 }
 
