@@ -11,6 +11,19 @@ views, so editing never lossily rewrites your document.
 Coordinates: source ranges are UTF-8 byte offsets, cursor navigation is
 grapheme-aware, screen positions are terminal cells. These are never mixed.
 
+## Installing
+
+```bash
+./scripts/install.sh                  # builds (release) and installs to ~/.local/bin/tide
+./scripts/install.sh --system         # install to /usr/local/bin (may need sudo)
+./scripts/install.sh --prefix /opt/tide
+./scripts/install.sh --uninstall
+```
+
+Requires a Rust toolchain (`cargo`, see `rust-toolchain.toml`). Run
+`./scripts/install.sh --help` for all options. If the install directory is
+not on your `PATH`, the script prints the `export PATH=...` line to add.
+
 ## Running
 
 ```bash
