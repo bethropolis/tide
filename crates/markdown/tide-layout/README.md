@@ -33,7 +33,9 @@ to `ByteOffset` once at entry and carried typed through all internals
 (`.get()` only where a genuine `usize` is needed, e.g. char-boundary
 slicing of the source string). `LayoutOptions.selection` is a typed
 `Option<SourceRange>`. Widths remain plain cell counts — bytes,
-graphemes, and cells are never conflated.
+graphemes, and cells are never conflated. PUA (Nerd Font icon) glyphs
+in document text lay out as ordinary 1-cell graphemes with exact
+per-grapheme sources (widths delegate to `tide_text`).
 
 ## Caching
 

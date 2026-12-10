@@ -22,5 +22,5 @@ pub use grapheme::{
 pub use tide_types::{ByteOffset, CellColumn, GraphemeIndex};
 pub use width::{
     byte_to_display_col, char_display_width, display_col_to_byte, display_width,
-    grapheme_display_width,
+    grapheme_display_width, is_private_use,
 };
