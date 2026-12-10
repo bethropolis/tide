@@ -15,15 +15,17 @@ use tide_buffer_api::{BufferError, SourceRange, TextBuffer};
 use tide_clipboard_api::Clipboard;
 use tide_config_model::Config;
 use tide_document::Document;
-use tide_explorer::ExplorerTree;
+use tide_explorer::{ExpansionState, ExplorerFlatEntry, ExplorerTree};
 use tide_history::History;
-use tide_hit_test::{CellPosition, position_of_source, source_at};
+use tide_hit_test::{CellPosition, position_of_source, source_at, source_at_clamped};
 use tide_layout::{LayoutOptions, layout_with_syntax};
 use tide_markdown_api::{MarkdownParser, ParseError};
 use tide_render_model::{OverlayData, PaletteData, RenderModel};
 use tide_search_api::FuzzyMatcher;
 use tide_syntax_api::SyntaxHighlighter;
-use tide_terminal_api::{KeyCode, KeyEvent, TerminalEvent};
+use tide_terminal_api::{
+    KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind, TerminalEvent,
+};
 use tide_text::{next_grapheme_boundary, prev_grapheme_boundary};
 use tide_types::Revision;
 
@@ -37,6 +39,9 @@ pub struct PaletteState {
     pub filtered: Vec<PathBuf>,
     /// Selected index into `filtered`.
     pub selected: usize,
+    /// Index of the first visible item; maintained so `selected` is
+    /// always inside the drawn window (see `ensure_palette_selection_visible`).
+    pub scroll_offset: usize,
 }
 
 /// Errors surfaced by the application layer.
@@ -165,6 +170,12 @@ pub struct App<B: TextBuffer, P: MarkdownParser> {
     explorer: Option<ExplorerTree>,
     /// Selected index into the flattened visible explorer entries.
     explorer_selected: usize,
+    /// Explorer expand/collapse state (default: everything expanded,
+    /// set by `with_explorer`).
+    explorer_expansion: ExpansionState,
+    /// Whether the left mouse button is currently held down over the
+    /// document body (a drag extends the selection from its anchor).
+    mouse_dragging: bool,
     /// Files offered by the fuzzy palette (and explorer opening).
     files: Vec<PathBuf>,
     /// Fuzzy palette state while it is open.
@@ -204,6 +215,8 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             show_explorer: false,
             explorer: None,
             explorer_selected: 0,
+            explorer_expansion: ExpansionState::new(),
+            mouse_dragging: false,
             files: Vec::new(),
             palette: None,
         };
@@ -292,9 +305,47 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// style, like `with_clipboard`).
     #[must_use]
     pub fn with_explorer(mut self, explorer: ExplorerTree) -> Self {
+        // Default expansion state is expand-all, preserving the
+        // pre-collapse behaviour (every node visible) until the user
+        // collapses a directory with Left/Enter in the sidebar.
+        let mut expansion = ExpansionState::new();
+        expansion.expand_all(&explorer);
+        self.explorer_expansion = expansion;
         self.explorer = Some(explorer);
         self.explorer_selected = 0;
         self
+    }
+
+    /// Current explorer expand/collapse state.
+    #[must_use]
+    pub fn explorer_expansion(&self) -> &ExpansionState {
+        &self.explorer_expansion
+    }
+
+    /// Explorer entries currently visible (children of collapsed
+    /// directories omitted); empty when no tree is wired.
+    fn visible_explorer_entries(&self) -> Vec<ExplorerFlatEntry> {
+        match &self.explorer {
+            Some(tree) => tree.flatten_visible(&self.explorer_expansion),
+            None => Vec::new(),
+        }
+    }
+
+    /// Width in cells of the explorer sidebar column as drawn by the
+    /// renderer (a third of the terminal width, clamped to 1..=28 and
+    /// never the whole width); 0 when no sidebar is shown. Mouse
+    /// columns left of this belong to the sidebar; body columns are
+    /// offset by it.
+    fn sidebar_width(&self) -> usize {
+        if !self.show_explorer {
+            return 0;
+        }
+        if self.visible_explorer_entries().is_empty() {
+            return 0;
+        }
+        let third = usize::from(self.width) / 3;
+        let wanted = third.clamp(1, 28);
+        wanted.min(usize::from(self.width).saturating_sub(1).max(1))
     }
 
     /// Attaches the file list offered by the fuzzy palette (builder
@@ -365,8 +416,8 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     fn overlay_data(&self) -> OverlayData {
         let (sidebar, sidebar_selected) = if self.show_explorer {
             match &self.explorer {
-                Some(tree) => {
-                    let flat = tree.flatten();
+                Some(_tree) => {
+                    let flat = self.visible_explorer_entries();
                     let lines: Vec<String> = flat
                         .iter()
                         .map(|entry| {
@@ -398,6 +449,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                 .map(|path| path.display().to_string())
                 .collect(),
             selected: state.selected,
+            scroll_offset: state.scroll_offset,
         });
         OverlayData {
             sidebar,
@@ -413,6 +465,8 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                 self.width = width.max(1);
                 self.height = height.max(1);
                 self.refresh()?;
+                // A new height changes how many palette items fit.
+                self.ensure_palette_selection_visible();
                 Ok(Action::Redraw)
             }
             TerminalEvent::Paste(text) => {
@@ -420,7 +474,156 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                 Ok(Action::Redraw)
             }
             TerminalEvent::Key(key) => self.handle_key(&key),
+            TerminalEvent::Mouse(mouse) => self.handle_mouse(&mouse),
         }
+    }
+
+    /// Mouse handling. Semantics:
+    ///
+    /// - Left press over the body places the cursor via
+    ///   `source_at_clamped` over the current render model (the same
+    ///   source-offset cursor used by the keyboard, so collapsed /
+    ///   revealed hybrid layout round-trips unchanged) and starts a
+    ///   potential drag: the selection anchor is the press point, so a
+    ///   drag extends the selection while a plain click just collapses
+    ///   any previous selection. Shift+press keeps an existing anchor
+    ///   (extending the selection to the click point) instead.
+    /// - Left drag while pressed moves the cursor (anchor fixed);
+    ///   release ends the drag, keeping the extended selection.
+    /// - Clicks in the explorer sidebar (while shown) select that row;
+    ///   they do not open files or toggle directories (keyboard only).
+    /// - The wheel scrolls the document by 3 lines (cursor unmoved);
+    ///   over the sidebar it moves the explorer selection, and while
+    ///   the palette is open it moves the palette selection.
+    /// - While the palette is open, clicks/drags over the document are
+    ///   ignored (the palette is modal); middle/right buttons, hover
+    ///   moves, and clicks on the status row are ignored.
+    fn handle_mouse(&mut self, mouse: &MouseEvent) -> Result<Action, AppError> {
+        match mouse.kind {
+            MouseEventKind::ScrollUp => Ok(self.handle_mouse_wheel(false, mouse)),
+            MouseEventKind::ScrollDown => Ok(self.handle_mouse_wheel(true, mouse)),
+            MouseEventKind::Down(MouseButton::Left) => self.handle_mouse_press(mouse),
+            MouseEventKind::Drag(MouseButton::Left) => self.handle_mouse_drag(mouse),
+            MouseEventKind::Up(MouseButton::Left) => {
+                let was_dragging = self.mouse_dragging;
+                self.mouse_dragging = false;
+                if was_dragging && self.selection_anchor == Some(self.cursor) {
+                    // Press and release without moving: a plain click,
+                    // collapse the (empty) selection anchor away.
+                    self.selection_anchor = None;
+                }
+                Ok(if was_dragging {
+                    Action::Redraw
+                } else {
+                    Action::None
+                })
+            }
+            _ => Ok(Action::None),
+        }
+    }
+
+    fn handle_mouse_press(&mut self, mouse: &MouseEvent) -> Result<Action, AppError> {
+        if self.palette.is_some() {
+            return Ok(Action::None);
+        }
+        let column = usize::from(mouse.column);
+        let sidebar = self.sidebar_width();
+        if column < sidebar {
+            // Sidebar click: select the clicked row (clamped).
+            let len = self.visible_explorer_entries().len();
+            if len > 0 {
+                self.explorer_selected = (usize::from(mouse.row)).min(len - 1);
+                return Ok(Action::Redraw);
+            }
+            return Ok(Action::None);
+        }
+        let row = usize::from(mouse.row);
+        if row == self.body_rows() {
+            // Click on the status row: ignore. Rows past it clamp to
+            // the last body row (hit-testing clamps overshoot).
+            return Ok(Action::None);
+        }
+        let row = row.min(self.body_rows().saturating_sub(1));
+        let Some(byte) = self.source_byte_at_cell(column - sidebar, row) else {
+            return Ok(Action::None);
+        };
+        if mouse.modifiers.shift() {
+            // Shift+click extends from the existing anchor (starting
+            // one at the cursor if there is none).
+            if self.selection_anchor.is_none() {
+                self.selection_anchor = Some(self.cursor);
+            }
+        } else {
+            self.selection_anchor = Some(byte);
+        }
+        self.cursor = byte;
+        self.mouse_dragging = true;
+        self.after_cursor_move()
+    }
+
+    fn handle_mouse_drag(&mut self, mouse: &MouseEvent) -> Result<Action, AppError> {
+        if !self.mouse_dragging || self.palette.is_some() {
+            return Ok(Action::None);
+        }
+        // Dragging onto the status row clamps to the last body row;
+        // dragging into the sidebar clamps to the first body column.
+        let row = (usize::from(mouse.row)).min(self.body_rows().saturating_sub(1));
+        let column = usize::from(mouse.column).saturating_sub(self.sidebar_width());
+        let Some(byte) = self.source_byte_at_cell(column, row) else {
+            return Ok(Action::None);
+        };
+        self.cursor = byte;
+        self.after_cursor_move()
+    }
+
+    /// Wheel handling: the palette and sidebar capture the wheel over
+    /// their own area; everywhere else the document scrolls by 3 lines
+    /// per notch without moving the cursor.
+    fn handle_mouse_wheel(&mut self, down: bool, mouse: &MouseEvent) -> Action {
+        const WHEEL_LINES: usize = 3;
+        if self.palette.is_some() {
+            if let Some(state) = &mut self.palette
+                && !state.filtered.is_empty()
+            {
+                state.selected = if down {
+                    (state.selected + 1).min(state.filtered.len() - 1)
+                } else {
+                    state.selected.saturating_sub(1)
+                };
+            }
+            self.ensure_palette_selection_visible();
+            return Action::Redraw;
+        }
+        if self.show_explorer && usize::from(mouse.column) < self.sidebar_width() {
+            let len = self.visible_explorer_entries().len();
+            if len > 0 {
+                self.explorer_selected = if down {
+                    self.explorer_selected.saturating_add(1).min(len - 1)
+                } else {
+                    self.explorer_selected.saturating_sub(1)
+                };
+            }
+            return Action::Redraw;
+        }
+        let max_scroll = self.model.line_count().saturating_sub(self.body_rows());
+        self.scroll_line = if down {
+            (self.scroll_line + WHEEL_LINES).min(max_scroll)
+        } else {
+            self.scroll_line.saturating_sub(WHEEL_LINES)
+        };
+        Action::Redraw
+    }
+
+    /// Source byte at a body-relative cell, via hit-testing's clamped
+    /// mapping (overshoot resolves to the nearest grapheme).
+    fn source_byte_at_cell(&self, column: usize, row: usize) -> Option<usize> {
+        source_at_clamped(
+            &self.model,
+            CellPosition {
+                line: self.scroll_line + row,
+                column,
+            },
+        )
     }
 
     fn handle_key(&mut self, key: &KeyEvent) -> Result<Action, AppError> {
@@ -618,6 +821,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             query: String::new(),
             filtered: self.files.clone(),
             selected: 0,
+            scroll_offset: 0,
         });
         self.recompute_palette(true);
     }
@@ -658,9 +862,41 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             state.filtered = filtered;
             if reset_selection || state.filtered.is_empty() {
                 state.selected = 0;
+                state.scroll_offset = 0;
             } else {
                 state.selected = state.selected.min(state.filtered.len() - 1);
             }
+        }
+        self.ensure_palette_selection_visible();
+    }
+
+    /// Item rows the palette box can show: the renderer's box fills
+    /// the body height for long lists, minus borders (2) and the
+    /// prompt line (1). At least 1 so very short terminals still work.
+    fn palette_visible_rows(&self) -> usize {
+        self.body_rows().saturating_sub(3).max(1)
+    }
+
+    /// Maintains `scroll_offset` so the selected palette item is
+    /// always inside the visible window (and the offset never starts
+    /// past the last full window).
+    fn ensure_palette_selection_visible(&mut self) {
+        let capacity = self.palette_visible_rows();
+        let Some(state) = &mut self.palette else {
+            return;
+        };
+        if state.filtered.is_empty() {
+            state.selected = 0;
+            state.scroll_offset = 0;
+            return;
+        }
+        state.selected = state.selected.min(state.filtered.len() - 1);
+        let last_start = state.filtered.len().saturating_sub(capacity);
+        state.scroll_offset = state.scroll_offset.min(last_start);
+        if state.selected < state.scroll_offset {
+            state.scroll_offset = state.selected;
+        } else if state.selected >= state.scroll_offset + capacity {
+            state.scroll_offset = state.selected + 1 - capacity;
         }
     }
 
@@ -686,6 +922,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                 if let Some(state) = &mut self.palette {
                     state.selected = state.selected.saturating_sub(1);
                 }
+                self.ensure_palette_selection_visible();
             }
             KeyCode::Down => {
                 if let Some(state) = &mut self.palette
@@ -697,6 +934,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                         .saturating_add(1)
                         .min(state.filtered.len() - 1);
                 }
+                self.ensure_palette_selection_visible();
             }
             KeyCode::Backspace => {
                 if let Some(state) = &mut self.palette {
@@ -717,9 +955,36 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         Ok(Action::Redraw)
     }
 
-    /// Explorer-modal key handling for its navigation keys. Returns
-    /// `Some` when the key was consumed, `None` to fall through to
-    /// normal editing.
+    /// The currently selected visible explorer entry, if any.
+    fn selected_explorer_entry(&self) -> Option<ExplorerFlatEntry> {
+        self.visible_explorer_entries()
+            .into_iter()
+            .nth(self.explorer_selected)
+    }
+
+    /// Keeps `explorer_selected` in range after expansion changes.
+    fn clamp_explorer_selected(&mut self) {
+        let len = self.visible_explorer_entries().len();
+        if len == 0 {
+            self.explorer_selected = 0;
+        } else {
+            self.explorer_selected = self.explorer_selected.min(len - 1);
+        }
+    }
+
+    /// Explorer-modal key handling. Keys (documented behaviour):
+    ///
+    /// - `Up` / `Down`: move the selection over visible entries.
+    /// - `Left`: collapse the selected directory (consumed even if
+    ///   already collapsed); on a file, falls through to editing.
+    /// - `Right`: expand the selected directory (consumed even if
+    ///   already expanded); on a file, falls through to editing.
+    /// - `Enter`: toggle the selected directory, or open the selected
+    ///   file (closing the sidebar, as before).
+    /// - `Esc`: close the sidebar.
+    ///
+    /// Returns `Some` when the key was consumed, `None` to fall through
+    /// to normal editing.
     fn handle_explorer_key(&mut self, key: &KeyEvent) -> Result<Option<Action>, AppError> {
         let ctrl = key.modifiers.control();
         match key.code {
@@ -738,30 +1003,41 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                 Ok(Some(Action::Redraw))
             }
             KeyCode::Down => {
-                let len = self
-                    .explorer
-                    .as_ref()
-                    .map_or(0, |tree| tree.flatten().len());
+                let len = self.visible_explorer_entries().len();
                 if len > 0 {
                     self.explorer_selected = self.explorer_selected.saturating_add(1).min(len - 1);
                 }
                 Ok(Some(Action::Redraw))
             }
-            KeyCode::Enter => {
-                let entry = self
-                    .explorer
-                    .as_ref()
-                    .and_then(|tree| tree.flatten().into_iter().nth(self.explorer_selected));
-                match entry {
-                    Some(entry) if !entry.is_dir => {
-                        self.show_explorer = false;
-                        self.open_file(entry.path)?;
-                        Ok(Some(Action::Redraw))
-                    }
-                    // Directories have no expand/collapse model yet.
-                    _ => Ok(Some(Action::Redraw)),
+            KeyCode::Left => match self.selected_explorer_entry() {
+                Some(entry) if entry.is_dir => {
+                    self.explorer_expansion.collapse(&entry.path);
+                    self.clamp_explorer_selected();
+                    Ok(Some(Action::Redraw))
                 }
-            }
+                _ => Ok(None),
+            },
+            KeyCode::Right => match self.selected_explorer_entry() {
+                Some(entry) if entry.is_dir => {
+                    self.explorer_expansion.expand(entry.path);
+                    self.clamp_explorer_selected();
+                    Ok(Some(Action::Redraw))
+                }
+                _ => Ok(None),
+            },
+            KeyCode::Enter => match self.selected_explorer_entry() {
+                Some(entry) if entry.is_dir => {
+                    self.explorer_expansion.toggle(entry.path);
+                    self.clamp_explorer_selected();
+                    Ok(Some(Action::Redraw))
+                }
+                Some(entry) => {
+                    self.show_explorer = false;
+                    self.open_file(entry.path)?;
+                    Ok(Some(Action::Redraw))
+                }
+                None => Ok(Some(Action::Redraw)),
+            },
             _ => Ok(None),
         }
     }
@@ -777,6 +1053,8 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         self.cursor = 0;
         self.selection_anchor = None;
         self.scroll_line = 0;
+        // Reveal the opened file in the explorer tree if it is in it.
+        self.explorer_expansion.expand_to_path(&path);
         self.path = Some(path);
         self.saved_revision = self.buffer.revision();
         self.refresh()
@@ -1077,6 +1355,39 @@ mod tests {
             modifiers: tide_terminal_api::Modifiers::from_bits(0)
                 .union(tide_terminal_api::Modifiers::SHIFT),
         })
+    }
+
+    fn mouse(kind: tide_terminal_api::MouseEventKind, column: u16, row: u16) -> TerminalEvent {
+        TerminalEvent::Mouse(tide_terminal_api::MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: tide_terminal_api::Modifiers::from_bits(0),
+        })
+    }
+
+    fn mouse_down(column: u16, row: u16) -> TerminalEvent {
+        mouse(
+            tide_terminal_api::MouseEventKind::Down(tide_terminal_api::MouseButton::Left),
+            column,
+            row,
+        )
+    }
+
+    fn mouse_drag(column: u16, row: u16) -> TerminalEvent {
+        mouse(
+            tide_terminal_api::MouseEventKind::Drag(tide_terminal_api::MouseButton::Left),
+            column,
+            row,
+        )
+    }
+
+    fn mouse_up(column: u16, row: u16) -> TerminalEvent {
+        mouse(
+            tide_terminal_api::MouseEventKind::Up(tide_terminal_api::MouseButton::Left),
+            column,
+            row,
+        )
     }
 
     #[test]
@@ -1665,5 +1976,190 @@ mod tests {
         let mut app = make_app("x");
         app.handle_external_change().expect("noop");
         assert_eq!(app.buffer_text(), "x");
+    }
+
+    #[test]
+    fn mouse_click_places_cursor_and_clamps_overshoot() {
+        let mut app = make_app("hello\nworld");
+        app.handle_event(mouse_down(2, 0)).expect("click");
+        assert_eq!(app.cursor_byte(), 2);
+        app.handle_event(mouse_up(2, 0)).expect("release");
+        assert_eq!(app.selection(), None, "plain click selects nothing");
+        // Past the last line/column: clamps to the last grapheme end.
+        app.handle_event(mouse_down(99, 99))
+            .expect("click past end");
+        assert_eq!(app.cursor_byte(), "hello\nworld".len());
+        app.handle_event(mouse_up(99, 99)).expect("release");
+        // Click on the status row (row == body rows) is ignored.
+        let before = app.cursor_byte();
+        app.handle_event(mouse_down(0, 9)).expect("status click");
+        assert_eq!(app.cursor_byte(), before);
+    }
+
+    #[test]
+    fn mouse_drag_extends_selection_from_press_anchor() {
+        let mut app = make_app("hello");
+        app.handle_event(mouse_down(1, 0)).expect("press");
+        app.handle_event(mouse_drag(4, 0)).expect("drag");
+        assert_eq!(app.cursor_byte(), 4);
+        assert_eq!(app.selected_text(), "ell");
+        app.handle_event(mouse_up(4, 0)).expect("release");
+        assert_eq!(app.selected_text(), "ell", "release keeps selection");
+        // Drag events after release are ignored.
+        app.handle_event(mouse_drag(0, 0)).expect("stray drag");
+        assert_eq!(app.cursor_byte(), 4);
+        assert_eq!(app.selected_text(), "ell");
+    }
+
+    #[test]
+    fn shift_click_extends_existing_selection() {
+        let mut app = make_app("hello");
+        app.handle_event(shift_key(KC::Right)).expect("extend h");
+        assert_eq!(app.selected_text(), "h");
+        let shift_click = TerminalEvent::Mouse(tide_terminal_api::MouseEvent {
+            kind: tide_terminal_api::MouseEventKind::Down(tide_terminal_api::MouseButton::Left),
+            column: 4,
+            row: 0,
+            modifiers: tide_terminal_api::Modifiers::SHIFT,
+        });
+        app.handle_event(shift_click).expect("shift-click");
+        assert_eq!(app.selected_text(), "hell");
+    }
+
+    #[test]
+    fn mouse_wheel_scrolls_document_without_moving_cursor() {
+        let source: String = (0..20).map(|i| format!("line{i:02}\n")).collect();
+        let mut app = make_app(&source);
+        app.handle_event(key(KC::Char('x'))).expect("type");
+        let cursor = app.cursor_byte();
+        app.handle_event(mouse(tide_terminal_api::MouseEventKind::ScrollDown, 0, 0))
+            .expect("wheel down");
+        assert_eq!(app.view().scroll_line, 3);
+        assert_eq!(app.cursor_byte(), cursor);
+        app.handle_event(mouse(tide_terminal_api::MouseEventKind::ScrollDown, 0, 0))
+            .expect("wheel down");
+        app.handle_event(mouse(tide_terminal_api::MouseEventKind::ScrollUp, 0, 0))
+            .expect("wheel up");
+        assert_eq!(app.view().scroll_line, 3);
+        // Wheel over the sidebar moves the explorer selection instead.
+        let root = PathBuf::from("/root");
+        let tree = tide_explorer::ExplorerTree::build(
+            root.clone(),
+            [(root.join("a.txt"), false), (root.join("b.txt"), false)],
+        );
+        let mut app = make_app("text").with_explorer(tree);
+        app.handle_event(ctrl_key('e')).expect("open explorer");
+        // Clicking a body cell past the sidebar places the cursor at
+        // the body-relative column; the sidebar starts at column 0.
+        let sidebar_w = u16::try_from(app.sidebar_width()).expect("width");
+        app.handle_event(mouse_down(sidebar_w, 0))
+            .expect("body click");
+        assert_eq!(app.cursor_byte(), 0);
+        app.handle_event(mouse(tide_terminal_api::MouseEventKind::ScrollDown, 0, 0))
+            .expect("wheel over sidebar");
+        assert_eq!(app.view().overlay.sidebar_selected, 1);
+        app.handle_event(mouse_down(0, 0)).expect("sidebar click");
+        assert_eq!(app.view().overlay.sidebar_selected, 0);
+    }
+
+    #[test]
+    fn palette_scroll_offset_follows_selection() {
+        let files: Vec<PathBuf> = (0..20)
+            .map(|i| PathBuf::from(format!("/x/file{i:02}.md")))
+            .collect();
+        let mut app = make_app("").with_files(files);
+        app.handle_event(ctrl_key('p')).expect("open palette");
+        // Height 10 -> body 9 rows -> palette shows 9 - 3 = 6 items.
+        let visible = app.palette_visible_rows();
+        assert_eq!(visible, 6);
+        for _ in 0..10 {
+            app.handle_event(key(KC::Down)).expect("down");
+        }
+        {
+            let palette = app.view().overlay.palette.clone().expect("palette");
+            assert_eq!(palette.selected, 10);
+            assert_eq!(palette.scroll_offset, 10 + 1 - visible);
+            assert!(
+                palette.selected >= palette.scroll_offset
+                    && palette.selected < palette.scroll_offset + visible,
+                "selected must be inside the window: {palette:?}"
+            );
+        }
+        // Typing reset the selection back to the top window.
+        for _ in 0..10 {
+            app.handle_event(key(KC::Up)).expect("up");
+        }
+        let palette = app.view().overlay.palette.clone().expect("palette");
+        assert_eq!(palette.scroll_offset, 0);
+        // Query changes reset both selection and offset.
+        app.handle_event(key(KC::Char('f'))).expect("type query");
+        let palette = app.view().overlay.palette.clone().expect("palette");
+        assert_eq!(palette.selected, 0);
+        assert_eq!(palette.scroll_offset, 0);
+    }
+
+    #[test]
+    fn explorer_left_collapses_right_expands_and_enter_toggles() {
+        let root = PathBuf::from("/root");
+        let tree = tide_explorer::ExplorerTree::build(
+            root.clone(),
+            [
+                (root.join("src/main.rs"), false),
+                (root.join("src/lib.rs"), false),
+                (root.join("a.txt"), false),
+            ],
+        );
+        let mut app = make_app("hello").with_explorer(tree);
+        app.handle_event(ctrl_key('e')).expect("open");
+        // Default expand-all: everything visible, `src` first.
+        assert_eq!(
+            app.view().overlay.sidebar,
+            vec!["src/", "  lib.rs", "  main.rs", "a.txt"]
+        );
+        assert!(app.explorer_expansion().is_expanded(&root.join("src")));
+        // Left collapses the selected directory.
+        app.handle_event(key(KC::Left)).expect("collapse");
+        assert_eq!(app.view().overlay.sidebar, vec!["src/", "a.txt"]);
+        assert!(!app.explorer_expansion().is_expanded(&root.join("src")));
+        // Right expands it again.
+        app.handle_event(key(KC::Right)).expect("expand");
+        assert_eq!(app.view().overlay.sidebar.len(), 4);
+        // Enter toggles a directory without closing the sidebar.
+        app.handle_event(key(KC::Enter)).expect("toggle");
+        assert!(app.is_explorer_open());
+        assert_eq!(app.view().overlay.sidebar, vec!["src/", "a.txt"]);
+        app.handle_event(key(KC::Enter)).expect("toggle back");
+        assert_eq!(app.view().overlay.sidebar.len(), 4);
+        // Down onto a file: Left/Right fall through to editing.
+        app.handle_event(key(KC::Down)).expect("down to lib.rs");
+        app.handle_event(key(KC::Down)).expect("down to main.rs");
+        app.handle_event(key(KC::Down)).expect("down to a.txt");
+        assert_eq!(app.view().overlay.sidebar_selected, 3);
+        let cursor = app.cursor_byte();
+        app.handle_event(key(KC::Right))
+            .expect("right falls through");
+        assert_eq!(app.cursor_byte(), cursor + 1);
+    }
+
+    #[test]
+    fn explorer_down_uses_visible_entries_after_collapse() {
+        let root = PathBuf::from("/root");
+        let tree = tide_explorer::ExplorerTree::build(
+            root.clone(),
+            [
+                (root.join("src/main.rs"), false),
+                (root.join("a.txt"), false),
+                (root.join("b.txt"), false),
+            ],
+        );
+        let mut app = make_app("").with_explorer(tree);
+        app.handle_event(ctrl_key('e')).expect("open");
+        app.handle_event(key(KC::Enter)).expect("collapse src");
+        assert_eq!(app.view().overlay.sidebar, vec!["src/", "a.txt", "b.txt"]);
+        // Down walks only visible rows and clamps at the last one.
+        for _ in 0..5 {
+            app.handle_event(key(KC::Down)).expect("down");
+        }
+        assert_eq!(app.view().overlay.sidebar_selected, 2);
     }
 }

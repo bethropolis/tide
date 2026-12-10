@@ -7,7 +7,6 @@ use anyhow::Context;
 use tide_app::Action;
 use tide_bootstrap::{build_app_with_config, build_terminal, theme_for_config};
 use tide_terminal_api::Terminal;
-use tide_watch_api::Watcher as _;
 use usage_rs::Cli;
 
 /// Tide — a lightweight, Markdown-first terminal workspace.
@@ -96,6 +95,43 @@ fn default_config_path() -> Option<PathBuf> {
     )
 }
 
+/// Directory watched for `file`: its parent, or `.` when the parent
+/// is empty (a bare relative filename) or absent.
+fn watched_dir_for(file: &Path) -> PathBuf {
+    file.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+}
+
+/// Re-aims `watcher` at `current_path`'s parent directory.
+///
+/// `watched_dir` tracks the directory currently being watched
+/// (`None` when nothing is watched). When the desired directory
+/// differs, the old one is unwatched and the new one watched
+/// (non-recursive). Watch/unwatch failures are non-fatally ignored —
+/// exactly like startup — and a failed `watch` leaves `watched_dir`
+/// as `None` so the next loop iteration retries it. When the desired
+/// directory is unchanged (including a different file in the same
+/// directory, or no path and nothing watched) this is a no-op.
+fn reaim_watcher<W: tide_watch_api::Watcher>(
+    watcher: &mut W,
+    watched_dir: &mut Option<PathBuf>,
+    current_path: Option<&Path>,
+) {
+    let desired = current_path.map(watched_dir_for);
+    if desired == *watched_dir {
+        return;
+    }
+    if let Some(old) = watched_dir.take() {
+        let _ = watcher.unwatch(&old);
+    }
+    if let Some(dir) = desired
+        && watcher.watch(&dir, false).is_ok()
+    {
+        *watched_dir = Some(dir);
+    }
+}
+
 /// Whether an event path and the app's current path denote the same
 /// file: exact equality, or equal canonical paths (watchers may report
 /// absolute/canonicalised paths for a relatively-opened file).
@@ -141,19 +177,21 @@ fn run(
     // Filesystem watcher: created when the backend is available, then
     // aimed at the opened file's parent directory (non-recursive). Watch
     // failures are non-fatal — editing continues without auto-reload.
+    // `watched_dir` tracks what is actually being watched so the loop
+    // below can re-aim when `app.path()` changes (e.g. opening a file
+    // from the palette/explorer in another directory).
     let (mut watcher, receiver) = match tide_bootstrap::watcher() {
         Ok((watcher, receiver)) => (Some(watcher), Some(receiver)),
         Err(_) => (None, None),
     };
-    if let (Some(watcher), Some(file)) = (&mut watcher, &path) {
-        let dir = file
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-        let _ = watcher.watch(&dir, false);
-    }
+    let mut watched_dir: Option<PathBuf> = None;
 
     loop {
+        // Re-aim each iteration in case the event handler (or an
+        // external-change reload) changed the bound path.
+        if let Some(watcher) = &mut watcher {
+            reaim_watcher(watcher, &mut watched_dir, app.path().map(PathBuf::as_path));
+        }
         {
             let view = app.view();
             terminal
@@ -193,4 +231,93 @@ fn run(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+    use tide_watch_api::WatchError;
+
+    #[derive(Default)]
+    struct StubWatcher {
+        watching: BTreeSet<PathBuf>,
+        calls: Vec<String>,
+        fail_watch: bool,
+    }
+
+    impl tide_watch_api::Watcher for StubWatcher {
+        fn watch(&mut self, path: &Path, recursive: bool) -> Result<(), WatchError> {
+            self.calls
+                .push(format!("watch {} recursive={recursive}", path.display()));
+            if self.fail_watch {
+                return Err(WatchError::Failed("boom".to_owned()));
+            }
+            self.watching.insert(path.to_path_buf());
+            Ok(())
+        }
+
+        fn unwatch(&mut self, path: &Path) -> Result<(), WatchError> {
+            self.calls.push(format!("unwatch {}", path.display()));
+            if self.watching.remove(path) {
+                Ok(())
+            } else {
+                Err(WatchError::NotWatching(path.to_path_buf()))
+            }
+        }
+    }
+
+    #[test]
+    fn watched_dir_for_bare_filename_is_current_dir() {
+        assert_eq!(watched_dir_for(Path::new("note.md")), PathBuf::from("."));
+        assert_eq!(
+            watched_dir_for(Path::new("/a/b/note.md")),
+            PathBuf::from("/a/b")
+        );
+    }
+
+    #[test]
+    fn reaim_watches_initial_then_unwatches_old_and_watches_new() {
+        let mut watcher = StubWatcher::default();
+        let mut watched: Option<PathBuf> = None;
+
+        reaim_watcher(&mut watcher, &mut watched, Some(Path::new("/a/note.md")));
+        assert_eq!(watched, Some(PathBuf::from("/a")));
+        assert_eq!(watcher.calls, vec!["watch /a recursive=false"]);
+
+        // Same directory, different file: no calls.
+        reaim_watcher(&mut watcher, &mut watched, Some(Path::new("/a/other.md")));
+        assert_eq!(watcher.calls.len(), 1);
+
+        // New directory: unwatch old, watch new.
+        reaim_watcher(&mut watcher, &mut watched, Some(Path::new("/b/note.md")));
+        assert_eq!(
+            watcher.calls,
+            vec![
+                "watch /a recursive=false",
+                "unwatch /a",
+                "watch /b recursive=false"
+            ]
+        );
+        assert_eq!(watched, Some(PathBuf::from("/b")));
+
+        // No path: unwatches and watches nothing.
+        reaim_watcher(&mut watcher, &mut watched, None);
+        assert_eq!(watcher.calls.last().map(String::as_str), Some("unwatch /b"));
+        assert_eq!(watched, None);
+    }
+
+    #[test]
+    fn reaim_failed_watch_is_nonfatal_and_retried_next_iteration() {
+        let mut watcher = StubWatcher {
+            fail_watch: true,
+            ..StubWatcher::default()
+        };
+        let mut watched: Option<PathBuf> = None;
+        reaim_watcher(&mut watcher, &mut watched, Some(Path::new("/a/note.md")));
+        assert_eq!(watched, None, "failed watch must not mark watched");
+        watcher.fail_watch = false;
+        reaim_watcher(&mut watcher, &mut watched, Some(Path::new("/a/note.md")));
+        assert_eq!(watched, Some(PathBuf::from("/a")));
+    }
 }
