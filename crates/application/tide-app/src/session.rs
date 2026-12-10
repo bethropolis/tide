@@ -6,6 +6,7 @@ use std::path::Path;
 use tide_buffer_api::TextBuffer;
 use tide_markdown_api::MarkdownParser;
 use tide_session::{DocumentViewState, Session, SessionStoreError};
+use tide_types::ByteOffset;
 
 use crate::App;
 use crate::types::AppError;
@@ -84,8 +85,8 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         };
         self.session.set_view_state(DocumentViewState {
             path,
-            cursor_byte: self.cursor,
-            anchor_byte: self.selection_anchor,
+            cursor_byte: ByteOffset(self.cursor),
+            anchor_byte: self.selection_anchor.map(ByteOffset),
             scroll_line: self.scroll_line,
         });
     }
@@ -105,10 +106,10 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         state: &DocumentViewState,
     ) -> Result<(), AppError> {
         let source = self.buffer.text();
-        self.cursor = snap_to_grapheme_boundary(&source, state.cursor_byte);
+        self.cursor = snap_to_grapheme_boundary(&source, state.cursor_byte.get());
         self.selection_anchor = state
             .anchor_byte
-            .map(|anchor| snap_to_grapheme_boundary(&source, anchor));
+            .map(|anchor| snap_to_grapheme_boundary(&source, anchor.get()));
         self.scroll_line = state.scroll_line;
         self.refresh()?;
         let max_scroll = self.model.line_count().saturating_sub(self.body_rows());

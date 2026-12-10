@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use tide_buffer_api::SourceRange;
+use tide_buffer_api::{ByteOffset, SourceRange};
 use tide_session::{DocumentViewState, Session};
 use tide_terminal_api::TerminalEvent;
 
@@ -136,8 +136,8 @@ fn shift_arrows_extend_and_shrink_selection() {
     assert_eq!(
         app.selection(),
         Some(SourceRange {
-            start: 0,
-            end: "hé".len()
+            start: ByteOffset(0),
+            end: ByteOffset("hé".len())
         })
     );
     assert_eq!(app.selected_text(), "hé");
@@ -1310,7 +1310,7 @@ fn session_save_restore_round_trip_reopens_active_with_cursor() {
             .view_state(&a)
             .expect("a view captured")
             .cursor_byte,
-        2
+        ByteOffset(2)
     );
     for _ in 0..3 {
         app.handle_event(key(KC::Right)).expect("right");
@@ -1340,7 +1340,7 @@ fn session_save_restore_round_trip_reopens_active_with_cursor() {
             .view_state(&a)
             .expect("a view survives")
             .cursor_byte,
-        2
+        ByteOffset(2)
     );
     let _ = &mut app;
     let _ = std::fs::remove_dir_all(&dir);
@@ -1360,8 +1360,8 @@ fn restored_view_state_snaps_mid_grapheme_and_clamps() {
     let mut session = Session::new();
     session.open(path.clone());
     let mut view = DocumentViewState::new(path.clone());
-    view.cursor_byte = 2;
-    view.anchor_byte = Some(1);
+    view.cursor_byte = ByteOffset(2);
+    view.anchor_byte = Some(ByteOffset(1));
     view.scroll_line = 999;
     assert!(session.set_view_state(view));
     let session_path = dir.join("session.toml");
@@ -1390,8 +1390,8 @@ fn restored_view_state_snaps_mid_grapheme_and_clamps() {
     let mut session = Session::new();
     session.open(path.clone());
     let mut view = DocumentViewState::new(path.clone());
-    view.cursor_byte = 9999;
-    view.anchor_byte = Some(4); // boundary before 'y'
+    view.cursor_byte = ByteOffset(9999);
+    view.anchor_byte = Some(ByteOffset(4)); // boundary before 'y'
     assert!(session.set_view_state(view));
     let app = App::new(
         CropBuffer::from_text(text),
@@ -1707,4 +1707,109 @@ fn external_change_snaps_cursor_out_of_grapheme_cluster() {
     assert_eq!(app.buffer_text(), "e\u{301}x");
     assert_eq!(app.cursor_byte(), 0, "cursor snapped to cluster start");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn key_repeat_behaves_exactly_like_press() {
+    // Wave-1 split `KeyEvent` into Press/Repeat (releases never reach
+    // the app: the backend drops them). The app's decision is to treat
+    // Repeat as Press everywhere, preserving the pre-wave-1 behaviour
+    // where holding a key down kept typing/moving (the backend then
+    // conflated the two). Pin that here at the clean seam:
+    // `handle_event` with a Repeat event, in normal and modal mode.
+    fn repeat(code: KC) -> TerminalEvent {
+        TerminalEvent::Key(KE::repeat(code, tide_terminal_api::Modifiers::from_bits(0)))
+    }
+    let mut app = make_app("ab");
+    app.handle_event(repeat(KC::Char('x')))
+        .expect("repeat type");
+    assert_eq!(app.buffer_text(), "xab", "autorepeat inserts like a press");
+    app.handle_event(repeat(KC::Right)).expect("repeat right");
+    assert_eq!(app.cursor_byte(), 2, "autorepeat moves like a press");
+    app.handle_event(repeat(KC::Backspace))
+        .expect("repeat backspace");
+    assert_eq!(app.buffer_text(), "xa");
+
+    // Modal (palette) dispatch sees repeats the same way.
+    let mut app =
+        make_app("orig").with_files(vec![PathBuf::from("/x/a.md"), PathBuf::from("/x/b.md")]);
+    app.handle_event(ctrl_key('p')).expect("open palette");
+    app.handle_event(repeat(KC::Down))
+        .expect("repeat down in palette");
+    assert_eq!(
+        app.view().overlay.palette.as_ref().expect("p").selected,
+        1,
+        "autorepeat moves the palette selection like a press"
+    );
+}
+
+#[test]
+fn palette_click_on_tiny_borderless_box_hits_first_item_row() {
+    // Geometry adoption (wave 2): a 40x3 terminal has a 2-row body, so
+    // the shared `palette_box` is borderless (prompt row 0, first item
+    // row 1, capacity 1). Hit-testing must use
+    // `first_item_row()`/`capacity()` — the old bordered offsets
+    // (first item at y+2) would never hit anything here.
+    let dir = unique_temp_dir("palette-tiny");
+    let alpha = dir.join("alpha.md");
+    std::fs::write(&alpha, "alpha body").expect("write alpha");
+    let mut app = App::new(
+        CropBuffer::from_text("orig"),
+        PulldownParser::new(),
+        None,
+        40,
+        3,
+    )
+    .expect("app")
+    .with_files(vec![alpha.clone()]);
+    app.handle_event(ctrl_key('p')).expect("open palette");
+    // Prompt row (borderless row 0) is not an item.
+    assert_eq!(
+        app.handle_event(mouse_down(10, 0)).expect("click prompt"),
+        Action::None
+    );
+    assert!(app.is_palette_open());
+    // First (and only capacity-1) item row opens the file.
+    app.handle_event(mouse_down(10, 1)).expect("click item");
+    assert!(!app.is_palette_open());
+    assert_eq!(app.buffer_text(), "alpha body");
+    assert_eq!(app.path(), Some(&alpha));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn width_one_terminal_has_no_sidebar_so_click_lands_in_body() {
+    // Geometry adoption (wave 2): the shared `sidebar_width(1, true)`
+    // is 0 (body-only), where the former app-local copy returned 1.
+    // Hit-testing must match: a click at column 0 is a body click,
+    // not a sidebar click that would toggle the selected directory.
+    let root = PathBuf::from("/root");
+    let tree = tide_explorer::ExplorerTree::build(
+        root.clone(),
+        [
+            (root.join("src/main.rs"), false),
+            (root.join("a.txt"), false),
+        ],
+    );
+    let mut app = App::new(
+        CropBuffer::from_text("hello"),
+        PulldownParser::new(),
+        None,
+        1,
+        10,
+    )
+    .expect("app")
+    .with_explorer(tree)
+    .with_explorer_open(true);
+    assert_eq!(app.sidebar_width(), 0, "1-cell terminal: no sidebar");
+    app.handle_event(key(KC::Char('x'))).expect("type");
+    assert_eq!(app.cursor_byte(), 1);
+    app.handle_event(mouse_down(0, 0))
+        .expect("body click at col 0");
+    assert_eq!(app.cursor_byte(), 0, "click placed the body cursor");
+    assert!(app.is_explorer_open());
+    assert!(
+        app.explorer_expansion().is_expanded(&root.join("src")),
+        "sidebar row must not have been toggled by the body click"
+    );
 }

@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 
 use tide_buffer_api::BufferError;
+use tide_history::HistoryError;
 use tide_markdown_api::ParseError;
 
 /// Fuzzy-palette state: the query being typed, the paths it currently
@@ -27,6 +28,18 @@ pub enum AppError {
     /// Buffer operation failed.
     #[error("buffer error: {0}")]
     Buffer(#[from] BufferError),
+    /// History operation failed (edit/undo/redo through `tide_history`).
+    ///
+    /// Mapping choice: `HistoryError` is wrapped whole rather than
+    /// flattened into [`AppError::Buffer`], because history errors are
+    /// not all buffer errors — `HistoryError::OpenTransaction` (undo or
+    /// redo attempted while a transaction is open) has no `BufferError`
+    /// equivalent. The `Buffer` arm of `HistoryError` still displays as
+    /// "buffer error: …" via its own `Display`, so buffer failures read
+    /// the same either way; callers that need the inner buffer error can
+    /// match through this variant.
+    #[error("history error: {0}")]
+    History(#[from] HistoryError),
     /// Markdown parsing failed.
     #[error("parse error: {0}")]
     Parse(#[from] ParseError),

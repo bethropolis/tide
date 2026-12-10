@@ -9,6 +9,7 @@ use tide_layout::LayoutOptions;
 use tide_markdown_api::MarkdownParser;
 use tide_render_model::{OverlayData, PaletteData, RenderModel};
 use tide_text::{grapheme_at_byte, grapheme_to_byte};
+use tide_types::ByteOffset;
 
 use crate::App;
 use crate::types::AppError;
@@ -181,7 +182,7 @@ pub(crate) fn snap_to_grapheme_boundary(text: &str, offset: usize) -> usize {
     if offset == text.len() || text.is_empty() {
         return offset;
     }
-    grapheme_to_byte(text, grapheme_at_byte(text, offset))
+    grapheme_to_byte(text, grapheme_at_byte(text, ByteOffset(offset))).get()
 }
 
 /// Borrowed view state for the drawing adapter.
