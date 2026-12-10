@@ -81,10 +81,9 @@ impl MarkdownParser for PulldownParser {
                             // a quoted paragraph inside a list item stays a
                             // blockquote block.
                             if in_quote {
-                                let level = u8::try_from(
-                                    stack.iter().filter(|f| f.in_blockquote).count() + 1,
-                                )
-                                .unwrap_or(u8::MAX);
+                                let level =
+                                    u8::try_from(stack.iter().filter(|f| f.in_blockquote).count())
+                                        .unwrap_or(u8::MAX);
                                 stack.push(leaf(BlockKind::BlockQuote { level }, range.start));
                             } else if enclosing_container(&stack) {
                                 if let Some(frame) = nearest_leaf(&mut stack)

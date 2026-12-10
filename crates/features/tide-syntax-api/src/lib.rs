@@ -123,7 +123,7 @@ pub trait SyntaxHighlighter: Send + Sync {
     /// Highlights `source` as a single plain span (no spans for empty
     /// source). Utility for [`highlight`](Self::highlight)
     /// implementations' unknown-language fallback.
-    fn highlight_plain(source: &str) -> Vec<HighlightedSpan> {
+    fn highlight_plain(&self, source: &str) -> Vec<HighlightedSpan> {
         if source.is_empty() {
             Vec::new()
         } else {
@@ -181,7 +181,7 @@ mod tests {
 
     impl SyntaxHighlighter for PlainOnly {
         fn highlight(&self, source: &str, _language_hint: Option<&str>) -> Vec<HighlightedSpan> {
-            Self::highlight_plain(source)
+            self.highlight_plain(source)
         }
     }
 

@@ -89,7 +89,7 @@ pub fn blocks_in_range(document: &Document, range: SourceRange) -> Vec<&Block> {
 
 /// Inline spans of `kind` inside `block`, in document order.
 #[must_use]
-pub fn inlines_of_kind<'a>(block: &'a Block, kind: InlineKind) -> Vec<&'a InlineSpan> {
+pub fn inlines_of_kind(block: &Block, kind: InlineKind) -> Vec<&InlineSpan> {
     block
         .inlines
         .iter()

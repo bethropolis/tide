@@ -142,7 +142,7 @@ fn push_line_spans(
             pos -= 1;
         }
         if pos > segment_start {
-            let style = style_for_stack(scope_stack);
+            let style = style_for_stack(scope_stack, &line[segment_start..pos]);
             push_span(
                 spans,
                 SourceRange {
@@ -166,7 +166,7 @@ fn push_line_spans(
         segment_start = pos;
     }
     if segment_start < line.len() {
-        let style = style_for_stack(scope_stack);
+        let style = style_for_stack(scope_stack, &line[segment_start..]);
         push_span(
             spans,
             SourceRange {
@@ -186,11 +186,26 @@ fn push_line_spans(
 /// `//`, `"` delimiters should take the enclosing comment/string
 /// style rather than punctuation. Punctuation is used only when no
 /// outer scope maps to a substantive style.
-fn style_for_stack(stack: &ScopeStack) -> &'static str {
+/// Primitive type names. The bundled Rust grammar scopes these as
+/// `storage.type.rust` — the same scope as `let`/`fn` — so the scope
+/// alone cannot tell a type name from a keyword; the token text can.
+const PRIMITIVE_TYPE_NAMES: &[&str] = &[
+    "bool", "char", "str", "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64",
+    "i128", "isize", "f32", "f64",
+];
+
+fn style_for_stack(stack: &ScopeStack, text: &str) -> &'static str {
     let mut punctuation_seen = false;
     for scope in stack.as_slice().iter().rev() {
         match semantic_style(&scope.build_string()) {
             Some(s) if s == style::PUNCTUATION => punctuation_seen = true,
+            Some(s)
+                if s == style::KEYWORD
+                    && scope.build_string().starts_with("storage")
+                    && PRIMITIVE_TYPE_NAMES.contains(&text) =>
+            {
+                return style::TYPE;
+            }
             Some(s) => return s,
             None => {}
         }

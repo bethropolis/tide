@@ -294,10 +294,24 @@ mod tests {
             .expect("walk desc");
         assert_eq!(asc.len(), desc.len());
         assert!(asc.len() > 1, "fixture needs >1 entry: {asc:?}");
-        let mut reversed: Vec<PathBuf> = asc.iter().map(|e| e.path.clone()).collect();
-        reversed.reverse();
-        let desc_paths: Vec<PathBuf> = desc.iter().map(|e| e.path.clone()).collect();
-        assert_eq!(desc_paths, reversed);
+        // `ignore` sorts siblings within each directory, and a directory
+        // is always visited before its contents, so descending order is
+        // NOT the exact global reverse of ascending (that would put
+        // `src/main.rs` before its parent `src`).
+        let ordered = |entries: &[WalkEntry]| -> Vec<String> {
+            entries
+                .iter()
+                .map(|e| {
+                    e.path
+                        .strip_prefix(&dir.path)
+                        .expect("entry under root")
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                })
+                .collect()
+        };
+        assert_eq!(ordered(&asc), ["keep.txt", "src", "src/main.rs"]);
+        assert_eq!(ordered(&desc), ["src", "src/main.rs", "keep.txt"]);
     }
 
     #[cfg(unix)]

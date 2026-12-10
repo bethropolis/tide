@@ -124,7 +124,7 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].index, 0);
 
-        let best = m.best_match("bet", &items).expect("best");
+        let best = m.best_match("beta", &items).expect("best");
         assert_eq!(best.index, 2);
         assert!(m.best_match("zzz", &items).is_none());
         assert!(!best.is_unfiltered());

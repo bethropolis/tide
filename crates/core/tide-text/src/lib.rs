@@ -87,11 +87,19 @@ pub fn prev_grapheme_boundary(text: &str, byte: usize) -> usize {
 /// index for empty text).
 #[must_use]
 pub fn grapheme_at_byte(text: &str, byte: usize) -> usize {
-    let graphemes = grapheme_count(text);
-    if graphemes == 0 {
-        return 0;
+    // Not `byte_to_grapheme`: that counts graphemes in the snapped
+    // prefix slice, so a byte inside a multi-scalar grapheme (snapped
+    // to a char boundary inside the cluster) would count the partial
+    // cluster as a whole preceding grapheme.
+    let byte = snap_to_char_boundary(text, byte.min(text.len()));
+    let mut index = 0;
+    for (i, (start, _)) in text.grapheme_indices(true).enumerate() {
+        if start > byte {
+            break;
+        }
+        index = i;
     }
-    byte_to_grapheme(text, byte).min(graphemes - 1)
+    index
 }
 
 /// Half-open byte range covering graphemes `[start, end)`.
