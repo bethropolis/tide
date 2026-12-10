@@ -9,11 +9,18 @@ manifest **requests** the capability and the host has **granted** it:
 - `check_command(&manifest, &command)` — additionally enforces a command's
   declared `required_capability`.
 - `grant` / `grant_many` / `revoke` / `revoke_all` / `is_granted` /
-  `granted_capabilities` / `ungranted_requests`.
+  `granted_capabilities` / `ungranted_requests`. Note `granted_capabilities`
+  now returns `Option<&BTreeSet<Capability>>` (borrowed; `None` = no grant
+  entry) instead of an owned set.
 
 `PluginHost` also carries an in-process registry: `register` validates and
-authorizes a plugin's manifest and contributions, and `dispatch_command`
-re-checks the command's required capability at dispatch time (so revocation
-takes effect immediately). No plugin code is executed — there is no runtime,
-loader, or I/O; when one is chosen, every privileged operation must route
-through these checks. See `docs/architecture/plugin-contract.md`.
+authorizes a plugin's manifest and contributions, `plugin_ids()` / `plugin(id)`
+list and look up registrations (formerly `registered_ids` /
+`registered_plugin`), `resolve_command(plugin, command_id)` returns the stored
+contribution while re-checking its required capability at lookup time (so
+revocation takes effect immediately; formerly `dispatch_command` — resolving
+runs no plugin code), and `ensure_subscribed(plugin, event)` replaces
+`check_event_subscription`, with `subscribers(event)` listing subscribers.
+No plugin code is executed — there is no runtime, loader, or I/O; when one is
+chosen, every privileged operation must route through these checks. See
+`docs/architecture/plugin-contract.md`.
