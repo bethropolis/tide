@@ -42,11 +42,94 @@ pub trait FuzzyMatcher: Send + Sync {
     /// callers show an unfiltered list before the user types anything.
     /// Items that do not match are omitted entirely.
     fn search(&self, query: &str, items: &[&str]) -> Vec<FuzzyMatch>;
+
+    /// Like [`search`](Self::search) but returns at most `limit`
+    /// matches (best first). `limit == 0` yields no matches without
+    /// scoring, so callers can short-circuit cheaply.
+    fn search_limited(&self, query: &str, items: &[&str], limit: usize) -> Vec<FuzzyMatch> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut results = self.search(query, items);
+        results.truncate(limit);
+        results
+    }
+
+    /// Searches owned `String` labels without the caller having to
+    /// build a `Vec<&str>` first. Indices refer to `items`.
+    fn search_owned(&self, query: &str, items: &[String]) -> Vec<FuzzyMatch> {
+        let borrowed: Vec<&str> = items.iter().map(String::as_str).collect();
+        self.search(query, &borrowed)
+    }
+
+    /// Returns only the best match, if any item matches.
+    fn best_match(&self, query: &str, items: &[&str]) -> Option<FuzzyMatch> {
+        self.search_limited(query, items, 1).into_iter().next()
+    }
+}
+
+impl FuzzyMatch {
+    /// Creates a match record.
+    #[must_use]
+    pub fn new(index: usize, score: u32, matched_indices: Vec<usize>) -> Self {
+        Self {
+            index,
+            score,
+            matched_indices,
+        }
+    }
+
+    /// Whether this is an empty-query placeholder match (score `0`,
+    /// no matched indices).
+    #[must_use]
+    pub fn is_unfiltered(&self) -> bool {
+        self.score == 0 && self.matched_indices.is_empty()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Stub matcher implementing only the required method, to prove
+    /// the default methods work for any implementor.
+    struct StubMatcher;
+
+    impl FuzzyMatcher for StubMatcher {
+        fn search(&self, query: &str, items: &[&str]) -> Vec<FuzzyMatch> {
+            if query.trim().is_empty() {
+                let _ = items;
+                return Vec::new();
+            }
+            items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| item.contains(query))
+                .map(|(index, _)| FuzzyMatch::new(index, 10, vec![0]))
+                .collect()
+        }
+    }
+
+    #[test]
+    fn default_helpers_limit_owned_and_best() {
+        let m = StubMatcher;
+        let items = ["alpha", "alphabet", "beta"];
+        assert_eq!(m.search_limited("alph", &items, 0).len(), 0);
+        let limited = m.search_limited("alph", &items, 1);
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0].index, 0);
+
+        let owned = vec!["alpha".to_string(), "beta".to_string()];
+        let got = m.search_owned("alph", &owned);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].index, 0);
+
+        let best = m.best_match("bet", &items).expect("best");
+        assert_eq!(best.index, 2);
+        assert!(m.best_match("zzz", &items).is_none());
+        assert!(!best.is_unfiltered());
+        assert!(FuzzyMatch::new(0, 0, Vec::new()).is_unfiltered());
+    }
 
     #[test]
     fn fuzzy_match_fields_are_accessible() {

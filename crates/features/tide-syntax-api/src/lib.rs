@@ -9,6 +9,50 @@
 
 pub use tide_types::SourceRange;
 
+/// Stable semantic style names emitted in [`HighlightedSpan::style`].
+///
+/// The theme layer maps these names to colours; implementations should
+/// use these constants instead of string literals.
+pub mod style {
+    /// Keywords (`fn`, `let`, `pub`, ...).
+    pub const KEYWORD: &str = "keyword";
+    /// String literals, including their delimiters.
+    pub const STRING: &str = "string";
+    /// Comments, including their delimiters.
+    pub const COMMENT: &str = "comment";
+    /// Numeric literals.
+    pub const NUMBER: &str = "number";
+    /// Function/method/macro names.
+    pub const FUNCTION: &str = "function";
+    /// Type/class/struct/trait names and primitive types.
+    pub const TYPE: &str = "type";
+    /// Variable names and parameters.
+    pub const VARIABLE: &str = "variable";
+    /// Operators (`+`, `==`, `->`, ...).
+    pub const OPERATOR: &str = "operator";
+    /// Punctuation (`()`, `{}`, `;`, ...).
+    pub const PUNCTUATION: &str = "punctuation";
+    /// Constants and language literals (`true`, `None`, ...).
+    pub const CONSTANT: &str = "constant";
+    /// Text with no recognised syntax (including unknown languages).
+    pub const PLAIN: &str = "plain";
+
+    /// Every stable style name, in declaration order.
+    pub const ALL: [&str; 11] = [
+        KEYWORD,
+        STRING,
+        COMMENT,
+        NUMBER,
+        FUNCTION,
+        TYPE,
+        VARIABLE,
+        OPERATOR,
+        PUNCTUATION,
+        CONSTANT,
+        PLAIN,
+    ];
+}
+
 /// One run of source text sharing a semantic style.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HighlightedSpan {
@@ -43,6 +87,18 @@ impl HighlightedSpan {
             text: text.into(),
         }
     }
+
+    /// Creates a [`style::PLAIN`] span covering `text` at `range`.
+    #[must_use]
+    pub fn plain(range: SourceRange, text: impl Into<String>) -> Self {
+        Self::new(range, style::PLAIN, text)
+    }
+
+    /// Whether this span uses `style`.
+    #[must_use]
+    pub fn is_style(&self, style: &str) -> bool {
+        self.style == style
+    }
 }
 
 /// Highlights source text into semantic spans.
@@ -63,11 +119,83 @@ pub trait SyntaxHighlighter: Send + Sync {
     /// reproduces `source` exactly, ranges are in ascending order,
     /// and no span is empty. Empty source yields no spans.
     fn highlight(&self, source: &str, language_hint: Option<&str>) -> Vec<HighlightedSpan>;
+
+    /// Highlights `source` as a single plain span (no spans for empty
+    /// source). Utility for [`highlight`](Self::highlight)
+    /// implementations' unknown-language fallback.
+    fn highlight_plain(source: &str) -> Vec<HighlightedSpan> {
+        if source.is_empty() {
+            Vec::new()
+        } else {
+            vec![HighlightedSpan::plain(
+                SourceRange {
+                    start: 0,
+                    end: source.len(),
+                },
+                source.to_string(),
+            )]
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn style_constants_are_the_documented_stable_names() {
+        assert_eq!(
+            style::ALL,
+            [
+                "keyword",
+                "string",
+                "comment",
+                "number",
+                "function",
+                "type",
+                "variable",
+                "operator",
+                "punctuation",
+                "constant",
+                "plain",
+            ]
+        );
+        let mut sorted = style::ALL.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(
+            sorted.len(),
+            style::ALL.len(),
+            "style names must be distinct"
+        );
+    }
+
+    #[test]
+    fn plain_helper_and_is_style() {
+        let span = HighlightedSpan::plain(SourceRange::try_new(0, 2).expect("valid range"), "hi");
+        assert!(span.is_style(style::PLAIN));
+        assert!(!span.is_style(style::KEYWORD));
+    }
+
+    struct PlainOnly;
+
+    impl SyntaxHighlighter for PlainOnly {
+        fn highlight(&self, source: &str, _language_hint: Option<&str>) -> Vec<HighlightedSpan> {
+            Self::highlight_plain(source)
+        }
+    }
+
+    #[test]
+    fn default_highlight_plain_partitions_source() {
+        let h = PlainOnly;
+        assert!(h.highlight("", Some("rs")).is_empty());
+        let spans = h.highlight("héllo", None);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].text, "héllo");
+        // Byte range, not char count ("é" is two bytes).
+        assert_eq!(spans[0].range.end, "héllo".len());
+        assert!(spans[0].is_style("plain"));
+    }
 
     #[test]
     fn span_new_keeps_fields() {
