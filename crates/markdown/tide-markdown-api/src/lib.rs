@@ -18,14 +18,20 @@ pub use query::{
 pub use tide_document::{
     Block, BlockKind, Document, InlineKind, InlineSpan, TableAlign, TableCellInfo, TaskState,
 };
-pub use tide_types::{Revision, SourceRange};
+pub use tide_types::{ByteOffset, GraphemeIndex, Revision, SourceRange};
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn block(kind: BlockKind, start: usize, end: usize) -> Block {
-        Block::new(kind, SourceRange { start, end })
+        Block::new(
+            kind,
+            SourceRange {
+                start: ByteOffset(start),
+                end: ByteOffset(end),
+            },
+        )
     }
 
     #[test]
@@ -55,13 +61,19 @@ mod tests {
         doc.blocks.push(block(BlockKind::Paragraph, 0, 10));
         doc.blocks.push(block(BlockKind::Paragraph, 20, 30));
 
-        let range = SourceRange { start: 5, end: 20 };
+        let range = SourceRange {
+            start: ByteOffset(5),
+            end: ByteOffset(20),
+        };
         let found = blocks_in_range(&doc, range);
         // First overlaps; second starts exactly at range.end and is excluded.
         assert_eq!(found.len(), 1);
-        assert_eq!(found[0].source.start, 0);
+        assert_eq!(found[0].source.start, ByteOffset(0));
 
-        let empty = SourceRange { start: 25, end: 25 };
+        let empty = SourceRange {
+            start: ByteOffset(25),
+            end: ByteOffset(25),
+        };
         assert_eq!(blocks_in_range(&doc, empty).len(), 1);
     }
 
@@ -71,7 +83,10 @@ mod tests {
         span_block.inlines = vec![
             InlineSpan {
                 kind: InlineKind::Strong,
-                source: SourceRange { start: 0, end: 5 },
+                source: SourceRange {
+                    start: ByteOffset(0),
+                    end: ByteOffset(5),
+                },
                 text: "a".to_owned(),
                 destination: None,
                 title: None,
@@ -79,7 +94,10 @@ mod tests {
             },
             InlineSpan {
                 kind: InlineKind::Code,
-                source: SourceRange { start: 6, end: 9 },
+                source: SourceRange {
+                    start: ByteOffset(6),
+                    end: ByteOffset(9),
+                },
                 text: "b".to_owned(),
                 destination: None,
                 title: None,
@@ -87,7 +105,10 @@ mod tests {
             },
             InlineSpan {
                 kind: InlineKind::Strong,
-                source: SourceRange { start: 10, end: 15 },
+                source: SourceRange {
+                    start: ByteOffset(10),
+                    end: ByteOffset(15),
+                },
                 text: "c".to_owned(),
                 destination: None,
                 title: None,
@@ -101,7 +122,10 @@ mod tests {
     fn span(kind: InlineKind, destination: Option<&str>) -> InlineSpan {
         InlineSpan {
             kind,
-            source: SourceRange { start: 0, end: 1 },
+            source: SourceRange {
+                start: ByteOffset(0),
+                end: ByteOffset(1),
+            },
             text: "x".to_owned(),
             destination: destination.map(ToOwned::to_owned),
             title: None,
@@ -140,8 +164,8 @@ mod tests {
             0,
             5,
         );
-        task_b.task = Some(TaskState::Checked);
-        task_b.list_depth = 1;
+        assert!(task_b.set_task(Some(TaskState::Checked)));
+        assert!(task_b.set_list_depth(1));
         doc.blocks.push(task_b);
         doc.blocks.push(block(BlockKind::Paragraph, 6, 9));
         for (header, align, column) in [
@@ -151,11 +175,11 @@ mod tests {
             (false, TableAlign::Right, 1),
         ] {
             let mut cell = block(BlockKind::TableCell, 10, 12);
-            cell.table_cell = Some(TableCellInfo {
+            assert!(cell.set_table_cell(Some(TableCellInfo {
                 header,
                 align,
                 column,
-            });
+            })));
             doc.blocks.push(cell);
         }
         doc.blocks.push(block(BlockKind::Paragraph, 20, 23));
@@ -390,8 +414,17 @@ mod tests {
     #[test]
     fn blocks_in_range_empty_doc_gap_and_boundary_points() {
         let empty = Document::new(Revision::INITIAL);
-        assert!(blocks_in_range(&empty, SourceRange { start: 0, end: 10 }).is_empty());
-        assert!(blocks_in_range(&empty, SourceRange::point(0)).is_empty());
+        assert!(
+            blocks_in_range(
+                &empty,
+                SourceRange {
+                    start: ByteOffset(0),
+                    end: ByteOffset(10),
+                }
+            )
+            .is_empty()
+        );
+        assert!(blocks_in_range(&empty, SourceRange::point(ByteOffset(0))).is_empty());
         assert!(tasks(&empty).is_empty());
         assert!(table_rows(&empty).is_empty());
 
@@ -400,22 +433,52 @@ mod tests {
         doc.blocks.push(block(BlockKind::Paragraph, 20, 30));
 
         // A range covering only the gap between blocks matches neither.
-        assert!(blocks_in_range(&doc, SourceRange { start: 10, end: 20 }).is_empty());
-        assert!(blocks_in_range(&doc, SourceRange { start: 12, end: 18 }).is_empty());
+        assert!(
+            blocks_in_range(
+                &doc,
+                SourceRange {
+                    start: ByteOffset(10),
+                    end: ByteOffset(20),
+                }
+            )
+            .is_empty()
+        );
+        assert!(
+            blocks_in_range(
+                &doc,
+                SourceRange {
+                    start: ByteOffset(12),
+                    end: ByteOffset(18),
+                }
+            )
+            .is_empty()
+        );
         // Empty ranges at block boundaries strictly contain nothing:
         // point 0 is the first block's start, point 10/20 are ends/starts.
-        assert!(blocks_in_range(&doc, SourceRange::point(0)).is_empty());
-        assert!(blocks_in_range(&doc, SourceRange::point(10)).is_empty());
-        assert!(blocks_in_range(&doc, SourceRange::point(20)).is_empty());
+        assert!(blocks_in_range(&doc, SourceRange::point(ByteOffset(0))).is_empty());
+        assert!(blocks_in_range(&doc, SourceRange::point(ByteOffset(10))).is_empty());
+        assert!(blocks_in_range(&doc, SourceRange::point(ByteOffset(20))).is_empty());
         // Points strictly inside a block match exactly that block.
-        let inside = blocks_in_range(&doc, SourceRange::point(5));
+        let inside = blocks_in_range(&doc, SourceRange::point(ByteOffset(5)));
         assert_eq!(inside.len(), 1);
-        assert_eq!(inside[0].source, SourceRange { start: 0, end: 10 });
+        assert_eq!(
+            inside[0].source,
+            SourceRange {
+                start: ByteOffset(0),
+                end: ByteOffset(10),
+            }
+        );
         // A range spanning both blocks returns them in document order.
-        let both = blocks_in_range(&doc, SourceRange { start: 0, end: 30 });
+        let both = blocks_in_range(
+            &doc,
+            SourceRange {
+                start: ByteOffset(0),
+                end: ByteOffset(30),
+            },
+        );
         assert_eq!(both.len(), 2);
-        assert_eq!(both[0].source.start, 0);
-        assert_eq!(both[1].source.start, 20);
+        assert_eq!(both[0].source.start, ByteOffset(0));
+        assert_eq!(both[1].source.start, ByteOffset(20));
     }
 
     #[test]

@@ -7,7 +7,7 @@ use tide_document::BlockKind;
 use tide_render_model::Span;
 use tide_syntax_api::HighlightedSpan;
 use tide_text::char_display_width;
-use tide_types::SourceRange;
+use tide_types::{ByteOffset, SourceRange};
 use unicode_segmentation::UnicodeSegmentation;
 
 /// Style name for a block kind in rendered (syntax-hidden) mode.
@@ -33,7 +33,7 @@ pub(crate) struct StyledGrapheme {
 /// Style of the highlighted span covering byte offset `offset` in
 /// `block.text`, if any span covers it. Spans are in ascending order
 /// and partition the text, so binary search applies.
-pub(crate) fn syntax_style_at(spans: &[HighlightedSpan], offset: usize) -> Option<&str> {
+pub(crate) fn syntax_style_at(spans: &[HighlightedSpan], offset: ByteOffset) -> Option<&str> {
     let idx = spans.partition_point(|span| span.range.end <= offset);
     spans
         .get(idx)
@@ -94,7 +94,7 @@ pub(crate) fn expand_tabs(
         let source = grapheme_sources
             .get(i)
             .copied()
-            .unwrap_or(SourceRange::point(0));
+            .unwrap_or(SourceRange::point(ByteOffset::ZERO));
         if grapheme == "\t" {
             for _ in 0..tab_width.max(1) {
                 out.push(' ');
@@ -116,7 +116,7 @@ pub(crate) fn make_span(text: String, style: &str, grapheme_sources: Vec<SourceR
     }
 }
 
-pub(crate) fn point_span(text: &str, style: &str, at: usize) -> Span {
+pub(crate) fn point_span(text: &str, style: &str, at: ByteOffset) -> Span {
     let count = text.graphemes(true).count();
     make_span(text.to_owned(), style, vec![SourceRange::point(at); count])
 }

@@ -109,7 +109,7 @@ mod tests {
             Some(wide_start)
         );
         let range = source_range_at(&m, pos).expect("wide range");
-        assert_eq!(&source[range.start..range.end], "\u{4e16}");
+        assert_eq!(&source[range.to_std_range()], "\u{4e16}");
         // Past-the-end columns have no grapheme range.
         assert_eq!(
             source_range_at(
@@ -243,14 +243,23 @@ mod tests {
                 text: "ab".to_owned(),
                 style: "text".to_owned(),
                 grapheme_sources: vec![
-                    SourceRange { start: 0, end: 1 },
-                    SourceRange { start: 1, end: 2 },
+                    SourceRange {
+                        start: tide_types::ByteOffset(0),
+                        end: tide_types::ByteOffset(1),
+                    },
+                    SourceRange {
+                        start: tide_types::ByteOffset(1),
+                        end: tide_types::ByteOffset(2),
+                    },
                 ],
             },
             Span {
                 text: "  ".to_owned(),
                 style: "text".to_owned(),
-                grapheme_sources: vec![SourceRange::point(2), SourceRange::point(2)],
+                grapheme_sources: vec![
+                    SourceRange::point(tide_types::ByteOffset(2)),
+                    SourceRange::point(tide_types::ByteOffset(2)),
+                ],
             },
         ])];
 
@@ -265,7 +274,7 @@ mod tests {
         );
         assert_eq!(
             source_range_at(&model, CellPosition { line: 0, column: 3 }),
-            Some(SourceRange::point(2))
+            Some(SourceRange::point(tide_types::ByteOffset(2)))
         );
         // The point byte resolves to the first padding cell (the
         // zero-length special case in position_of_source), not to the
@@ -402,7 +411,10 @@ mod tests {
             Span {
                 text: "b".to_owned(),
                 style: "text".to_owned(),
-                grapheme_sources: vec![SourceRange { start: 5, end: 6 }],
+                grapheme_sources: vec![SourceRange {
+                    start: tide_types::ByteOffset(5),
+                    end: tide_types::ByteOffset(6),
+                }],
             },
         ])];
         assert_eq!(
@@ -419,7 +431,10 @@ mod tests {
         );
         assert_eq!(
             source_range_at(&model, CellPosition { line: 0, column: 1 }),
-            Some(SourceRange { start: 5, end: 6 })
+            Some(SourceRange {
+                start: tide_types::ByteOffset(5),
+                end: tide_types::ByteOffset(6),
+            })
         );
     }
 
@@ -435,8 +450,14 @@ mod tests {
             text: "\u{301}a".to_owned(),
             style: "text".to_owned(),
             grapheme_sources: vec![
-                SourceRange { start: 0, end: 2 },
-                SourceRange { start: 2, end: 3 },
+                SourceRange {
+                    start: tide_types::ByteOffset(0),
+                    end: tide_types::ByteOffset(2),
+                },
+                SourceRange {
+                    start: tide_types::ByteOffset(2),
+                    end: tide_types::ByteOffset(3),
+                },
             ],
         }])];
         assert_eq!(

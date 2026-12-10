@@ -24,7 +24,7 @@ pub use cache::{CacheStats, DEFAULT_LAYOUT_CACHE_CAPACITY, LayoutCache};
 use tide_document::{Block, BlockKind, Document};
 use tide_render_model::{Line, RenderModel, Span};
 use tide_syntax_api::SyntaxHighlighter;
-use tide_types::SourceRange;
+use tide_types::{ByteOffset, SourceRange};
 use unicode_segmentation::UnicodeSegmentation;
 
 use rendered::rendered_lines;
@@ -62,8 +62,9 @@ impl LayoutOptions {
 
 /// Lays out `document` (parsed from `source` at its revision) for `opts`.
 ///
-/// `cursor` is the current source byte offset of the cursor, used for
-/// contextual source reveal. `source` must be the buffer text the document
+/// `cursor` is the current source byte offset of the cursor (raw
+/// `usize` at this public boundary; converted to `ByteOffset` internally),
+/// used for contextual source reveal. `source` must be the buffer text the document
 /// was parsed from; ranges are clamped defensively if it is not.
 #[must_use]
 pub fn layout(
@@ -98,6 +99,8 @@ pub fn layout_with_syntax(
     opts: LayoutOptions,
     highlighter: Option<&dyn tide_syntax_api::SyntaxHighlighter>,
 ) -> RenderModel {
+    // Public cursor stays a raw byte offset (see README); typed from here in.
+    let cursor = cursor.map(ByteOffset);
     let width = opts.width.max(1);
     let mut model = RenderModel::new(document.revision, width);
     let table_widths = table_column_widths(document);
@@ -119,7 +122,7 @@ pub fn layout_with_syntax(
 fn block_lines(
     block: &Block,
     source: &str,
-    cursor: Option<usize>,
+    cursor: Option<ByteOffset>,
     opts: LayoutOptions,
     highlighter: Option<&dyn SyntaxHighlighter>,
     table_column_width: Option<usize>,
@@ -218,13 +221,11 @@ mod tests {
 
     fn byte_ranges(start: usize, text: &str) -> Vec<SourceRange> {
         let mut ranges = Vec::new();
-        let mut offset = start;
+        let mut offset = ByteOffset(start);
         for grapheme in text.graphemes(true) {
-            ranges.push(SourceRange {
-                start: offset,
-                end: offset + grapheme.len(),
-            });
-            offset += grapheme.len();
+            let end = offset.saturating_add(grapheme.len());
+            ranges.push(SourceRange { start: offset, end });
+            offset = end;
         }
         ranges
     }
@@ -272,8 +273,8 @@ mod tests {
         let source = "Hello brave world";
         let start = source.find("brave").expect("brave offset");
         let selection = SourceRange {
-            start,
-            end: start + "brave".len(),
+            start: ByteOffset(start),
+            end: ByteOffset(start + "brave".len()),
         };
         let model = lay_with(source, None, 40, Some(selection), None);
 
@@ -304,8 +305,8 @@ mod tests {
         let source = "Hello **brave** world";
         let start = source.find("brave").expect("brave offset");
         let selection = SourceRange {
-            start,
-            end: start + "brave".len(),
+            start: ByteOffset(start),
+            end: ByteOffset(start + "brave".len()),
         };
         // Cursor inside the bold span reveals the raw source line.
         let model = lay_with(source, Some(start + 1), 40, Some(selection), None);
@@ -400,8 +401,8 @@ mod tests {
         let highlighter = tide_syntax_syntect::SyntectHighlighter::new();
         let start = CODE_SOURCE.find("fn main").expect("fn offset");
         let selection = SourceRange {
-            start,
-            end: start + 2,
+            start: ByteOffset(start),
+            end: ByteOffset(start + 2),
         };
         let model = lay_with(CODE_SOURCE, None, 40, Some(selection), Some(&highlighter));
 
@@ -428,8 +429,8 @@ mod tests {
         assert_eq!(
             first_source,
             SourceRange {
-                start: second_start,
-                end: second_start + 1,
+                start: ByteOffset(second_start),
+                end: ByteOffset(second_start + 1),
             },
             "second visual line must not drift by the CR byte"
         );
@@ -505,8 +506,8 @@ mod tests {
         let base = LayoutOptions::new(40);
         let brave = source.find("brave").expect("brave offset");
         let selection = SourceRange {
-            start: brave,
-            end: brave + "brave".len(),
+            start: ByteOffset(brave),
+            end: ByteOffset(brave + "brave".len()),
         };
         let highlighter = tide_syntax_syntect::SyntectHighlighter::new();
         let mut cache = LayoutCache::new();
@@ -689,8 +690,8 @@ mod tests {
         assert_eq!(
             span.source,
             SourceRange {
-                start: ref_start,
-                end: ref_start + "[^n]".len(),
+                start: ByteOffset(ref_start),
+                end: ByteOffset(ref_start + "[^n]".len()),
             }
         );
         let definition = doc
@@ -711,8 +712,8 @@ mod tests {
         assert_eq!(
             footnotes[0].grapheme_sources,
             vec![SourceRange {
-                start: ref_start,
-                end: ref_start + "[^n]".len(),
+                start: ByteOffset(ref_start),
+                end: ByteOffset(ref_start + "[^n]".len()),
             }]
         );
     }
@@ -739,9 +740,9 @@ mod tests {
         assert_eq!(checked[0].grapheme_sources.len(), 4);
         // Marker graphemes keep their per-grapheme checkbox sources.
         let x_range = checked[0].grapheme_sources[1];
-        assert_eq!(&source[x_range.start..x_range.end], "x");
+        assert_eq!(&source[x_range.to_std_range()], "x");
         let bracket_range = checked[0].grapheme_sources[0];
-        assert_eq!(&source[bracket_range.start..bracket_range.end], "[");
+        assert_eq!(&source[bracket_range.to_std_range()], "[");
 
         let unchecked = spans_with_style(&model, "task_unchecked");
         assert_eq!(unchecked.len(), 1, "model: {model:?}");
@@ -878,8 +879,8 @@ mod tests {
         let source = "```\n\tlet x;\n```";
         let tab_at = source.find('\t').expect("tab offset");
         let tab_range = SourceRange {
-            start: tab_at,
-            end: tab_at + 1,
+            start: ByteOffset(tab_at),
+            end: ByteOffset(tab_at + 1),
         };
 
         // Rendered code lines (no cursor): tabs expand to tab_width
@@ -903,8 +904,8 @@ mod tests {
             assert_eq!(
                 line.spans[0].grapheme_sources[tab_width],
                 SourceRange {
-                    start: let_at,
-                    end: let_at + 1
+                    start: ByteOffset(let_at),
+                    end: ByteOffset(let_at + 1)
                 }
             );
         }
@@ -998,8 +999,8 @@ mod tests {
         // Selecting only the first grapheme of the keyword span splits
         // it: "f" is selection-styled, the remaining "n" keeps keyword.
         let selection = SourceRange {
-            start,
-            end: start + 1,
+            start: ByteOffset(start),
+            end: ByteOffset(start + 1),
         };
         let model = lay_with(CODE_SOURCE, None, 40, Some(selection), Some(&highlighter));
         let selected = spans_with_style(&model, "selection");
@@ -1016,8 +1017,8 @@ mod tests {
         // Selecting across several syntax spans yields selection text
         // covering exactly the selected bytes, with exact sources.
         let selection = SourceRange {
-            start,
-            end: start + "fn main".len(),
+            start: ByteOffset(start),
+            end: ByteOffset(start + "fn main".len()),
         };
         let model = lay_with(CODE_SOURCE, None, 40, Some(selection), Some(&highlighter));
         let selected_text: String = spans_with_style(&model, "selection")
@@ -1040,7 +1041,7 @@ mod tests {
             CODE_SOURCE,
             None,
             40,
-            Some(SourceRange::point(start + 1)),
+            Some(SourceRange::point(ByteOffset(start + 1))),
             Some(&highlighter),
         );
         let without = lay_with(CODE_SOURCE, None, 40, None, Some(&highlighter));
@@ -1068,8 +1069,8 @@ mod tests {
         assert_eq!(
             code_line.spans[0].grapheme_sources[0],
             SourceRange {
-                start: let_start,
-                end: let_start + 1
+                start: ByteOffset(let_start),
+                end: ByteOffset(let_start + 1)
             },
             "code offsets must not drift by the CR byte in revealed mode"
         );
@@ -1084,8 +1085,8 @@ mod tests {
         assert_eq!(
             fence_line.spans[0].grapheme_sources[0],
             SourceRange {
-                start: closing,
-                end: closing + 1
+                start: ByteOffset(closing),
+                end: ByteOffset(closing + 1)
             }
         );
     }

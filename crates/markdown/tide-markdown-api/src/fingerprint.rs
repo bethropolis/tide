@@ -117,7 +117,7 @@ pub fn document_fingerprint(document: &Document) -> u64 {
 mod tests {
     use super::*;
     use tide_document::{Block, BlockKind};
-    use tide_types::SourceRange;
+    use tide_types::{ByteOffset, SourceRange};
 
     #[test]
     fn source_fingerprint_covers_revision_hash_and_len() {
@@ -135,12 +135,18 @@ mod tests {
             let mut doc = Document::new(Revision::INITIAL);
             doc.blocks.push(Block::new(
                 BlockKind::Paragraph,
-                SourceRange { start: 0, end: 3 },
+                SourceRange {
+                    start: ByteOffset(0),
+                    end: ByteOffset(3),
+                },
             ));
             doc.blocks[0].text = "abc".to_owned();
             doc.blocks[0].inlines.push(tide_document::InlineSpan {
                 kind: tide_document::InlineKind::Link,
-                source: SourceRange { start: 0, end: 3 },
+                source: SourceRange {
+                    start: ByteOffset(0),
+                    end: ByteOffset(3),
+                },
                 text: "abc".to_owned(),
                 destination: dest.map(ToOwned::to_owned),
                 title: None,

@@ -7,7 +7,7 @@
 use tide_document::Block;
 use tide_render_model::Line;
 use tide_syntax_api::HighlightedSpan;
-use tide_types::SourceRange;
+use tide_types::{ByteOffset, SourceRange};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::spans::{StyledGrapheme, expand_tabs, make_span, spans_from_styled, syntax_style_at};
@@ -33,8 +33,8 @@ fn ceil_boundary(source: &str, mut offset: usize) -> usize {
 /// `(source offset, line text without `\n`/trailing `\r`)` per source
 /// line of `block`, with exact CRLF-safe offsets.
 fn source_line_chunks<'a>(block: &Block, source: &'a str) -> Vec<(usize, &'a str)> {
-    let start = floor_boundary(source, block.source.start);
-    let end = ceil_boundary(source, block.source.end);
+    let start = floor_boundary(source, block.source.start.get());
+    let end = ceil_boundary(source, block.source.end.get());
     let slice = &source[start..end];
     let mut chunks = Vec::new();
     let mut offset = start;
@@ -58,13 +58,11 @@ pub(crate) fn source_lines(
     let mut lines = Vec::new();
     for (offset, chunk) in source_line_chunks(block, source) {
         let mut sources = Vec::new();
-        let mut cursor = offset;
+        let mut cursor = ByteOffset(offset);
         for grapheme in chunk.graphemes(true) {
-            sources.push(SourceRange {
-                start: cursor,
-                end: cursor + grapheme.len(),
-            });
-            cursor += grapheme.len();
+            let end = cursor.saturating_add(grapheme.len());
+            sources.push(SourceRange { start: cursor, end });
+            cursor = end;
         }
         let (text, sources) = expand_tabs(chunk, &sources, tab_width);
         lines.push(Line::with_spans(vec![make_span(text, style, sources)]));
@@ -89,13 +87,14 @@ pub(crate) fn revealed_code_lines(
     syntax: &[HighlightedSpan],
     tab_width: usize,
 ) -> Vec<Line> {
-    let mut source_to_text: Vec<(usize, usize)> = Vec::with_capacity(block.grapheme_sources.len());
-    let mut text_offset = 0usize;
+    let mut source_to_text: Vec<(ByteOffset, ByteOffset)> =
+        Vec::with_capacity(block.grapheme_sources.len());
+    let mut text_offset = ByteOffset::ZERO;
     for (i, grapheme) in block.text.graphemes(true).enumerate() {
         if let Some(src) = block.grapheme_sources.get(i) {
             source_to_text.push((src.start, text_offset));
         }
-        text_offset += grapheme.len();
+        text_offset = text_offset.saturating_add(grapheme.len());
     }
     // Defensive: `grapheme_sources` are in document order for code
     // blocks; sorting keeps the binary search valid regardless.
@@ -104,12 +103,10 @@ pub(crate) fn revealed_code_lines(
     let mut lines = Vec::new();
     for (offset, chunk) in source_line_chunks(block, source) {
         let mut entries: Vec<StyledGrapheme> = Vec::new();
-        let mut cursor = offset;
+        let mut cursor = ByteOffset(offset);
         for grapheme in chunk.graphemes(true) {
-            let source_range = SourceRange {
-                start: cursor,
-                end: cursor + grapheme.len(),
-            };
+            let end = cursor.saturating_add(grapheme.len());
+            let source_range = SourceRange { start: cursor, end };
             let style = source_to_text
                 .binary_search_by_key(&cursor, |(src_start, _)| *src_start)
                 .ok()
@@ -120,7 +117,7 @@ pub(crate) fn revealed_code_lines(
                 style: style.to_owned(),
                 source: source_range,
             });
-            cursor += grapheme.len();
+            cursor = end;
         }
         lines.push(Line::with_spans(spans_from_styled(
             entries, tab_width, "source",
@@ -145,10 +142,10 @@ pub(crate) fn code_lines(
     let fallback = if syntax.is_some() { "plain" } else { "code" };
     let mut lines: Vec<Line> = Vec::new();
     let mut current: Vec<StyledGrapheme> = Vec::new();
-    let mut byte_offset = 0usize;
+    let mut byte_offset = ByteOffset::ZERO;
     for (i, grapheme) in block.text.graphemes(true).enumerate() {
         let offset = byte_offset;
-        byte_offset += grapheme.len();
+        byte_offset = byte_offset.saturating_add(grapheme.len());
         if grapheme == "\n" || grapheme == "\r\n" || grapheme == "\r" {
             lines.push(Line::with_spans(spans_from_styled(
                 std::mem::take(&mut current),
@@ -168,7 +165,7 @@ pub(crate) fn code_lines(
                 .grapheme_sources
                 .get(i)
                 .copied()
-                .unwrap_or(SourceRange::point(0)),
+                .unwrap_or(SourceRange::point(ByteOffset::ZERO)),
         });
     }
     if !current.is_empty() || lines.is_empty() {
@@ -190,13 +187,22 @@ mod tests {
         // `é` occupies bytes 3..5 of "café"; a block range starting at
         // byte 4 (mid-character) must not panic slicing.
         let source = "café";
-        let mut block = Block::new(BlockKind::Paragraph, SourceRange { start: 4, end: 5 });
+        let mut block = Block::new(
+            BlockKind::Paragraph,
+            SourceRange {
+                start: ByteOffset(4),
+                end: ByteOffset(5),
+            },
+        );
         block.text = "é".to_owned();
         let chunks = source_line_chunks(&block, source);
         assert_eq!(chunks, vec![(3, "é")]);
         assert_eq!(chunks[0].0 + chunks[0].1.len(), 5);
         // Out-of-range ends clamp to the source length.
-        block.source = SourceRange { start: 0, end: 999 };
+        block.source = SourceRange {
+            start: ByteOffset(0),
+            end: ByteOffset(999),
+        };
         assert_eq!(source_line_chunks(&block, source), vec![(0, "café")]);
         // A zero-width grapheme has no cells; widths stay in cells.
         assert_eq!(grapheme_width("\u{301}"), 0);

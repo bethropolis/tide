@@ -10,7 +10,7 @@ use tide_document::Document;
 use tide_markdown_api::{SourceFingerprint, document_fingerprint};
 use tide_render_model::RenderModel;
 use tide_syntax_api::SyntaxHighlighter;
-use tide_types::SourceRange;
+use tide_types::{ByteOffset, SourceRange};
 
 use crate::{LayoutOptions, layout_with_syntax};
 
@@ -35,7 +35,7 @@ pub struct CacheStats {
 struct LayoutCacheKey {
     source: SourceFingerprint,
     document_fingerprint: u64,
-    cursor: Option<usize>,
+    cursor: Option<ByteOffset>,
     /// Width normalized with `max(1)`, matching layout's own clamping.
     width: usize,
     /// Tab width normalized with `max(1)`, matching layout's expansion.
@@ -149,7 +149,7 @@ impl LayoutCache {
         let key = LayoutCacheKey {
             source: SourceFingerprint::new(source, document.revision),
             document_fingerprint: document_fingerprint(document),
-            cursor,
+            cursor: cursor.map(ByteOffset),
             width: opts.width.max(1),
             tab_width: opts.tab_width.max(1),
             selection: opts.selection,

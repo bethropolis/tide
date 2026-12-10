@@ -2,12 +2,12 @@
 //! context frames, and the inline spans open inside a leaf.
 
 use tide_document::{BlockKind, InlineKind, InlineSpan, TableCellInfo, TaskState};
-use tide_markdown_api::SourceRange;
+use tide_markdown_api::{ByteOffset, SourceRange};
 
 /// One open inline span on a leaf frame's inline stack.
 pub(crate) struct OpenInline {
     pub(crate) kind: InlineKind,
-    pub(crate) start: usize,
+    pub(crate) start: ByteOffset,
     pub(crate) text: String,
     pub(crate) destination: Option<String>,
     pub(crate) title: Option<String>,
@@ -21,7 +21,7 @@ pub(crate) struct Frame {
     /// context to their children.
     pub(crate) leaf_kind: Option<BlockKind>,
     /// Start byte of the tag's source range.
-    pub(crate) start: usize,
+    pub(crate) start: ByteOffset,
     /// Whether this frame is a blockquote ancestor (for `>` gutter).
     pub(crate) in_blockquote: bool,
     pub(crate) text: String,
@@ -40,7 +40,7 @@ pub(crate) struct Frame {
 }
 
 impl Frame {
-    fn new(leaf_kind: Option<BlockKind>, start: usize) -> Self {
+    fn new(leaf_kind: Option<BlockKind>, start: ByteOffset) -> Self {
         Self {
             leaf_kind,
             start,
@@ -57,17 +57,17 @@ impl Frame {
     }
 
     /// A frame that will become a leaf block of `kind`.
-    pub(crate) fn leaf(kind: BlockKind, start: usize) -> Self {
+    pub(crate) fn leaf(kind: BlockKind, start: ByteOffset) -> Self {
         Self::new(Some(kind), start)
     }
 
     /// A purely structural frame (context only, emits no block).
-    pub(crate) fn structural(start: usize) -> Self {
+    pub(crate) fn structural(start: ByteOffset) -> Self {
         Self::new(None, start)
     }
 
     /// A blockquote context frame.
-    pub(crate) fn blockquote(start: usize) -> Self {
+    pub(crate) fn blockquote(start: ByteOffset) -> Self {
         Self {
             in_blockquote: true,
             ..Self::new(None, start)
