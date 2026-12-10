@@ -101,7 +101,6 @@ tide_clipboard_arboard = { package = "tide-clipboard-arboard", path = "crates/pl
 tide_config_model = { package = "tide-config-model", path = "crates/extensibility/tide-config-model" }
 tide_config_toml = { package = "tide-config-toml", path = "crates/extensibility/tide-config-toml" }
 tide_plugin_api = { package = "tide-plugin-api", path = "crates/extensibility/tide-plugin-api" }
-tide_plugin_host = { package = "tide-plugin-host", path = "crates/extensibility/tide-plugin-host" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

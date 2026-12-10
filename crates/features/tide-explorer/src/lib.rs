@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 use tide_vfs_api::DirEntry;
-use tide_walker_api::{FileKind, WalkEntry};
+use tide_walker_api::WalkEntry;
 
 /// One node of an [`ExplorerTree`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -484,6 +484,8 @@ fn sort_nodes(nodes: &mut Vec<ExplorerNode>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use tide_walker_api::FileKind;
 
     fn p(s: &str) -> PathBuf {
         PathBuf::from(s)
