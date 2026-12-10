@@ -25,6 +25,25 @@ pub struct WorkspaceSnapshot {
     pub roots: Vec<PathBuf>,
 }
 
+impl WorkspaceSnapshot {
+    /// Returns a copy of this snapshot with roots failing `exists`
+    /// removed, plus the number of roots pruned.
+    ///
+    /// The snapshot is first de-duplicated exactly as
+    /// [`Workspace::restore`] de-duplicates it, then pruned with the
+    /// same rules as [`Workspace::prune_missing`]. Snapshots produced
+    /// by [`Workspace::snapshot`] are already de-duplicated, so for
+    /// them this is purely the filtering step. The returned count is
+    /// the number of de-duplicated roots removed by the filtering
+    /// step. `self` is unchanged.
+    #[must_use]
+    pub fn pruned(&self, exists: impl Fn(&Path) -> bool) -> (Self, usize) {
+        let mut workspace = Workspace::restore(self.clone());
+        let pruned = workspace.prune_missing(exists);
+        (workspace.snapshot(), pruned)
+    }
+}
+
 /// A multi-root workspace: an ordered set of root paths.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Workspace {
@@ -97,6 +116,21 @@ impl Workspace {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.roots.is_empty()
+    }
+
+    /// Removes every root for which `exists` returns `false`
+    /// (e.g. a directory that no longer exists on disk) and returns
+    /// the number of roots pruned.
+    ///
+    /// Remaining roots keep their relative order, so the primary
+    /// root becomes the first surviving root (or none, if all were
+    /// pruned). Pruning when every root exists is a no-op returning
+    /// `0`. This method does no filesystem access itself — the
+    /// predicate (typically `|p| p.exists()`) stays the caller's.
+    pub fn prune_missing(&mut self, exists: impl Fn(&Path) -> bool) -> usize {
+        let before = self.roots.len();
+        self.roots.retain(|root| exists(root));
+        before - self.roots.len()
     }
 
     /// Removes all roots.
@@ -306,6 +340,52 @@ mod tests {
         assert_eq!(ws.roots()[0], PathBuf::from("/new"));
         assert_eq!(ws.len(), 4);
         assert_eq!(ws.index_of(Path::new("/missing")), None);
+    }
+
+    #[test]
+    fn prune_missing_removes_missing_roots_in_order() {
+        let mut ws = Workspace::with_roots(["/a", "/b", "/c"]);
+
+        assert_eq!(ws.prune_missing(|p| p != Path::new("/b")), 1);
+        assert_eq!(
+            ws.roots(),
+            [PathBuf::from("/a"), PathBuf::from("/c")].as_slice()
+        );
+        assert_eq!(ws.primary_root(), Some(Path::new("/a")));
+
+        // Pruning the primary root promotes the first survivor.
+        assert_eq!(ws.prune_missing(|p| p != Path::new("/a")), 1);
+        assert_eq!(ws.primary_root(), Some(Path::new("/c")));
+    }
+
+    #[test]
+    fn prune_missing_noop_when_all_exist_and_all_pruned() {
+        let mut ws = Workspace::with_roots(["/a", "/b"]);
+        let before = ws.clone();
+        assert_eq!(ws.prune_missing(|_| true), 0);
+        assert_eq!(ws, before);
+
+        assert_eq!(ws.prune_missing(|_| false), 2);
+        assert!(ws.is_empty());
+        assert_eq!(ws.primary_root(), None);
+        assert_eq!(Workspace::restore(ws.snapshot()), ws);
+    }
+
+    #[test]
+    fn snapshot_pruned_matches_live_prune_and_round_trips() {
+        let ws = Workspace::with_roots(["/a", "/b", "/c"]);
+        let snapshot = ws.snapshot();
+
+        let (pruned, count) = snapshot.pruned(|p| p != Path::new("/b"));
+
+        assert_eq!(count, 1);
+        assert_eq!(pruned.roots, [PathBuf::from("/a"), PathBuf::from("/c")]);
+        assert_eq!(snapshot.roots.len(), 3, "pruned is pure");
+
+        let mut live = ws;
+        assert_eq!(live.prune_missing(|p| p != Path::new("/b")), count);
+        assert_eq!(live.snapshot(), pruned);
+        assert_eq!(Workspace::restore(pruned), live);
     }
 
     #[test]

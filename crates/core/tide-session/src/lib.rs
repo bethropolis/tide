@@ -89,6 +89,31 @@ pub struct SessionSnapshot {
     pub views: Vec<DocumentViewState>,
 }
 
+impl SessionSnapshot {
+    /// Returns a copy of this snapshot with paths failing `exists`
+    /// removed, plus the number of open paths pruned.
+    ///
+    /// The snapshot is first sanitised exactly as
+    /// [`Session::restore`] sanitises it (de-duplicated `open`,
+    /// `mru` restricted to open paths with missing open paths
+    /// appended, dangling `active` repaired to the MRU front, view
+    /// states for non-open or duplicate paths dropped), then pruned
+    /// with the same rules as [`Session::prune_missing`]: failing
+    /// paths leave `open` and `mru`, their view states are dropped,
+    /// and a pruned (or dangling) `active` is repaired to the first
+    /// remaining MRU path, or `None` if none remain. Snapshots
+    /// produced by [`Session::snapshot`] are already sanitised, so
+    /// for them this is purely the filtering step. The returned
+    /// count is the number of de-duplicated open paths removed by
+    /// the filtering step. `self` is unchanged.
+    #[must_use]
+    pub fn pruned(&self, exists: impl Fn(&Path) -> bool) -> (Self, usize) {
+        let mut session = Session::restore(self.clone());
+        let pruned = session.prune_missing(exists);
+        (session.snapshot(), pruned)
+    }
+}
+
 /// Open-document session state.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Session {
@@ -271,6 +296,39 @@ impl Session {
         };
         self.views.remove(index);
         true
+    }
+
+    /// Removes every open path for which `exists` returns `false`
+    /// (e.g. a file that no longer exists on disk) and returns the
+    /// number of open paths pruned.
+    ///
+    /// Pruned paths are removed from the open list, the MRU list,
+    /// and the stored view states, preserving the relative order of
+    /// what remains. If the active path is pruned (or was somehow
+    /// dangling), it is repaired exactly as in
+    /// [`restore`](Self::restore) and [`close`](Self::close): the
+    /// first remaining MRU path becomes active, or `None` if no
+    /// paths remain. A surviving active path is left unchanged.
+    ///
+    /// `exists` is consulted once per open path; MRU and view-state
+    /// filtering reuses the retained open list rather than calling
+    /// the predicate again. Pruning when every path exists is a
+    /// no-op returning `0`; pruning everything leaves a valid empty
+    /// session. This method does no filesystem access itself — the
+    /// predicate (typically `|p| p.exists()`) stays the caller's.
+    pub fn prune_missing(&mut self, exists: impl Fn(&Path) -> bool) -> usize {
+        let before = self.open.len();
+        self.open.retain(|path| exists(path));
+        self.mru.retain(|path| self.open.contains(path));
+        self.views.retain(|view| self.open.contains(&view.path));
+        if self
+            .active
+            .as_ref()
+            .is_none_or(|active| !self.open.contains(active))
+        {
+            self.active = self.mru.first().cloned();
+        }
+        before - self.open.len()
     }
 
     /// Captures a serialisation-ready snapshot of this session.
@@ -496,6 +554,173 @@ mod tests {
             "wraps back"
         );
         assert_eq!(s.mru_paths()[0], PathBuf::from("/c"));
+    }
+
+    #[test]
+    fn prune_missing_removes_from_all_places_and_repairs_active() {
+        let mut s = Session::new();
+        s.open("/a.md");
+        s.open("/b.md");
+        s.open("/c.md");
+        assert!(s.set_active(Path::new("/b.md"))); // MRU: b, c, a
+        for path in ["/a.md", "/b.md", "/c.md"] {
+            assert!(s.set_view_state(DocumentViewState::new(path)));
+        }
+
+        let pruned = s.prune_missing(|p| p != Path::new("/b.md"));
+
+        assert_eq!(pruned, 1);
+        assert_eq!(paths(s.open_paths()), ["/a.md", "/c.md"]);
+        assert_eq!(paths(s.mru_paths()), ["/c.md", "/a.md"]);
+        assert_eq!(
+            s.active_path(),
+            Some(Path::new("/c.md")),
+            "pruned active falls back to the MRU front"
+        );
+        assert!(!s.is_open(Path::new("/b.md")));
+        assert_eq!(s.view_state(Path::new("/b.md")), None);
+        assert!(s.view_state(Path::new("/a.md")).is_some());
+        assert!(s.view_state(Path::new("/c.md")).is_some());
+        assert_eq!(s.len(), 2);
+    }
+
+    #[test]
+    fn prune_missing_keeps_surviving_active() {
+        // Restore can produce an active path that is not the MRU
+        // front; pruning a different path must not move it.
+        let mut s = Session::restore(SessionSnapshot {
+            open: vec![
+                PathBuf::from("/a"),
+                PathBuf::from("/b"),
+                PathBuf::from("/c"),
+            ],
+            mru: vec![
+                PathBuf::from("/c"),
+                PathBuf::from("/b"),
+                PathBuf::from("/a"),
+            ],
+            active: Some(PathBuf::from("/a")),
+            views: Vec::new(),
+        });
+        assert_eq!(s.active_path(), Some(Path::new("/a")));
+
+        assert_eq!(s.prune_missing(|p| p != Path::new("/b")), 1);
+        assert_eq!(s.active_path(), Some(Path::new("/a")));
+        assert_eq!(paths(s.mru_paths()), ["/c", "/a"]);
+    }
+
+    #[test]
+    fn prune_missing_noop_when_all_exist() {
+        let mut s = Session::new();
+        s.open("/a.md");
+        s.open("/b.md");
+        assert!(s.set_view_state(DocumentViewState::new("/a.md")));
+        let before = s.clone();
+
+        assert_eq!(s.prune_missing(|_| true), 0);
+        assert_eq!(s, before);
+    }
+
+    #[test]
+    fn prune_missing_all_leaves_valid_empty_session() {
+        let mut s = Session::new();
+        s.open("/a.md");
+        s.open("/b.md");
+        assert!(s.set_view_state(DocumentViewState::new("/a.md")));
+
+        assert_eq!(s.prune_missing(|_| false), 2);
+        assert!(s.is_empty());
+        assert_eq!(s.active_path(), None);
+        assert!(s.open_paths().is_empty());
+        assert!(s.mru_paths().is_empty());
+        assert!(s.view_states().is_empty());
+        assert_eq!(Session::restore(s.snapshot()), s);
+    }
+
+    #[test]
+    fn prune_then_snapshot_restore_round_trips() {
+        let mut s = Session::new();
+        s.open("/a.md");
+        s.open("/b.md");
+        s.open("/c.md");
+        assert!(s.set_active(Path::new("/b.md")));
+        let mut view_c = DocumentViewState::new("/c.md");
+        view_c.cursor_byte = 11;
+        assert!(s.set_view_state(view_c));
+        assert!(s.set_view_state(DocumentViewState::new("/b.md")));
+
+        assert_eq!(s.prune_missing(|p| p != Path::new("/b.md")), 1);
+
+        let restored = Session::restore(s.snapshot());
+        assert_eq!(restored, s);
+        assert_eq!(
+            restored
+                .view_state(Path::new("/c.md"))
+                .expect("view")
+                .cursor_byte,
+            11
+        );
+    }
+
+    #[test]
+    fn snapshot_pruned_matches_live_prune_and_is_pure() {
+        let mut s = Session::new();
+        s.open("/a");
+        s.open("/b");
+        s.open("/c");
+        assert!(s.set_active(Path::new("/b"))); // MRU: b, c, a
+        assert!(s.set_view_state(DocumentViewState::new("/b")));
+        assert!(s.set_view_state(DocumentViewState::new("/c")));
+        let snapshot = s.snapshot();
+
+        let (pruned_snapshot, count) = snapshot.pruned(|p| p != Path::new("/b"));
+
+        assert_eq!(count, 1);
+        assert_eq!(
+            pruned_snapshot.open,
+            [PathBuf::from("/a"), PathBuf::from("/c")]
+        );
+        assert_eq!(
+            pruned_snapshot.mru,
+            [PathBuf::from("/c"), PathBuf::from("/a")]
+        );
+        assert_eq!(pruned_snapshot.active, Some(PathBuf::from("/c")));
+        assert_eq!(pruned_snapshot.views.len(), 1);
+        assert_eq!(pruned_snapshot.views[0].path, PathBuf::from("/c"));
+        // Pure: the source snapshot is unchanged and the result
+        // equals pruning the live session.
+        assert_eq!(snapshot.open.len(), 3);
+        assert_eq!(s.prune_missing(|p| p != Path::new("/b")), count);
+        assert_eq!(s.snapshot(), pruned_snapshot);
+    }
+
+    #[test]
+    fn snapshot_pruned_repairs_dangling_active() {
+        let snapshot = SessionSnapshot {
+            open: vec![
+                PathBuf::from("/a"),
+                PathBuf::from("/b"),
+                PathBuf::from("/c"),
+            ],
+            mru: vec![
+                PathBuf::from("/c"),
+                PathBuf::from("/b"),
+                PathBuf::from("/a"),
+            ],
+            active: Some(PathBuf::from("/b")),
+            views: vec![
+                DocumentViewState::new("/b"),
+                DocumentViewState::new("/ghost"),
+            ],
+        };
+
+        let (pruned, count) = snapshot.pruned(|p| p != Path::new("/b"));
+
+        assert_eq!(count, 1);
+        assert_eq!(pruned.active, Some(PathBuf::from("/c")));
+        assert!(pruned.views.is_empty(), "pruned/ghost views dropped");
+        let restored = Session::restore(pruned);
+        assert_eq!(paths(restored.open_paths()), ["/a", "/c"]);
     }
 
     #[test]
