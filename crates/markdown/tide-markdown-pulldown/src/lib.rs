@@ -1000,4 +1000,39 @@ mod tests {
         let caps = PulldownParser::new().capabilities();
         assert!(caps.gfm && caps.tables && caps.task_lists && caps.footnotes);
     }
+
+    #[test]
+    fn caching_parser_wrapping_pulldown_hits_and_matches_direct_parse() {
+        use tide_markdown_api::{CachingParser, ParseCacheStats};
+
+        let source = "# Title\n\nHello **world**\n";
+        let direct = parse(source);
+        let mut parser = CachingParser::new(PulldownParser::new());
+
+        let first = parser
+            .parse_cached(source, Revision::INITIAL)
+            .expect("first parse");
+        assert_eq!(first, direct);
+        assert_eq!(
+            parser.stats(),
+            ParseCacheStats {
+                hits: 0,
+                misses: 1,
+                entries: 1,
+            }
+        );
+
+        let second = parser
+            .parse_cached(source, Revision::INITIAL)
+            .expect("cached parse");
+        assert_eq!(second, direct);
+        assert_eq!(
+            parser.stats(),
+            ParseCacheStats {
+                hits: 1,
+                misses: 1,
+                entries: 1,
+            }
+        );
+    }
 }
