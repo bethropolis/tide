@@ -860,7 +860,7 @@ fn explorer_sidebar_indents_and_marks_directories() {
     assert_eq!(
         app.view().overlay.sidebar,
         vec![
-            format!("\u{F07C} src/"),
+            "\u{F07C} src/".to_string(),
             format!("  {} main.rs", rs_file_icon()),
             format!("{} a.txt", txt_file_icon())
         ]
@@ -1091,7 +1091,7 @@ fn explorer_left_collapses_right_expands_and_enter_toggles() {
     assert_eq!(
         app.view().overlay.sidebar,
         vec![
-            format!("\u{F07C} src/"),
+            "\u{F07C} src/".to_string(),
             format!("  {} lib.rs", rs_file_icon()),
             format!("  {} main.rs", rs_file_icon()),
             format!("{} a.txt", txt_file_icon())
@@ -1103,7 +1103,7 @@ fn explorer_left_collapses_right_expands_and_enter_toggles() {
     assert_eq!(
         app.view().overlay.sidebar,
         vec![
-            format!("\u{F07B} src/"),
+            "\u{F07B} src/".to_string(),
             format!("{} a.txt", txt_file_icon())
         ]
     );
@@ -1117,7 +1117,7 @@ fn explorer_left_collapses_right_expands_and_enter_toggles() {
     assert_eq!(
         app.view().overlay.sidebar,
         vec![
-            format!("\u{F07B} src/"),
+            "\u{F07B} src/".to_string(),
             format!("{} a.txt", txt_file_icon())
         ]
     );
@@ -1229,7 +1229,7 @@ fn explorer_second_click_on_directory_toggles_it() {
     assert_eq!(
         app.view().overlay.sidebar,
         vec![
-            format!("\u{F07C} src/"),
+            "\u{F07C} src/".to_string(),
             format!("  {} main.rs", rs_file_icon()),
             format!("{} a.txt", txt_file_icon())
         ]
@@ -1242,7 +1242,7 @@ fn explorer_second_click_on_directory_toggles_it() {
     assert_eq!(
         app.view().overlay.sidebar,
         vec![
-            format!("\u{F07B} src/"),
+            "\u{F07B} src/".to_string(),
             format!("{} a.txt", txt_file_icon())
         ]
     );
@@ -1478,7 +1478,7 @@ fn explorer_down_uses_visible_entries_after_collapse() {
     assert_eq!(
         app.view().overlay.sidebar,
         vec![
-            format!("\u{F07B} src/"),
+            "\u{F07B} src/".to_string(),
             format!("{} a.txt", txt_file_icon()),
             format!("{} b.txt", txt_file_icon())
         ]
@@ -1602,7 +1602,7 @@ fn refresh_explorer_and_files_preserves_collapsed_state_and_stays_functional() {
     assert_eq!(
         app.view().overlay.sidebar,
         vec![
-            format!("\u{F07B} src/"),
+            "\u{F07B} src/".to_string(),
             format!("{} a.txt", txt_file_icon())
         ]
     );
@@ -1632,7 +1632,7 @@ fn refresh_explorer_and_files_preserves_collapsed_state_and_stays_functional() {
     assert_eq!(
         app.view().overlay.sidebar,
         vec![
-            format!("\u{F07B} src/"),
+            "\u{F07B} src/".to_string(),
             format!("{} a.txt", txt_file_icon()),
             format!("{} b.txt", txt_file_icon())
         ]
@@ -1665,7 +1665,7 @@ fn refresh_explorer_and_files_without_previous_explorer_expands_all() {
     assert_eq!(
         app.view().overlay.sidebar,
         vec![
-            format!("\u{F07C} src/"),
+            "\u{F07C} src/".to_string(),
             format!("  {} main.rs", rs_file_icon())
         ]
     );
@@ -1965,16 +1965,16 @@ fn file_icons_on_by_default_sidebar_uses_nerd_font_glyphs() {
     assert_eq!(
         app.view().overlay.sidebar,
         vec![
-            format!("\u{F07C} src/"),
+            "\u{F07C} src/".to_string(),
             format!("  {} main.rs", rs_file_icon()),
-            format!("\u{E73E} note.md")
+            "\u{E73E} note.md".to_string()
         ]
     );
     // Collapsing `src` (selected row 0) flips it to the closed glyph.
     app.handle_event(key(KC::Left)).expect("collapse src");
     assert_eq!(
         app.view().overlay.sidebar,
-        vec![format!("\u{F07B} src/"), format!("\u{E73E} note.md")]
+        vec!["\u{F07B} src/".to_string(), "\u{E73E} note.md".to_string()]
     );
     assert!(
         app.view().overlay.sidebar[0].starts_with('\u{F07B}'),
@@ -2056,7 +2056,7 @@ fn toggling_expansion_flips_folder_glyph_in_sidebar_view() {
     // Expand-all wiring: `src` starts expanded (folder-open glyph).
     assert_eq!(
         app.view().overlay.sidebar[0],
-        format!("\u{F07C} src/"),
+        "\u{F07C} src/".to_string(),
         "expanded dir must use U+F07C"
     );
     // Enter toggles the selected directory: folder-open -> folder.
@@ -2064,14 +2064,14 @@ fn toggling_expansion_flips_folder_glyph_in_sidebar_view() {
     assert!(app.is_explorer_open());
     assert_eq!(
         app.view().overlay.sidebar[0],
-        format!("\u{F07B} src/"),
+        "\u{F07B} src/".to_string(),
         "collapsed dir must use U+F07B"
     );
     // Toggling again flips back to folder-open.
     app.handle_event(key(KC::Enter)).expect("toggle expand");
     assert_eq!(
         app.view().overlay.sidebar[0],
-        format!("\u{F07C} src/"),
+        "\u{F07C} src/".to_string(),
         "re-expanded dir must use U+F07C again"
     );
 }

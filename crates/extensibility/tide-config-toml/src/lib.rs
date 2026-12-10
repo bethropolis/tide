@@ -329,10 +329,7 @@ mod tests {
                 .editor
                 .file_icons
         );
-        assert!(
-            DEFAULT_FILE_ICONS,
-            "re-exported default matches the model default"
-        );
+        assert_eq!(DEFAULT_FILE_ICONS, tide_config_model::DEFAULT_FILE_ICONS);
         // An explicit `false` opts out.
         assert!(
             !load_str("[editor]\nfile_icons = false\n")
