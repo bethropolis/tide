@@ -6,8 +6,10 @@
 //! makes rendered-view editing lossless: edits always target source ranges
 //! in the canonical buffer, never reconstructed text.
 
-use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
-use tide_document::{Block, BlockKind, InlineKind, InlineSpan};
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use tide_document::{
+    Block, BlockKind, InlineKind, InlineSpan, TableAlign, TableCellInfo, TaskState,
+};
 use tide_markdown_api::{Document, MarkdownParser, ParseError, Revision, SourceRange};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -31,6 +33,16 @@ impl PulldownParser {
     }
 }
 
+/// One open inline span on a leaf frame's inline stack.
+struct OpenInline {
+    kind: InlineKind,
+    start: usize,
+    text: String,
+    destination: Option<String>,
+    title: Option<String>,
+    label: Option<String>,
+}
+
 /// One open tag on the adapter's stack.
 struct Frame {
     /// Semantic kind if this frame becomes a leaf block; `None` for purely
@@ -44,8 +56,41 @@ struct Frame {
     text: String,
     grapheme_sources: Vec<SourceRange>,
     inlines: Vec<InlineSpan>,
-    /// Open inline spans: (kind, source start byte, accumulated text).
-    inline_stack: Vec<(InlineKind, usize, String)>,
+    /// Open inline spans, innermost last.
+    inline_stack: Vec<OpenInline>,
+    /// 1-based list depth for list-item leaves; `0` otherwise.
+    list_depth: u8,
+    /// Task state set by `Event::TaskListMarker` inside this leaf.
+    task: Option<TaskState>,
+    /// Table cell metadata for table-cell leaves.
+    table_cell: Option<TableCellInfo>,
+}
+
+/// Open table context: column alignments from `Tag::Table`, plus the
+/// running column index and whether the head row is currently open.
+struct TableCtx {
+    alignments: Vec<TableAlign>,
+    in_head: bool,
+    column: usize,
+}
+
+fn to_table_align(align: Alignment) -> TableAlign {
+    match align {
+        Alignment::None => TableAlign::None,
+        Alignment::Left => TableAlign::Left,
+        Alignment::Center => TableAlign::Center,
+        Alignment::Right => TableAlign::Right,
+    }
+}
+
+/// pulldown reports an absent link/image title (and reference id) as an
+/// empty string; empty maps to `None`, anything else is kept verbatim.
+fn non_empty(value: &str) -> Option<String> {
+    if value.is_empty() {
+        None
+    } else {
+        Some(value.to_owned())
+    }
 }
 
 /// Ordered-list context while inside a `Tag::List`.
@@ -64,6 +109,7 @@ impl MarkdownParser for PulldownParser {
         let mut document = Document::new(revision);
         let mut stack: Vec<Frame> = Vec::new();
         let mut lists: Vec<ListCtx> = Vec::new();
+        let mut tables: Vec<TableCtx> = Vec::new();
 
         for (event, range) in parser.into_offset_iter() {
             match event {
@@ -120,12 +166,15 @@ impl MarkdownParser for PulldownParser {
                                 .push(leaf(BlockKind::CodeBlock { language, fenced }, range.start));
                         }
                         Tag::Item => {
-                            // Tide's flat model has no list-depth field, so
-                            // nesting depth is encoded as indentation in the
+                            // Nesting depth is encoded as indentation in the
                             // rendered prefix ("  - " for a second-level
-                            // item). Layout renders the prefix verbatim and
+                            // item); layout renders the prefix verbatim and
                             // indents wrapped continuation lines to match.
+                            // `list_depth` is the same depth machine-readably:
+                            // 1-based (`lists.len()`), 0 only when no list is
+                            // open (defensive; pulldown always opens one).
                             let indent = "  ".repeat(lists.len().saturating_sub(1));
+                            let list_depth = u8::try_from(lists.len()).unwrap_or(u8::MAX);
                             let prefix = match lists.last_mut() {
                                 Some(ctx) if ctx.ordered => {
                                     let p = format!("{}. ", ctx.next_number);
@@ -135,7 +184,9 @@ impl MarkdownParser for PulldownParser {
                                 Some(_) => format!("{indent}- "),
                                 None => "- ".to_owned(),
                             };
-                            stack.push(leaf(BlockKind::ListItem { prefix }, range.start));
+                            let mut frame = leaf(BlockKind::ListItem { prefix }, range.start);
+                            frame.list_depth = list_depth;
+                            stack.push(frame);
                         }
                         Tag::FootnoteDefinition(_) => {
                             // Tide has no footnote-definition block kind; the
@@ -144,8 +195,55 @@ impl MarkdownParser for PulldownParser {
                             // instead of being dropped.
                             stack.push(leaf(BlockKind::Other, range.start));
                         }
+                        Tag::Table(alignments) => {
+                            // pulldown 0.13: `Tag::Table(Vec<Alignment>)`
+                            // carries one alignment per column, in order.
+                            tables.push(TableCtx {
+                                alignments: alignments.into_iter().map(to_table_align).collect(),
+                                in_head: false,
+                                column: 0,
+                            });
+                            stack.push(structural(range.start));
+                        }
+                        Tag::TableHead => {
+                            // The head row's cells sit directly under
+                            // `TableHead` (pulldown converts the header
+                            // `TableRow` node into `TableHead`); body rows
+                            // arrive as `TableRow`s. Either way the next
+                            // cell is column 0.
+                            if let Some(ctx) = tables.last_mut() {
+                                ctx.in_head = true;
+                                ctx.column = 0;
+                            }
+                            stack.push(structural(range.start));
+                        }
+                        Tag::TableRow => {
+                            if let Some(ctx) = tables.last_mut() {
+                                ctx.column = 0;
+                            }
+                            stack.push(structural(range.start));
+                        }
                         Tag::TableCell => {
-                            stack.push(leaf(BlockKind::TableCell, range.start));
+                            let mut frame = leaf(BlockKind::TableCell, range.start);
+                            if let Some(ctx) = tables.last_mut() {
+                                let column = ctx.column;
+                                ctx.column += 1;
+                                frame.table_cell = Some(TableCellInfo {
+                                    header: ctx.in_head,
+                                    align: ctx.alignments.get(column).copied().unwrap_or_default(),
+                                    column,
+                                });
+                            } else {
+                                // Cell outside any `Tag::Table` (should not
+                                // happen): still a table cell, at column 0
+                                // with no declared alignment.
+                                frame.table_cell = Some(TableCellInfo {
+                                    header: false,
+                                    align: TableAlign::None,
+                                    column: 0,
+                                });
+                            }
+                            stack.push(frame);
                         }
                         Tag::HtmlBlock => {
                             stack.push(leaf(BlockKind::HtmlBlock, range.start));
@@ -158,6 +256,9 @@ impl MarkdownParser for PulldownParser {
                             grapheme_sources: Vec::new(),
                             inlines: Vec::new(),
                             inline_stack: Vec::new(),
+                            list_depth: 0,
+                            task: None,
+                            table_cell: None,
                         }),
                         Tag::List(start) => {
                             lists.push(ListCtx {
@@ -171,15 +272,49 @@ impl MarkdownParser for PulldownParser {
                         | Tag::Strikethrough
                         | Tag::Link { .. }
                         | Tag::Image { .. } => {
-                            let kind = match tag {
-                                Tag::Emphasis => InlineKind::Emphasis,
-                                Tag::Strong => InlineKind::Strong,
-                                Tag::Strikethrough => InlineKind::Strikethrough,
-                                Tag::Link { .. } => InlineKind::Link,
-                                _ => InlineKind::Image,
+                            // pulldown 0.13 `Tag::Link`/`Tag::Image` carry
+                            // `{ link_type, dest_url, title, id }`; `title`
+                            // and `id` are empty when absent (see
+                            // `non_empty`). Emphasis-like tags carry none.
+                            let (kind, destination, title, label) = match tag {
+                                Tag::Emphasis => (InlineKind::Emphasis, None, None, None),
+                                Tag::Strong => (InlineKind::Strong, None, None, None),
+                                Tag::Strikethrough => (InlineKind::Strikethrough, None, None, None),
+                                Tag::Link {
+                                    dest_url,
+                                    title,
+                                    id,
+                                    ..
+                                } => (
+                                    InlineKind::Link,
+                                    Some(dest_url.to_string()),
+                                    non_empty(&title),
+                                    non_empty(&id),
+                                ),
+                                Tag::Image {
+                                    dest_url,
+                                    title,
+                                    id,
+                                    ..
+                                } => (
+                                    InlineKind::Image,
+                                    Some(dest_url.to_string()),
+                                    non_empty(&title),
+                                    non_empty(&id),
+                                ),
+                                // Unreachable: this arm only matches the
+                                // five tags above.
+                                _ => (InlineKind::Image, None, None, None),
                             };
                             if let Some(frame) = nearest_leaf(&mut stack) {
-                                frame.inline_stack.push((kind, range.start, String::new()));
+                                frame.inline_stack.push(OpenInline {
+                                    kind,
+                                    start: range.start,
+                                    text: String::new(),
+                                    destination,
+                                    title,
+                                    label,
+                                });
                             }
                             stack.push(structural(range.start));
                         }
@@ -201,6 +336,19 @@ impl MarkdownParser for PulldownParser {
                         lists.pop();
                         stack.pop();
                     }
+                    TagEnd::Table => {
+                        tables.pop();
+                        stack.pop();
+                    }
+                    TagEnd::TableHead => {
+                        if let Some(ctx) = tables.last_mut() {
+                            ctx.in_head = false;
+                        }
+                        stack.pop();
+                    }
+                    TagEnd::TableRow => {
+                        stack.pop();
+                    }
                     _ => {
                         if let Some(frame) = stack.pop()
                             && let Some(kind) = frame.leaf_kind
@@ -214,6 +362,9 @@ impl MarkdownParser for PulldownParser {
                                 text: frame.text,
                                 grapheme_sources: frame.grapheme_sources,
                                 inlines: frame.inlines,
+                                list_depth: frame.list_depth,
+                                task: frame.task,
+                                table_cell: frame.table_cell,
                             });
                         }
                     }
@@ -228,6 +379,9 @@ impl MarkdownParser for PulldownParser {
                                 end: range.end,
                             },
                             text: text.to_string(),
+                            destination: None,
+                            title: None,
+                            label: None,
                         });
                     }
                 }
@@ -247,9 +401,27 @@ impl MarkdownParser for PulldownParser {
                 Event::FootnoteReference(label) => {
                     // Keep the reference visible in the plain text (as its
                     // label) instead of gluing surrounding words together.
-                    // Tide has no footnote inline kind; the mapped range is
-                    // the whole `[^label]` reference in the source.
+                    // Tide has no footnote inline kind (the enum is frozen);
+                    // the mapped range is the whole `[^label]` reference.
+                    // The bare label is cheaply available in the event, so
+                    // it is stored machine-readably in `label` on a
+                    // Link-kind span with no destination/title — see
+                    // `InlineSpan::label`. Destination-requiring queries
+                    // (`links_in_block`) exclude it.
                     append_mapped(&mut stack, source, &label, range.clone());
+                    if let Some(frame) = nearest_leaf(&mut stack) {
+                        frame.inlines.push(InlineSpan {
+                            kind: InlineKind::Link,
+                            source: SourceRange {
+                                start: range.start,
+                                end: range.end,
+                            },
+                            text: label.to_string(),
+                            destination: None,
+                            title: None,
+                            label: Some(label.to_string()),
+                        });
+                    }
                 }
                 Event::Rule => {
                     document.blocks.push(Block::new(
@@ -261,8 +433,19 @@ impl MarkdownParser for PulldownParser {
                     ));
                 }
                 Event::TaskListMarker(checked) => {
+                    // pulldown 0.13 emits `TaskListMarker(bool)` (true =
+                    // checked) under ENABLE_TASKLISTS. The rendered text
+                    // marker (`[x] ` / `[ ] `) is kept verbatim for layout
+                    // compatibility, and the same event sets the
+                    // machine-readable `task` field on the enclosing leaf
+                    // (see `append_task_marker`).
                     let marker = if checked { "[x] " } else { "[ ] " };
-                    append_task_marker(&mut stack, source, marker, range.clone());
+                    let task = if checked {
+                        TaskState::Checked
+                    } else {
+                        TaskState::Unchecked
+                    };
+                    append_task_marker(&mut stack, source, marker, task, range.clone());
                 }
             }
         }
@@ -286,6 +469,9 @@ fn leaf(kind: BlockKind, start: usize) -> Frame {
         grapheme_sources: Vec::new(),
         inlines: Vec::new(),
         inline_stack: Vec::new(),
+        list_depth: 0,
+        task: None,
+        table_cell: None,
     }
 }
 
@@ -298,6 +484,9 @@ fn structural(start: usize) -> Frame {
         grapheme_sources: Vec::new(),
         inlines: Vec::new(),
         inline_stack: Vec::new(),
+        list_depth: 0,
+        task: None,
+        table_cell: None,
     }
 }
 
@@ -333,11 +522,14 @@ fn append_task_marker(
     stack: &mut [Frame],
     source: &str,
     text: &str,
+    task: TaskState,
     range: std::ops::Range<usize>,
 ) {
     let Some(frame) = nearest_leaf(stack) else {
         return;
     };
+    // Keep the field consistent with the rendered text marker.
+    frame.task = Some(task);
     let source_slice = source.get(range.clone()).unwrap_or("");
     // Byte offset of each source char, in order.
     let source_chars: Vec<usize> = source_slice
@@ -359,8 +551,8 @@ fn append_task_marker(
         };
         frame.text.push_str(grapheme);
         frame.grapheme_sources.push(grapheme_range);
-        for (_, _, inline_text) in &mut frame.inline_stack {
-            inline_text.push_str(grapheme);
+        for open in &mut frame.inline_stack {
+            open.text.push_str(grapheme);
         }
     }
 }
@@ -390,8 +582,8 @@ fn append_mapped(stack: &mut [Frame], source: &str, text: &str, range: std::ops:
         };
         frame.text.push_str(grapheme);
         frame.grapheme_sources.push(grapheme_range);
-        for (_, _, inline_text) in &mut frame.inline_stack {
-            inline_text.push_str(grapheme);
+        for open in &mut frame.inline_stack {
+            open.text.push_str(grapheme);
         }
     }
 }
@@ -401,14 +593,17 @@ fn finish_inline(stack: &mut [Frame], end_byte: usize) {
     let Some(frame) = nearest_leaf(stack) else {
         return;
     };
-    if let Some((kind, start, text)) = frame.inline_stack.pop() {
+    if let Some(open) = frame.inline_stack.pop() {
         frame.inlines.push(InlineSpan {
-            kind,
+            kind: open.kind,
             source: SourceRange {
-                start,
+                start: open.start,
                 end: end_byte,
             },
-            text,
+            text: open.text,
+            destination: open.destination,
+            title: open.title,
+            label: open.label,
         });
     }
 }
@@ -482,6 +677,113 @@ mod tests {
     }
 
     #[test]
+    fn table_cell_info_header_align_and_column() {
+        let doc = parse("| A | B | C | D |\n|:--|:-:|--:|---|\n| 1 | 2 | 3 | 4 |\n");
+        let cells: Vec<_> = doc
+            .blocks
+            .iter()
+            .filter(|b| b.kind == BlockKind::TableCell)
+            .collect();
+        assert_eq!(cells.len(), 8, "blocks: {:?}", doc.blocks);
+        let info: Vec<TableCellInfo> = cells
+            .iter()
+            .map(|b| b.table_cell.expect("every table cell carries info"))
+            .collect();
+        assert_eq!(
+            info,
+            [
+                TableCellInfo {
+                    header: true,
+                    align: TableAlign::Left,
+                    column: 0
+                },
+                TableCellInfo {
+                    header: true,
+                    align: TableAlign::Center,
+                    column: 1
+                },
+                TableCellInfo {
+                    header: true,
+                    align: TableAlign::Right,
+                    column: 2
+                },
+                TableCellInfo {
+                    header: true,
+                    align: TableAlign::None,
+                    column: 3
+                },
+                TableCellInfo {
+                    header: false,
+                    align: TableAlign::Left,
+                    column: 0
+                },
+                TableCellInfo {
+                    header: false,
+                    align: TableAlign::Center,
+                    column: 1
+                },
+                TableCellInfo {
+                    header: false,
+                    align: TableAlign::Right,
+                    column: 2
+                },
+                TableCellInfo {
+                    header: false,
+                    align: TableAlign::None,
+                    column: 3
+                },
+            ]
+        );
+        // Non-table blocks carry no table info.
+        let para = parse("hello\n");
+        assert_eq!(para.blocks[0].table_cell, None);
+    }
+
+    #[test]
+    fn link_and_image_destination_and_title() {
+        let doc = parse(
+            "[example](https://example.com \"Example title\") and \
+             ![alt text](img.png \"Img title\") and [plain](https://plain.example)\n",
+        );
+        let block = &doc.blocks[0];
+        let by_text = |text: &str| {
+            block
+                .inlines
+                .iter()
+                .find(|span| span.text == text)
+                .unwrap_or_else(|| panic!("span {text:?} in {:?}", block.inlines))
+        };
+        let link = by_text("example");
+        assert_eq!(link.kind, InlineKind::Link);
+        assert_eq!(link.destination.as_deref(), Some("https://example.com"));
+        assert_eq!(link.title.as_deref(), Some("Example title"));
+        assert_eq!(link.label, None);
+
+        let image = by_text("alt text");
+        assert_eq!(image.kind, InlineKind::Image);
+        assert_eq!(image.destination.as_deref(), Some("img.png"));
+        assert_eq!(image.title.as_deref(), Some("Img title"));
+
+        // No title in source: pulldown reports "" which maps to None.
+        let plain = by_text("plain");
+        assert_eq!(plain.destination.as_deref(), Some("https://plain.example"));
+        assert_eq!(plain.title, None);
+    }
+
+    #[test]
+    fn reference_link_label_is_the_reference_id() {
+        let doc = parse("[hello][world]\n\n[world]: https://example.com\n");
+        let span = doc.blocks[0]
+            .inlines
+            .iter()
+            .find(|span| span.text == "hello")
+            .unwrap_or_else(|| panic!("spans: {:?}", doc.blocks[0].inlines));
+        assert_eq!(span.kind, InlineKind::Link);
+        assert_eq!(span.destination.as_deref(), Some("https://example.com"));
+        assert_eq!(span.label.as_deref(), Some("world"));
+    }
+
+    #[test]
     fn loose_list_items_merge_their_paragraphs() {
         let doc = parse("- one\n\n- two\n\n");
         let items: Vec<_> = doc
@@ -522,6 +824,50 @@ mod tests {
             [("- ", "a"), ("  - ", "b"), ("- ", "c")],
             "blocks must be in document order with depth in the prefix"
         );
+        // list_depth (1-based) mirrors the prefix indent; the prefix
+        // string itself is unchanged for layout compatibility.
+        let depths: Vec<u8> = doc
+            .blocks
+            .iter()
+            .filter(|b| matches!(b.kind, BlockKind::ListItem { .. }))
+            .map(|b| b.list_depth)
+            .collect();
+        assert_eq!(depths, [1, 2, 1]);
+    }
+
+    #[test]
+    fn nested_list_depth_three_levels() {
+        let doc = parse("- a\n  - b\n    - c\n- d\n\npara\n");
+        let items: Vec<_> = doc
+            .blocks
+            .iter()
+            .filter(|b| matches!(b.kind, BlockKind::ListItem { .. }))
+            .collect();
+        let got: Vec<(&str, &str, u8)> = items
+            .iter()
+            .map(|b| match &b.kind {
+                BlockKind::ListItem { prefix } => (prefix.as_str(), b.text.as_str(), b.list_depth),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("- ", "a", 1),
+                ("  - ", "b", 2),
+                ("    - ", "c", 3),
+                ("- ", "d", 1),
+            ],
+            "blocks: {:?}",
+            doc.blocks
+        );
+        // Non-list blocks are depth 0.
+        let para = doc
+            .blocks
+            .iter()
+            .find(|b| b.kind == BlockKind::Paragraph)
+            .expect("trailing paragraph");
+        assert_eq!(para.list_depth, 0);
     }
 
     #[test]
@@ -539,10 +885,30 @@ mod tests {
     }
 
     #[test]
+    fn task_checked_unchecked_fields_and_text() {
+        let doc = parse("- [x] done\n- [ ] todo\n- plain\n");
+        let items: Vec<_> = doc
+            .blocks
+            .iter()
+            .filter(|b| matches!(b.kind, BlockKind::ListItem { .. }))
+            .collect();
+        assert_eq!(items.len(), 3, "blocks: {:?}", doc.blocks);
+        // Field is set from the TaskListMarker event *and* the rendered
+        // text marker is kept (layout compatibility).
+        assert_eq!(items[0].task, Some(TaskState::Checked));
+        assert_eq!(items[0].text, "[x] done");
+        assert_eq!(items[1].task, Some(TaskState::Unchecked));
+        assert_eq!(items[1].text, "[ ] todo");
+        assert_eq!(items[2].task, None);
+        assert_eq!(items[2].text, "plain");
+    }
+
+    #[test]
     fn task_list_marker_maps_per_grapheme() {
         let source = "- [x] done\n";
         let doc = parse(source);
         let item = &doc.blocks[0];
+        assert_eq!(item.task, Some(TaskState::Checked));
         assert_eq!(item.text, "[x] done");
         // 'x' (grapheme 1) maps onto the checkbox byte, not the whole
         // marker range; '[' (grapheme 0) maps onto '['.
@@ -578,6 +944,25 @@ mod tests {
             "reference label must be visible: {:?}",
             doc.blocks
         );
+    }
+
+    #[test]
+    fn footnote_reference_label_stored_in_span_label() {
+        // No InlineKind::Footnote variant exists (enum frozen): the
+        // reference is a Link span with destination None and the bare
+        // label in `label` (see InlineSpan::label docs).
+        let doc = parse("Text[^n].\n\n[^n]: note\n");
+        let span = doc.blocks[0]
+            .inlines
+            .iter()
+            .find(|span| span.label.as_deref() == Some("n"))
+            .unwrap_or_else(|| panic!("spans: {:?}", doc.blocks[0].inlines));
+        assert_eq!(span.kind, InlineKind::Link);
+        assert_eq!(span.text, "n");
+        assert_eq!(span.destination, None);
+        assert_eq!(span.title, None);
+        // ...and the label text still appears in the block's plain text.
+        assert_eq!(doc.blocks[0].text, "Textn.");
     }
 
     #[test]

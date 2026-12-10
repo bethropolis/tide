@@ -53,6 +53,40 @@ pub enum InlineKind {
     Image,
 }
 
+/// Checked state of a GFM task-list item (`- [ ]` / `- [x]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TaskState {
+    /// `- [x] ...`
+    Checked,
+    /// `- [ ] ...`
+    Unchecked,
+}
+
+/// Horizontal alignment of a table column, from the table separator row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TableAlign {
+    /// No explicit alignment (`---`).
+    #[default]
+    None,
+    /// Left-aligned (`:---`).
+    Left,
+    /// Center-aligned (`:---:`).
+    Center,
+    /// Right-aligned (`---:`).
+    Right,
+}
+
+/// Table position/metadata for a [`BlockKind::TableCell`] block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TableCellInfo {
+    /// Cell is in the table head (header) row.
+    pub header: bool,
+    /// Column alignment declared for this cell's column.
+    pub align: TableAlign,
+    /// Zero-based column index within its row.
+    pub column: usize,
+}
+
 /// A styled run inside a block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InlineSpan {
@@ -62,6 +96,27 @@ pub struct InlineSpan {
     pub source: SourceRange,
     /// Plain text content (markup removed).
     pub text: String,
+    /// Link URL or image source (`[text](url)` / `![alt](src)`).
+    ///
+    /// `Some` only for [`InlineKind::Link`] / [`InlineKind::Image`] spans
+    /// the parser resolved a destination for (possibly empty for
+    /// `[text]()`); `None` for every other span kind.
+    pub destination: Option<String>,
+    /// Link/image title (`[text](url "title")`), if one was present.
+    ///
+    /// The parser reports an absent title as an empty string; that maps
+    /// to `None` here, so `Some("")` never occurs from the pulldown adapter.
+    pub title: Option<String>,
+    /// Reference/footnote label identity, if any.
+    ///
+    /// For reference-style links/images this is the pulldown `id`
+    /// (`world` in `[hello][world]`). Footnote references have no
+    /// [`InlineKind`] variant (the enum is frozen for compatibility), so
+    /// the pulldown adapter emits them as a [`InlineKind::Link`] span
+    /// with `destination: None`, `title: None`, and `label: Some(label)`
+    /// (the `[^label]` identifier); `links_in_block`-style queries that
+    /// require a destination therefore exclude footnote references.
+    pub label: Option<String>,
 }
 
 /// A leaf block of the semantic document.
@@ -83,6 +138,18 @@ pub struct Block {
     pub grapheme_sources: Vec<SourceRange>,
     /// Inline spans (emphasis, code, links, ...) inside this block.
     pub inlines: Vec<InlineSpan>,
+    /// List nesting depth: `0` for non-list blocks; for
+    /// [`BlockKind::ListItem`] the 1-based depth (outermost item is `1`,
+    /// an item nested one level inside it is `2`, ...). The rendered
+    /// `prefix` string is unchanged and still carries the indentation
+    /// layout has always used; this field is the machine-readable form.
+    pub list_depth: u8,
+    /// Task-list state if this block is a GFM task item
+    /// (`- [ ]` / `- [x]`), else `None`. The `[ ] ` / `[x] ` marker also
+    /// remains at the start of `text` for layout compatibility.
+    pub task: Option<TaskState>,
+    /// Table position/metadata if this block is a table cell, else `None`.
+    pub table_cell: Option<TableCellInfo>,
 }
 
 impl Block {
@@ -95,6 +162,9 @@ impl Block {
             text: String::new(),
             grapheme_sources: Vec::new(),
             inlines: Vec::new(),
+            list_depth: 0,
+            task: None,
+            table_cell: None,
         }
     }
 
@@ -411,6 +481,21 @@ mod tests {
         ];
         doc.blocks = vec![first, second];
         doc
+    }
+
+    #[test]
+    fn block_new_defaults_rich_metadata() {
+        let block = Block::new(BlockKind::Paragraph, SourceRange { start: 0, end: 1 });
+        assert_eq!(block.list_depth, 0);
+        assert_eq!(block.task, None);
+        assert_eq!(block.table_cell, None);
+        assert_eq!(TableAlign::default(), TableAlign::None);
+        let info = TableCellInfo {
+            header: true,
+            align: TableAlign::Center,
+            column: 2,
+        };
+        assert!(info.header && info.column == 2);
     }
 
     #[test]

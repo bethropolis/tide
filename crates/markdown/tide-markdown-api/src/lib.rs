@@ -4,7 +4,9 @@
 //! [`tide_document::Document`]. Parser-specific types (pulldown-cmark events,
 //! ranges, options) never appear in this API.
 
-pub use tide_document::{Block, BlockKind, Document, InlineKind, InlineSpan};
+pub use tide_document::{
+    Block, BlockKind, Document, InlineKind, InlineSpan, TableAlign, TableCellInfo, TaskState,
+};
 pub use tide_types::{Revision, SourceRange};
 
 /// Errors returned by Markdown parsing.
@@ -30,8 +32,9 @@ pub struct ParserCapabilities {
     pub tables: bool,
     /// Strikethrough (`~~text~~`) is parsed into `InlineKind::Strikethrough`.
     pub strikethrough: bool,
-    /// Task-list markers (`- [ ]`, `- [x]`) are recognised and kept in the
-    /// item's plain text as `[ ] ` / `[x] `.
+    /// Task-list markers (`- [ ]`, `- [x]`) are recognised, kept in the
+    /// item's plain text as `[ ] ` / `[x] `, and mirrored in
+    /// [`Block::task`].
     pub task_lists: bool,
     /// Footnotes (references and definitions) are parsed rather than dropped.
     pub footnotes: bool,
@@ -97,6 +100,64 @@ pub fn inlines_of_kind(block: &Block, kind: InlineKind) -> Vec<&InlineSpan> {
         .collect()
 }
 
+/// Link and image spans inside `block` that carry a destination, in
+/// document order.
+///
+/// Footnote-reference spans (see [`InlineSpan::label`]) are
+/// [`InlineKind::Link`] spans with `destination: None` and are therefore
+/// excluded, as are link-kind spans a parser could not resolve.
+#[must_use]
+pub fn links_in_block(block: &Block) -> Vec<&InlineSpan> {
+    block
+        .inlines
+        .iter()
+        .filter(|span| {
+            matches!(span.kind, InlineKind::Link | InlineKind::Image) && span.destination.is_some()
+        })
+        .collect()
+}
+
+/// Task-list blocks in `document` with their [`TaskState`], in document order.
+#[must_use]
+pub fn tasks(document: &Document) -> Vec<(&Block, TaskState)> {
+    document
+        .blocks
+        .iter()
+        .filter_map(|block| block.task.map(|task| (block, task)))
+        .collect()
+}
+
+/// Table rows in `document`: consecutive table-cell blocks grouped by row.
+///
+/// A cell whose [`TableCellInfo::column`] is `0` starts a new row; a cell
+/// with a greater column appends to the current row. A non-table block
+/// closes the current row. Hand-built cells without [`TableCellInfo`]
+/// (`table_cell: None`, e.g. via [`Block::new`]) append to the current
+/// row, starting one if needed. The header row, when present, is the
+/// first row of a table (its cells have `header: true`).
+#[must_use]
+pub fn table_rows(document: &Document) -> Vec<Vec<&Block>> {
+    let mut rows: Vec<Vec<&Block>> = Vec::new();
+    let mut current: Vec<&Block> = Vec::new();
+    for block in &document.blocks {
+        let is_cell = block.kind == BlockKind::TableCell || block.table_cell.is_some();
+        if !is_cell {
+            if !current.is_empty() {
+                rows.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        if block.table_cell.is_some_and(|info| info.column == 0) && !current.is_empty() {
+            rows.push(std::mem::take(&mut current));
+        }
+        current.push(block);
+    }
+    if !current.is_empty() {
+        rows.push(current);
+    }
+    rows
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,19 +211,106 @@ mod tests {
                 kind: InlineKind::Strong,
                 source: SourceRange { start: 0, end: 5 },
                 text: "a".to_owned(),
+                destination: None,
+                title: None,
+                label: None,
             },
             InlineSpan {
                 kind: InlineKind::Code,
                 source: SourceRange { start: 6, end: 9 },
                 text: "b".to_owned(),
+                destination: None,
+                title: None,
+                label: None,
             },
             InlineSpan {
                 kind: InlineKind::Strong,
                 source: SourceRange { start: 10, end: 15 },
                 text: "c".to_owned(),
+                destination: None,
+                title: None,
+                label: None,
             },
         ];
         assert_eq!(inlines_of_kind(&span_block, InlineKind::Strong).len(), 2);
         assert_eq!(inlines_of_kind(&span_block, InlineKind::Emphasis).len(), 0);
+    }
+
+    fn span(kind: InlineKind, destination: Option<&str>) -> InlineSpan {
+        InlineSpan {
+            kind,
+            source: SourceRange { start: 0, end: 1 },
+            text: "x".to_owned(),
+            destination: destination.map(ToOwned::to_owned),
+            title: None,
+            label: None,
+        }
+    }
+
+    #[test]
+    fn links_in_block_keeps_only_destined_links_and_images() {
+        let mut b = block(BlockKind::Paragraph, 0, 20);
+        // defaults for the new Block fields
+        assert_eq!(b.list_depth, 0);
+        assert_eq!(b.task, None);
+        assert_eq!(b.table_cell, None);
+        b.inlines = vec![
+            span(InlineKind::Link, Some("https://example.com")),
+            span(InlineKind::Image, Some("img.png")),
+            span(InlineKind::Link, None), // footnote-style: no destination
+            span(InlineKind::Strong, Some("not-a-link")),
+        ];
+        let links = links_in_block(&b);
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[0].destination.as_deref(), Some("https://example.com"));
+        assert_eq!(links[1].kind, InlineKind::Image);
+    }
+
+    #[test]
+    fn tasks_and_table_rows_group_by_metadata() {
+        let mut doc = Document::new(Revision::INITIAL);
+        let mut task_b = block(
+            BlockKind::ListItem {
+                prefix: "- ".to_owned(),
+            },
+            0,
+            5,
+        );
+        task_b.task = Some(TaskState::Checked);
+        task_b.list_depth = 1;
+        doc.blocks.push(task_b);
+        doc.blocks.push(block(BlockKind::Paragraph, 6, 9));
+        for (header, align, column) in [
+            (true, TableAlign::Left, 0),
+            (true, TableAlign::Right, 1),
+            (false, TableAlign::Left, 0),
+            (false, TableAlign::Right, 1),
+        ] {
+            let mut cell = block(BlockKind::TableCell, 10, 12);
+            cell.table_cell = Some(TableCellInfo {
+                header,
+                align,
+                column,
+            });
+            doc.blocks.push(cell);
+        }
+        doc.blocks.push(block(BlockKind::Paragraph, 20, 23));
+
+        let found = tasks(&doc);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].1, TaskState::Checked);
+        assert_eq!(found[0].0.list_depth, 1);
+
+        let rows = table_rows(&doc);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].len(), 2);
+        assert_eq!(rows[1].len(), 2);
+        assert!(
+            rows[0][0]
+                .table_cell
+                .is_some_and(|c| c.header && c.column == 0)
+        );
+        assert_eq!(rows[0][1].table_cell.unwrap().align, TableAlign::Right);
+        assert!(!rows[1][0].table_cell.unwrap().header);
     }
 }
