@@ -2,8 +2,9 @@
 //!
 //! Domain crates depend only on Tide-owned contracts; this crate is where
 //! `crop`, `pulldown-cmark`, `crossterm`, and `ratatui` implementations are
-//! chosen. Later phases (search, syntax, vfs, config, plugins) wire their
-//! providers here as they land.
+//! chosen. Feature providers (search, syntax, vfs/walker, config, watch,
+//! clipboard, session) are likewise selected and wired here; the plugin
+//! host is constructed deny-all (contracts only, no plugin execution).
 
 pub use tide_app::{Action, App, AppError};
 pub use tide_clipboard_arboard::ArboardClipboard;
