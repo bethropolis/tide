@@ -1,6 +1,6 @@
 # Tide — Project, Architecture, and Crate Guide
 
-> **Status:** Architecture and workspace scaffold. The crate boundaries and technology choices are established, but the scaffold is not yet a complete or cargo-checked editor implementation.
+> **Status:** Architecture and workspace scaffold with a working vertical-slice editor. The crate boundaries and technology choices are established; §11 records what is actually wired into the running app today.
 
 ## 1. What Tide is
 
@@ -360,10 +360,11 @@ Dependency versions are centralised in the root `Cargo.toml` so they can be revi
 | `toml`, `toml_edit` | TOML configuration parsing and editing. |
 | `thiserror`, `anyhow` | Error definitions and application-level error handling. |
 | `tracing`, `tracing-subscriber` | Structured diagnostics and logging. |
-| `crossbeam-channel` | Message passing between application components and workers. |
 | `usage-rs` | Command-line interface. |
+| `unicode-segmentation` | Grapheme cluster boundaries for cursor movement and layout. |
+| `unicode-width` | Terminal cell widths for display strings. |
 
-The workspace also uses Rust 2024, resolver 3, and a declared minimum Rust version of 1.100.1. Dependency declarations in the scaffold still need to be resolved and compiled as part of implementation; the architecture document does not certify that every declared version or feature combination has been build-verified.
+The workspace also uses Rust 2024, resolver 3, and a declared minimum Rust version of 1.100.0. Dependency versions are centralised in the root manifest; this architecture document does not certify that every declared version or feature combination has been build-verified.
 
 ## 8. Events, concurrency, and stale work
 
@@ -409,7 +410,7 @@ These are not necessarily permanent exclusions. They are scope controls intended
 ## 11. Implementation status (verified in source)
 
 The sections above are the durable architecture. This section records what
-is actually wired into the running editor as of the wave-2 integration;
+is actually wired into the running editor as of the wave-4 integration;
 update it when wiring changes, and keep claims greppable in source.
 
 ### Wired into the running app
@@ -420,15 +421,15 @@ update it when wiring changes, and keep claims greppable in source.
 | Explorer sidebar (`Ctrl+E`, Left/Right/Enter collapse/expand/toggle) | `tide-app` + `tide-explorer` `ExpansionState`; tree built in `tide-bootstrap::explorer_and_files` |
 | Fuzzy palette (`Ctrl+P`, scrolling window) | `tide-app` (`PaletteState`, `ensure_palette_selection_visible`) + `tide-search-nucleo`; file list from the same startup walk |
 | Mouse click/drag/wheel | `tide-terminal-crossterm` (`EnableMouseCapture`, event mapping) → `tide-app::handle_mouse` |
-| System clipboard with internal-yank fallback | `tide-clipboard-arboard` via `tide-bootstrap::clipboard()`; `tide-app::{copy_or_cut, paste_source}` |
+| System clipboard with internal-yank fallback | `tide-clipboard-arboard` via `tide-bootstrap::build_app_with_config` (`ArboardClipboard::probe` + `choose_clipboard`); `tide-app::{copy_or_cut, paste_source}` |
 | Syntax highlighting (code blocks) | `tide-syntax-syntect` → `tide-layout::layout_with_syntax` in `App::refresh` |
 | Config load (`--config`, else XDG/`~/.config` path if present) | `tide-cli::resolve_config`; `editor.tab_width` reaches `LayoutOptions` |
 | Watch reload (non-recursive parent dir, re-aimed on file change, bursts coalesced) | `tide-watch-notify` via `tide-bootstrap::watcher()`; loop in `tide-cli::run`, reload in `App::handle_external_change` (never clobbers a modified buffer) |
-| Session restore/save (`tide-session`, `session.toml` under the config dir, `./.tide/session.toml` fallback) | `tide-bootstrap` restores the active existing document (explicit CLI path wins, deleted files filtered, view state snapped/clamped); `tide-cli` saves on clean exit after terminal restore; save errors warn without affecting exit code |
+| Session restore/save (`tide-session`, `session.toml` under the config dir, `./.tide/session.toml` fallback) | `tide-bootstrap` restores the active existing document (explicit CLI path wins, deleted files filtered, view state snapped/clamped); `tide-cli` saves on clean exit after terminal restore; save errors warn without affecting exit code; `App::save_session_to` persists a snapshot pruned of paths that no longer exist (`SessionSnapshot::pruned`), leaving the live session untouched |
 | `LayoutCache` (`tide-layout`) | Wired into `App::refresh` with a caller-supplied syntax epoch (bumped when the highlighter setter runs); `App::layout_cache_stats()` exposes hit/miss counters |
 | Parse cache (`tide-markdown-api::CachingParser`) | Wired into `App::refresh`, keyed by (revision, source hash, length), capacity 2; `App::parse_cache_stats()` exposes hit/miss counters. Any source change still reparses the full document — there is no incremental parse |
 | Clipboard fallback | `tide-bootstrap` probes arboard and falls back to in-memory `MemoryClipboard` when headless |
-| Theme selection, `scroll_off`, `log_level` | `theme_for_config` maps `light` (case-insensitive) to `Theme::light()`, else dark; `scroll_off` is honored by cursor scrolling (clamped to half the body height); `log_level` initializes a stderr `tracing` subscriber (`init_logging`, called before terminal start; no log call sites yet) |
+| Theme selection, `scroll_off`, `log_level` | `theme_for_config` maps `light` (case-insensitive, surrounding whitespace ignored) to `Theme::light()`, else dark; `scroll_off` is honored by cursor scrolling (clamped to half the body height); `log_level` initializes a stderr `tracing` subscriber (`init_logging`, called before terminal start; no log call sites yet) |
 
 ### Library-level only — not wired into the app
 
