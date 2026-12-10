@@ -251,9 +251,24 @@ fn run(
                 coalescer.push(watch_event);
             }
             let events = coalescer.drain();
-            if events_match_current(&events, &current) {
-                app.handle_external_change()
-                    .context("failed to reload externally changed file")?;
+            if !events.is_empty() {
+                // Any path in the watched directory (not just the
+                // current file) may have been created/deleted/renamed,
+                // so rebuild the explorer tree + palette file list
+                // from the current file's parent and apply them,
+                // preserving expansion/selection (see
+                // `App::refresh_explorer_and_files`). A failed rebuild
+                // (`None`) is non-fatal: the old lists are kept.
+                let root = tide_bootstrap::explorer_root(Some(&current));
+                if let Some((tree, files)) = tide_bootstrap::rebuild_explorer_and_files(&root) {
+                    app.refresh_explorer_and_files(tree, files);
+                }
+                // Current-file reload semantics are unchanged and
+                // still trigger only on a current-file match.
+                if events_match_current(&events, &current) {
+                    app.handle_external_change()
+                        .context("failed to reload externally changed file")?;
+                }
             }
         }
     }

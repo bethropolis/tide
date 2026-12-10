@@ -82,7 +82,7 @@ pub fn build_app_with_config(
         .with_config(config)
         .with_syntax_highlighter(Arc::new(syntax_highlighter()))
         .with_fuzzy_matcher(Arc::new(fuzzy_matcher()));
-    let app = match explorer_and_files(&root) {
+    let app = match rebuild_explorer_and_files(&root) {
         Some((tree, files)) => app.with_explorer(tree).with_files(files),
         None => app,
     };
@@ -168,7 +168,7 @@ pub fn choose_clipboard(probe_ok: bool) -> ClipboardChoice {
 
 /// Directory the explorer/palette file list is built from: the opened
 /// file's parent, else the current directory.
-fn explorer_root(path: Option<&Path>) -> PathBuf {
+pub fn explorer_root(path: Option<&Path>) -> PathBuf {
     if let Some(parent) = path.and_then(Path::parent)
         && !parent.as_os_str().is_empty()
     {
@@ -177,18 +177,35 @@ fn explorer_root(path: Option<&Path>) -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
-/// Builds the explorer tree and the palette file list under `root`.
+/// Builds (or rebuilds) the explorer tree and the palette file list
+/// under `root`, using the real filesystem/walker providers.
 ///
-/// Primary path: `IgnoreWalker` traversal (honouring ignore files) into
-/// an `ExplorerTree`. Fallback, when the walker cannot traverse: a
-/// single-level `StdFileSystem` listing. Returns `None` when neither
-/// works (the app then runs without explorer/palette files).
-fn explorer_and_files(root: &Path) -> Option<(tide_explorer::ExplorerTree, Vec<PathBuf>)> {
-    let file_system = file_system();
+/// This is the helper both startup ([`build_app_with_config`]) and the
+/// CLI's watcher-burst list refresh use, so a refreshed tree/list is
+/// built exactly like the initial one. Primary path: `IgnoreWalker`
+/// traversal (honouring ignore files) into an `ExplorerTree`.
+/// Fallback, when the walker cannot traverse: a single-level
+/// `StdFileSystem` listing. Returns `None` when `root` does not exist
+/// or neither path works — callers treat that as non-fatal and keep
+/// any previously built lists.
+pub fn rebuild_explorer_and_files(
+    root: &Path,
+) -> Option<(tide_explorer::ExplorerTree, Vec<PathBuf>)> {
+    build_explorer_and_files(root, &file_system(), &walker())
+}
+
+/// Provider-parameterised core of [`rebuild_explorer_and_files`];
+/// factored so the rebuild logic is testable with the providers from
+/// this crate ([`file_system`]/[`walker`]) without a terminal.
+fn build_explorer_and_files<F: VirtualFileSystem, W: Walker>(
+    root: &Path,
+    file_system: &F,
+    walker: &W,
+) -> Option<(tide_explorer::ExplorerTree, Vec<PathBuf>)> {
     if !file_system.exists(root) {
         return None;
     }
-    match walker().walk(root, &WalkOptions::default()) {
+    match walker.walk(root, &WalkOptions::default()) {
         Ok(entries) => {
             let files = entries
                 .iter()
@@ -413,6 +430,43 @@ mod tests {
         assert_eq!(choose_initial_path(None, Some(&session), |_| false), None);
         // No session at all: no file.
         assert_eq!(choose_initial_path(None, None, |_| true), None);
+    }
+
+    #[test]
+    fn rebuild_explorer_and_files_reflects_created_and_deleted_files() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "tide-bootstrap-test-rebuild-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let note = dir.join("note.md");
+        std::fs::write(&note, "hi").expect("seed note");
+
+        // Initial rebuild includes the seeded file in both outputs.
+        let (tree, files) = rebuild_explorer_and_files(&dir).expect("rebuild 1");
+        assert!(files.contains(&note), "files: {files:?}");
+        assert!(tree.find(&note).is_some(), "tree: {tree:?}");
+
+        // A newly created file appears on rebuild...
+        let fresh = dir.join("fresh.md");
+        std::fs::write(&fresh, "new").expect("create fresh");
+        let (tree, files) = rebuild_explorer_and_files(&dir).expect("rebuild 2");
+        assert!(files.contains(&fresh), "files: {files:?}");
+        assert!(tree.find(&fresh).is_some(), "tree: {tree:?}");
+
+        // ...and a deleted file disappears again.
+        std::fs::remove_file(&fresh).expect("delete fresh");
+        let (tree, files) = rebuild_explorer_and_files(&dir).expect("rebuild 3");
+        assert!(!files.contains(&fresh), "files: {files:?}");
+        assert!(tree.find(&fresh).is_none(), "tree: {tree:?}");
+        assert!(files.contains(&note), "files: {files:?}");
+
+        // A missing root rebuilds to None (callers keep old lists).
+        assert!(rebuild_explorer_and_files(&dir.join("missing")).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
