@@ -1,0 +1,193 @@
+//! [`LayoutCache`]: an LRU cache over [`crate::layout_with_syntax`].
+//!
+//! Keys reuse the canonical fingerprints from `tide-markdown-api`
+//! ([`SourceFingerprint`] + [`document_fingerprint`]) — the same
+//! identities the parse cache validates against — plus layout-only
+//! inputs (cursor, [`LayoutOptions`], syntax presence/epoch). There is
+//! no second, layout-local hashing scheme to drift from the parser's.
+
+use tide_document::Document;
+use tide_markdown_api::{SourceFingerprint, document_fingerprint};
+use tide_render_model::RenderModel;
+use tide_syntax_api::SyntaxHighlighter;
+use tide_types::SourceRange;
+
+use crate::{LayoutOptions, layout_with_syntax};
+
+/// Default number of recent layout results a [`LayoutCache`] retains.
+pub const DEFAULT_LAYOUT_CACHE_CAPACITY: usize = 4;
+
+/// Hit/miss evidence counters for a [`LayoutCache`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CacheStats {
+    /// Calls served by cloning a retained model without recomputing.
+    pub hits: u64,
+    /// Calls recomputed via [`crate::layout_with_syntax`].
+    pub misses: u64,
+    /// Results currently retained.
+    pub entries: usize,
+}
+
+/// Everything a cached entry's key is validated against. The document
+/// half is exactly the parse cache's identity: [`SourceFingerprint`]
+/// (revision + source digest/length) and [`document_fingerprint`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LayoutCacheKey {
+    source: SourceFingerprint,
+    document_fingerprint: u64,
+    cursor: Option<usize>,
+    /// Width normalized with `max(1)`, matching layout's own clamping.
+    width: usize,
+    /// Tab width normalized with `max(1)`, matching layout's expansion.
+    tab_width: usize,
+    selection: Option<SourceRange>,
+    syntax_present: bool,
+    syntax_epoch: u64,
+}
+
+#[derive(Debug, Clone)]
+struct LayoutCacheEntry {
+    key: LayoutCacheKey,
+    model: RenderModel,
+}
+
+/// Small LRU cache over [`crate::layout_with_syntax`] results, with
+/// counters.
+///
+/// Retains up to a fixed number of recent models (default
+/// [`DEFAULT_LAYOUT_CACHE_CAPACITY`]). A call whose key matches a
+/// retained entry returns a clone of its model (a hit); any mismatch
+/// recomputes (a miss). Hits promote their entry to
+/// most-recently-used; inserting past capacity evicts the
+/// least-recently-used entry.
+///
+/// Staleness contract: a highlighter is an opaque `&dyn`; it cannot be
+/// hashed, so callers MUST bump `syntax_epoch` whenever the effective
+/// highlighter or language state changes. Keying on hashes carries the
+/// documented collision risk on [`SourceFingerprint`].
+///
+/// Cost note: computing the key hashes the source and the block texts
+/// (O(source + document text)), and a hit clones the whole
+/// [`RenderModel`]; a miss clones once to retain the entry.
+#[derive(Debug, Clone)]
+pub struct LayoutCache {
+    capacity: usize,
+    /// Front is least-recently-used, back is most-recently-used.
+    entries: Vec<LayoutCacheEntry>,
+    hits: u64,
+    misses: u64,
+}
+
+impl Default for LayoutCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LayoutCache {
+    /// Creates an empty cache retaining up to
+    /// [`DEFAULT_LAYOUT_CACHE_CAPACITY`] results.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_capacity(DEFAULT_LAYOUT_CACHE_CAPACITY)
+    }
+
+    /// Creates an empty cache retaining up to `capacity` results.
+    /// `capacity == 0` disables retention.
+    #[must_use]
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            capacity,
+            entries: Vec::new(),
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    /// Maximum number of retained results.
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Cumulative hit/miss counters and current entry count.
+    #[must_use]
+    pub fn stats(&self) -> CacheStats {
+        CacheStats {
+            hits: self.hits,
+            misses: self.misses,
+            entries: self.entries.len(),
+        }
+    }
+
+    /// Drops every retained entry and resets the counters to zero.
+    /// The capacity is preserved.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.hits = 0;
+        self.misses = 0;
+    }
+
+    /// Lays out like [`crate::layout_with_syntax`], consulting this
+    /// cache first.
+    ///
+    /// `syntax_epoch` identifies the effective syntax state: callers
+    /// MUST bump it whenever the highlighter or its language state
+    /// changes in a way that could alter output for otherwise identical
+    /// inputs. `0` is a fine constant while highlighting never changes
+    /// (see [`LayoutCache::layout_cached_without_syntax`]).
+    #[must_use]
+    pub fn layout_cached(
+        &mut self,
+        document: &Document,
+        source: &str,
+        cursor: Option<usize>,
+        opts: LayoutOptions,
+        highlighter: Option<&dyn SyntaxHighlighter>,
+        syntax_epoch: u64,
+    ) -> RenderModel {
+        let key = LayoutCacheKey {
+            source: SourceFingerprint::new(source, document.revision),
+            document_fingerprint: document_fingerprint(document),
+            cursor,
+            width: opts.width.max(1),
+            tab_width: opts.tab_width.max(1),
+            selection: opts.selection,
+            syntax_present: highlighter.is_some(),
+            syntax_epoch,
+        };
+        if let Some(index) = self.entries.iter().position(|entry| entry.key == key) {
+            self.hits = self.hits.saturating_add(1);
+            let entry = self.entries.remove(index);
+            let model = entry.model.clone();
+            self.entries.push(entry);
+            return model;
+        }
+
+        self.misses = self.misses.saturating_add(1);
+        let model = layout_with_syntax(document, source, cursor, opts, highlighter);
+        if self.capacity > 0 {
+            self.entries.push(LayoutCacheEntry {
+                key,
+                model: model.clone(),
+            });
+            while self.entries.len() > self.capacity {
+                self.entries.remove(0);
+            }
+        }
+        model
+    }
+
+    /// [`LayoutCache::layout_cached`] with no highlighter and a constant
+    /// `syntax_epoch` of `0`.
+    #[must_use]
+    pub fn layout_cached_without_syntax(
+        &mut self,
+        document: &Document,
+        source: &str,
+        cursor: Option<usize>,
+        opts: LayoutOptions,
+    ) -> RenderModel {
+        self.layout_cached(document, source, cursor, opts, None, 0)
+    }
+}

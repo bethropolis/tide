@@ -1,0 +1,331 @@
+//! pulldown-cmark event handling: the [`run`] loop dispatching
+//! `Start`/`End`/text events into the frame stack, list/table contexts,
+//! and finished blocks.
+
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, Parser, Tag, TagEnd};
+use tide_document::{BlockKind, InlineKind, InlineSpan, TableAlign, TableCellInfo, TaskState};
+use tide_markdown_api::{Document, Revision, SourceRange};
+
+use crate::emit;
+use crate::frame::{Frame, enclosing_container, nearest_leaf};
+use crate::inline;
+
+/// Open table context: column alignments from `Tag::Table`, plus the
+/// running column index and whether the head row is currently open.
+struct TableCtx {
+    alignments: Vec<TableAlign>,
+    in_head: bool,
+    column: usize,
+}
+
+fn to_table_align(align: Alignment) -> TableAlign {
+    match align {
+        Alignment::None => TableAlign::None,
+        Alignment::Left => TableAlign::Left,
+        Alignment::Center => TableAlign::Center,
+        Alignment::Right => TableAlign::Right,
+    }
+}
+
+/// Ordered-list context while inside a `Tag::List`.
+struct ListCtx {
+    ordered: bool,
+    next_number: u64,
+}
+
+/// Runs the parser over `source`, producing the semantic [`Document`].
+pub(crate) fn run(source: &str, revision: Revision, options: pulldown_cmark::Options) -> Document {
+    let parser = Parser::new_ext(source, options);
+    let mut document = Document::new(revision);
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut lists: Vec<ListCtx> = Vec::new();
+    let mut tables: Vec<TableCtx> = Vec::new();
+
+    for (event, range) in parser.into_offset_iter() {
+        match event {
+            Event::Start(tag) => {
+                let in_quote = stack.iter().any(|f| f.in_blockquote);
+                match tag {
+                    Tag::Paragraph => {
+                        // A paragraph directly inside a list item (loose
+                        // list) or a footnote definition carries no block
+                        // of its own in Tide's flat model: its text flows
+                        // into the enclosing item/definition block via
+                        // append_mapped's nearest-leaf rule. A blockquote
+                        // paragraph instead keeps its own block (with
+                        // nesting depth); `in_quote` is checked first, so
+                        // a quoted paragraph inside a list item stays a
+                        // blockquote block.
+                        if in_quote {
+                            let level =
+                                u8::try_from(stack.iter().filter(|f| f.in_blockquote).count())
+                                    .unwrap_or(u8::MAX);
+                            stack.push(Frame::leaf(BlockKind::BlockQuote { level }, range.start));
+                        } else if enclosing_container(&stack) {
+                            if let Some(frame) = nearest_leaf(&mut stack)
+                                && !frame.text.is_empty()
+                                && !frame.text.ends_with([' ', '\n'])
+                            {
+                                frame.text.push(' ');
+                                frame.grapheme_sources.push(SourceRange {
+                                    start: range.start,
+                                    end: range.start,
+                                });
+                            }
+                            stack.push(Frame::structural(range.start));
+                        } else {
+                            stack.push(Frame::leaf(BlockKind::Paragraph, range.start));
+                        }
+                    }
+                    Tag::Heading { level, .. } => stack.push(Frame::leaf(
+                        BlockKind::Heading { level: level as u8 },
+                        range.start,
+                    )),
+                    Tag::CodeBlock(kind) => {
+                        let (language, fenced) = match kind {
+                            CodeBlockKind::Fenced(info) => {
+                                let lang = info
+                                    .split_whitespace()
+                                    .next()
+                                    .map(ToOwned::to_owned)
+                                    .filter(|s| !s.is_empty());
+                                (lang, true)
+                            }
+                            CodeBlockKind::Indented => (None, false),
+                        };
+                        stack.push(Frame::leaf(
+                            BlockKind::CodeBlock { language, fenced },
+                            range.start,
+                        ));
+                    }
+                    Tag::Item => {
+                        // Nesting depth is encoded as indentation in the
+                        // rendered prefix ("  - " for a second-level
+                        // item); layout renders the prefix verbatim and
+                        // indents wrapped continuation lines to match.
+                        // `list_depth` is the same depth machine-readably:
+                        // 1-based (`lists.len()`), 0 only when no list is
+                        // open (defensive; pulldown always opens one).
+                        let indent = "  ".repeat(lists.len().saturating_sub(1));
+                        let list_depth = u8::try_from(lists.len()).unwrap_or(u8::MAX);
+                        let prefix = match lists.last_mut() {
+                            Some(ctx) if ctx.ordered => {
+                                let p = format!("{}. ", ctx.next_number);
+                                ctx.next_number += 1;
+                                format!("{indent}{p}")
+                            }
+                            Some(_) => format!("{indent}- "),
+                            None => "- ".to_owned(),
+                        };
+                        let mut frame = Frame::leaf(BlockKind::ListItem { prefix }, range.start);
+                        frame.list_depth = list_depth;
+                        stack.push(frame);
+                    }
+                    Tag::FootnoteDefinition(label) => {
+                        // Tide has no footnote-definition block kind; the
+                        // definition is kept as an `Other` leaf so its
+                        // paragraphs merge into it (see Tag::Paragraph)
+                        // instead of being dropped. The bare label is
+                        // carried machine-readably in `footnote_label`.
+                        let mut frame = Frame::leaf(BlockKind::Other, range.start);
+                        frame.footnote_label = inline::non_empty(&label);
+                        stack.push(frame);
+                    }
+                    Tag::Table(alignments) => {
+                        // pulldown 0.13: `Tag::Table(Vec<Alignment>)`
+                        // carries one alignment per column, in order.
+                        tables.push(TableCtx {
+                            alignments: alignments.into_iter().map(to_table_align).collect(),
+                            in_head: false,
+                            column: 0,
+                        });
+                        stack.push(Frame::structural(range.start));
+                    }
+                    Tag::TableHead => {
+                        // The head row's cells sit directly under
+                        // `TableHead` (pulldown converts the header
+                        // `TableRow` node into `TableHead`); body rows
+                        // arrive as `TableRow`s. Either way the next
+                        // cell is column 0.
+                        if let Some(ctx) = tables.last_mut() {
+                            ctx.in_head = true;
+                            ctx.column = 0;
+                        }
+                        stack.push(Frame::structural(range.start));
+                    }
+                    Tag::TableRow => {
+                        if let Some(ctx) = tables.last_mut() {
+                            ctx.column = 0;
+                        }
+                        stack.push(Frame::structural(range.start));
+                    }
+                    Tag::TableCell => {
+                        let mut frame = Frame::leaf(BlockKind::TableCell, range.start);
+                        if let Some(ctx) = tables.last_mut() {
+                            let column = ctx.column;
+                            ctx.column += 1;
+                            frame.table_cell = Some(TableCellInfo {
+                                header: ctx.in_head,
+                                align: ctx.alignments.get(column).copied().unwrap_or_default(),
+                                column,
+                            });
+                        } else {
+                            // Cell outside any `Tag::Table` (should not
+                            // happen): still a table cell, at column 0
+                            // with no declared alignment.
+                            frame.table_cell = Some(TableCellInfo {
+                                header: false,
+                                align: TableAlign::None,
+                                column: 0,
+                            });
+                        }
+                        stack.push(frame);
+                    }
+                    Tag::HtmlBlock => {
+                        stack.push(Frame::leaf(BlockKind::HtmlBlock, range.start));
+                    }
+                    Tag::BlockQuote(_) => stack.push(Frame::blockquote(range.start)),
+                    Tag::List(start) => {
+                        lists.push(ListCtx {
+                            ordered: start.is_some(),
+                            next_number: start.unwrap_or(1),
+                        });
+                        stack.push(Frame::structural(range.start));
+                    }
+                    Tag::Emphasis
+                    | Tag::Strong
+                    | Tag::Strikethrough
+                    | Tag::Link { .. }
+                    | Tag::Image { .. } => {
+                        // pulldown 0.13 `Tag::Link`/`Tag::Image` carry
+                        // `{ link_type, dest_url, title, id }`; `title`
+                        // and `id` are empty when absent (see
+                        // `non_empty`). Emphasis-like tags carry none.
+                        if let Some(open) = inline::open_inline(&tag, range.start)
+                            && let Some(frame) = nearest_leaf(&mut stack)
+                        {
+                            frame.inline_stack.push(open);
+                        }
+                        stack.push(Frame::structural(range.start));
+                    }
+                    // Structural tags we don't model as blocks in v1
+                    // (table/head/row, footnote definitions, metadata).
+                    _ => stack.push(Frame::structural(range.start)),
+                }
+            }
+            Event::End(tag_end) => match tag_end {
+                TagEnd::Emphasis
+                | TagEnd::Strong
+                | TagEnd::Strikethrough
+                | TagEnd::Link
+                | TagEnd::Image => {
+                    inline::finish_inline(&mut stack, range.end);
+                    stack.pop();
+                }
+                TagEnd::List(_) => {
+                    lists.pop();
+                    stack.pop();
+                }
+                TagEnd::Table => {
+                    tables.pop();
+                    stack.pop();
+                }
+                TagEnd::TableHead => {
+                    if let Some(ctx) = tables.last_mut() {
+                        ctx.in_head = false;
+                    }
+                    stack.pop();
+                }
+                TagEnd::TableRow => {
+                    stack.pop();
+                }
+                _ => {
+                    if let Some(frame) = stack.pop()
+                        && let Some(block) = emit::block_from_frame(frame, range.end)
+                    {
+                        document.blocks.push(block);
+                    }
+                }
+            },
+            Event::Code(text) => {
+                inline::append_mapped(&mut stack, source, &text, range.clone());
+                if let Some(frame) = nearest_leaf(&mut stack) {
+                    frame.inlines.push(InlineSpan {
+                        kind: InlineKind::Code,
+                        source: SourceRange {
+                            start: range.start,
+                            end: range.end,
+                        },
+                        text: text.to_string(),
+                        destination: None,
+                        title: None,
+                        label: None,
+                    });
+                }
+            }
+            Event::Text(text) | Event::InlineMath(text) | Event::DisplayMath(text) => {
+                inline::append_mapped(&mut stack, source, &text, range.clone());
+            }
+            Event::Html(text) => {
+                inline::append_mapped(&mut stack, source, &text, range.clone());
+            }
+            Event::SoftBreak => {
+                inline::append_mapped(&mut stack, source, " ", range.clone());
+            }
+            Event::HardBreak => {
+                inline::append_mapped(&mut stack, source, "\n", range.clone());
+            }
+            Event::InlineHtml(_) => {}
+            Event::FootnoteReference(label) => {
+                // Keep the reference visible in the plain text (as its
+                // label) instead of gluing surrounding words together.
+                // The mapped range is the whole `[^label]` reference.
+                // The bare label is available in the event, so it is
+                // stored in both `text` and `label` on a
+                // FootnoteReference span with no destination/title —
+                // see `InlineSpan::label`. Destination-requiring
+                // queries (`links_in_block`) exclude it.
+                inline::append_mapped(&mut stack, source, &label, range.clone());
+                if let Some(frame) = nearest_leaf(&mut stack) {
+                    frame.inlines.push(InlineSpan {
+                        kind: InlineKind::FootnoteReference,
+                        source: SourceRange {
+                            start: range.start,
+                            end: range.end,
+                        },
+                        text: label.to_string(),
+                        destination: None,
+                        title: None,
+                        label: Some(label.to_string()),
+                    });
+                }
+            }
+            Event::Rule => {
+                document.blocks.push(emit::thematic_break(&range));
+            }
+            Event::TaskListMarker(checked) => {
+                // pulldown 0.13 emits `TaskListMarker(bool)` (true =
+                // checked) under ENABLE_TASKLISTS. The rendered text
+                // marker (`[x] ` / `[ ] `) is kept verbatim for layout
+                // compatibility, and the same event sets the
+                // machine-readable `task` field on the enclosing leaf
+                // (see `append_task_marker`).
+                let marker = if checked { "[x] " } else { "[ ] " };
+                let task = if checked {
+                    TaskState::Checked
+                } else {
+                    TaskState::Unchecked
+                };
+                inline::append_task_marker(&mut stack, source, marker, task, range.clone());
+            }
+        }
+    }
+
+    // Container blocks (list items, footnote definitions) end *after*
+    // blocks nested inside them, so emission order is not document
+    // order for nested lists. A stable sort by source start restores
+    // it; sibling blocks are already ascending and unaffected.
+    emit::sort_document_order(&mut document);
+
+    document
+}

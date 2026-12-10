@@ -10,6 +10,7 @@ name = "tide_layout"
 path = "src/lib.rs"
 
 [dependencies]
+tide_markdown_api = { workspace = true }
 tide_syntax_api = { workspace = true }
 tide_document = { workspace = true }
 tide_text = { workspace = true }
