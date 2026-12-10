@@ -140,6 +140,7 @@ start expanded). Directories start expanded.
 | Key | Action (while sidebar open) |
 |---|---|
 | Up / Down | Move selection over visible entries |
+| PageUp / PageDown | Move selection by one visible page (clamped at both ends) |
 | Left | Collapse selected directory (on a file, falls through to cursor movement) |
 | Right | Expand selected directory (on a file, falls through) |
 | Enter | Toggle directory, or open file and close the sidebar |
@@ -269,6 +270,11 @@ Not yet wired into the app (library implementations exist):
 - Explorer sidebar clicks select a row, and a second click on the
   already-selected row activates it; there is no double-click timing
   (activation is purely based on the current selection).
+- Explorer PageUp/PageDown move the selection by one visible page,
+  but the sidebar has no scroll window: on a tree taller than the
+  terminal the selection can move past the drawn rows (the same
+  pre-existing limitation as Down). Home/End still fall through to
+  document cursor movement while the sidebar is open.
 - No configurable keybindings, no LSP, no Tokio/async runtime, no plugin
   execution.
 - Full reparse and relayout on every edit (see `LayoutCache` above).

@@ -1342,6 +1342,10 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// Explorer-modal key handling. Keys (documented behaviour):
     ///
     /// - `Up` / `Down`: move the selection over visible entries.
+    /// - `PageUp` / `PageDown`: move the selection by one visible
+    ///   page (`body_rows()` entries, clamped at both ends; a no-op
+    ///   on an empty tree). Consumed while the sidebar is open, so
+    ///   document paging is unavailable until it is closed.
     /// - `Left`: collapse the selected directory (consumed even if
     ///   already collapsed); on a file, falls through to editing.
     /// - `Right`: expand the selected directory (consumed even if
@@ -1378,6 +1382,23 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                 let len = self.visible_explorer_entries().len();
                 if len > 0 {
                     self.explorer_selected = self.explorer_selected.saturating_add(1).min(len - 1);
+                }
+                Ok(Some(Action::Redraw))
+            }
+            KeyCode::PageUp => {
+                let page = self.body_rows();
+                self.explorer_selected = self.explorer_selected.saturating_sub(page);
+                Ok(Some(Action::Redraw))
+            }
+            KeyCode::PageDown => {
+                let len = self.visible_explorer_entries().len();
+                if len > 0 {
+                    let page = self.body_rows();
+                    self.explorer_selected = self
+                        .explorer_selected
+                        .min(len - 1)
+                        .saturating_add(page)
+                        .min(len - 1);
                 }
                 Ok(Some(Action::Redraw))
             }
@@ -2948,6 +2969,60 @@ mod tests {
         app.handle_event(key(KC::Right))
             .expect("right falls through");
         assert_eq!(app.cursor_byte(), cursor + 1);
+    }
+
+    #[test]
+    fn explorer_page_up_down_move_by_visible_page_and_clamp() {
+        // `make_app` is 40x10: body height 9, so one page step in the
+        // sidebar is 9 entries (the same `body_rows()` page the
+        // palette and document paging use).
+        let root = PathBuf::from("/root");
+        let entries: Vec<(PathBuf, bool)> = (0..20)
+            .map(|i| (root.join(format!("f{i:02}.md")), false))
+            .collect();
+        let tree = tide_explorer::ExplorerTree::build(root.clone(), entries);
+        let mut app = make_app("hello").with_explorer(tree);
+        app.handle_event(ctrl_key('e')).expect("open explorer");
+        assert_eq!(app.view().overlay.sidebar.len(), 20);
+        assert_eq!(app.view().overlay.sidebar_selected, 0);
+        app.handle_event(key(KC::PageDown)).expect("page down");
+        assert_eq!(app.view().overlay.sidebar_selected, 9);
+        app.handle_event(key(KC::PageDown)).expect("page down");
+        assert_eq!(app.view().overlay.sidebar_selected, 18);
+        // PageDown clamps at the last entry instead of wrapping.
+        app.handle_event(key(KC::PageDown))
+            .expect("page down clamps");
+        app.handle_event(key(KC::PageDown))
+            .expect("page down stays clamped");
+        assert_eq!(app.view().overlay.sidebar_selected, 19);
+        app.handle_event(key(KC::PageUp)).expect("page up");
+        assert_eq!(app.view().overlay.sidebar_selected, 10);
+        // PageUp clamps at the first entry instead of wrapping.
+        for _ in 0..3 {
+            app.handle_event(key(KC::PageUp)).expect("page up clamps");
+        }
+        assert_eq!(app.view().overlay.sidebar_selected, 0);
+        // Paging the sidebar must not move the document cursor,
+        // open anything, or close the sidebar.
+        assert_eq!(app.buffer_text(), "hello", "paging must not edit");
+        assert_eq!(app.cursor_byte(), 0, "paging must not move cursor");
+        assert!(app.is_explorer_open());
+    }
+
+    #[test]
+    fn explorer_paging_with_no_entries_is_a_noop() {
+        let root = PathBuf::from("/root");
+        let tree = tide_explorer::ExplorerTree::build(root, []);
+        let mut app = make_app("hello").with_explorer(tree);
+        app.handle_event(ctrl_key('e')).expect("open explorer");
+        assert!(app.view().overlay.sidebar.is_empty());
+        app.handle_event(key(KC::PageDown))
+            .expect("page down on empty");
+        app.handle_event(key(KC::PageUp)).expect("page up on empty");
+        assert_eq!(app.view().overlay.sidebar_selected, 0);
+        assert_eq!(app.buffer_text(), "hello", "paging must not edit");
+        assert_eq!(app.cursor_byte(), 0, "paging must not move cursor");
+        assert!(app.is_explorer_open());
     }
 
     #[test]

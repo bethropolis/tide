@@ -10,6 +10,8 @@ arrows move its selection by one item, PageUp/PageDown by one visible
 page (clamped at both ends), Enter opens the selected file, and a
 mouse click on a drawn palette item opens that file (clicks elsewhere
 while the palette is open are ignored). In the
-explorer sidebar a mouse click selects the clicked row; clicking the
-already-selected row again activates it like Enter (toggles a
-directory, or opens a file and closes the sidebar).
+explorer sidebar Up/Down move its selection by one entry and
+PageUp/PageDown by one visible page (clamped at both ends, consumed
+while the sidebar is open); a mouse click selects the clicked row;
+clicking the already-selected row again activates it like Enter
+(toggles a directory, or opens a file and closes the sidebar).
