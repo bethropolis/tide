@@ -14,7 +14,7 @@
 use std::sync::OnceLock;
 
 use syntect::parsing::{ParseState, ScopeStack, SyntaxSet};
-use tide_syntax_api::{HighlightedSpan, SourceRange, SyntaxHighlighter, style};
+use tide_syntax_api::{ByteOffset, HighlightedSpan, SourceRange, SyntaxHighlighter, style};
 
 /// Shared default syntax set, loaded (decompressed) at most once.
 /// Parsing against a shared set is read-only; per-highlight state
@@ -59,10 +59,7 @@ impl SyntaxHighlighter for SyntectHighlighter {
                 Ok(ops) => push_line_spans(&mut spans, &mut scope_stack, line, line_start, &ops),
                 Err(_) => push_span(
                     &mut spans,
-                    SourceRange {
-                        start: line_start,
-                        end: line_start + line.len(),
-                    },
+                    byte_range(line_start, line_start + line.len()),
                     style::PLAIN,
                     line,
                 ),
@@ -105,6 +102,18 @@ fn find_syntax<'a>(
     })
 }
 
+/// Wraps raw `usize` byte positions (syntect op positions and
+/// `&str` line/segment arithmetic) as a typed [`SourceRange`].
+/// Internal arithmetic stays `usize`; wrapping happens only here,
+/// at span construction, so `start <= end` holds by construction
+/// at every call site (segments are clamped to the line).
+fn byte_range(start: usize, end: usize) -> SourceRange {
+    SourceRange {
+        start: ByteOffset::from(start),
+        end: ByteOffset::from(end),
+    }
+}
+
 /// Appends one merged span, extending the previous span when it is
 /// contiguous and shares the style.
 fn push_span(spans: &mut Vec<HighlightedSpan>, range: SourceRange, style: &str, text: &str) {
@@ -145,10 +154,7 @@ fn push_line_spans(
             let style = style_for_stack(scope_stack, &line[segment_start..pos]);
             push_span(
                 spans,
-                SourceRange {
-                    start: line_start + segment_start,
-                    end: line_start + pos,
-                },
+                byte_range(line_start + segment_start, line_start + pos),
                 style,
                 &line[segment_start..pos],
             );
@@ -169,10 +175,7 @@ fn push_line_spans(
         let style = style_for_stack(scope_stack, &line[segment_start..]);
         push_span(
             spans,
-            SourceRange {
-                start: line_start + segment_start,
-                end: line_start + line.len(),
-            },
+            byte_range(line_start + segment_start, line_start + line.len()),
             style,
             &line[segment_start..],
         );
@@ -292,11 +295,11 @@ mod tests {
     use super::*;
 
     fn text_of<'a>(source: &'a str, span: &HighlightedSpan) -> &'a str {
-        &source[span.range.start..span.range.end]
+        &source[span.range.to_std_range()]
     }
 
     fn assert_partitions(source: &str, spans: &[HighlightedSpan]) {
-        let mut offset = 0usize;
+        let mut offset = ByteOffset::ZERO;
         let mut joined = String::new();
         for span in spans {
             assert_eq!(span.range.start, offset, "gap/overlap before {span:?}");
@@ -305,7 +308,7 @@ mod tests {
             joined.push_str(&span.text);
             offset = span.range.end;
         }
-        assert_eq!(offset, source.len());
+        assert_eq!(offset, ByteOffset::from(source.len()));
         assert_eq!(joined, source);
     }
 
@@ -368,8 +371,8 @@ mod tests {
             .iter()
             .find(|s| s.style == "comment" && s.text.starts_with("// hello"))
             .unwrap_or_else(|| panic!("comment span in {spans:?}"));
-        assert_eq!(comment.range.start, 0);
-        assert!(comment.range.end >= "// hello".len());
+        assert_eq!(comment.range.start, ByteOffset::ZERO);
+        assert!(comment.range.end.get() >= "// hello".len());
         assert_eq!(text_of(source, comment), comment.text);
 
         for keyword in ["pub", "fn"] {
@@ -460,10 +463,10 @@ mod tests {
             .iter()
             .find(|s| s.style == "comment" && s.text.contains("café"))
             .unwrap_or_else(|| panic!("comment span in {spans:?}"));
-        assert_eq!(comment.range.start, 0);
+        assert_eq!(comment.range.start, ByteOffset::ZERO);
         // Byte length, not char count: "é" in "// café" is 2 bytes,
         // so the comment text covers at least 8 bytes.
-        assert!(comment.range.end >= 8, "{comment:?}");
+        assert!(comment.range.end.get() >= 8, "{comment:?}");
         assert!(comment.text.starts_with("// café"), "{comment:?}");
     }
 
