@@ -362,16 +362,15 @@ mod tests {
         assert_eq!(position_of_source(&m, source.len() + 1), None);
         assert_eq!(position_of_source_snapped(&m, source.len() + 1), None);
 
-        // EOF after a trailing newline rests at the end of the last line
-        // (there is no extra visual line for it).
+        // With no cursor, the paragraph renders joined as one visual
+        // line ("hi bye" — the soft line break becomes a space), so
+        // EOF rests just after the final grapheme on that line.
         let source = "hi\nbye";
         let m = model(source, None, 40);
+        assert_eq!(m.lines.len(), 1, "rendered paragraph is one line");
         assert_eq!(
             position_of_source(&m, source.len()),
-            Some(CellPosition {
-                line: m.lines.len() - 1,
-                column: 3
-            })
+            Some(CellPosition { line: 0, column: 6 })
         );
     }
 

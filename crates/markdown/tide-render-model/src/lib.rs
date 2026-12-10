@@ -267,7 +267,9 @@ mod tests {
 
     #[test]
     fn palette_window_capacity_larger_than_items_shows_all() {
-        for capacity in [1_usize, 3, 100] {
+        // Capacity below the item count windows; at/above it, all show.
+        assert_eq!(palette_window(3, 0, 0, 1), (0, 1));
+        for capacity in [3_usize, 100] {
             assert_eq!(palette_window(3, 0, 0, capacity), (0, 3));
             assert_eq!(palette_window(3, 2, 99, capacity.max(3)), (0, 3));
         }

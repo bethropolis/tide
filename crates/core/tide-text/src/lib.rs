@@ -375,7 +375,11 @@ mod tests {
         assert_eq!(display_col_to_byte(s, 1, 1), 1);
         // tab_width 8: tab occupies cols 1..9.
         assert_eq!(byte_to_display_col(s, 2, 8), 9);
-        assert_eq!(display_col_to_byte(s, 8, 8), 1);
+        assert_eq!(
+            display_col_to_byte(s, 8, 8),
+            2,
+            "inside the flat tab span resolves forward, as at width 4"
+        );
         assert_eq!(display_col_to_byte(s, 9, 8), 2);
         // A leading tab occupies cols 0..width.
         assert_eq!(display_col_to_byte("\tb", 0, 8), 0);
