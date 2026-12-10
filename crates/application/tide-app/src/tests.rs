@@ -20,6 +20,16 @@ fn make_app(source: &str) -> App<CropBuffer, PulldownParser> {
     .expect("app")
 }
 
+/// Icon `tide-explorer` assigns to a `.txt` file (extension keyed).
+fn txt_file_icon() -> char {
+    tide_explorer::file_icon(std::path::Path::new("notes.txt"))
+}
+
+/// Icon `tide-explorer` assigns to a `.rs` file (extension keyed).
+fn rs_file_icon() -> char {
+    tide_explorer::file_icon(std::path::Path::new("main.rs"))
+}
+
 fn key(code: KC) -> TerminalEvent {
     TerminalEvent::Key(KE::press(code, tide_terminal_api::Modifiers::from_bits(0)))
 }
@@ -533,7 +543,10 @@ fn palette_open_filter_and_enter_opens_file() {
         assert_eq!(palette.query, "alp");
         assert_eq!(
             palette.items,
-            vec![alpha.display().to_string(), alpine.display().to_string()]
+            vec![
+                format!("\u{E73E} {}", alpha.display()),
+                format!("\u{E73E} {}", alpine.display())
+            ]
         );
     }
     // Backspace widens the filter again.
@@ -763,7 +776,11 @@ fn palette_uses_attached_matcher() {
     let palette = app.view().overlay.palette.clone().expect("palette");
     assert_eq!(
         palette.items,
-        vec!["/x/three.md", "/x/two.md", "/x/one.md"],
+        vec![
+            "\u{E73E} /x/three.md",
+            "\u{E73E} /x/two.md",
+            "\u{E73E} /x/one.md"
+        ],
         "matcher order must be honoured"
     );
 }
@@ -783,7 +800,7 @@ fn explorer_toggle_navigate_and_enter_opens_file() {
     assert!(app.is_explorer_open());
     {
         let view = app.view();
-        assert_eq!(view.overlay.sidebar, vec!["a.md", "b.md"]);
+        assert_eq!(view.overlay.sidebar, vec!["\u{E73E} a.md", "\u{E73E} b.md"]);
         assert_eq!(view.overlay.sidebar_selected, 0);
     }
     app.handle_event(key(KC::Down)).expect("down");
@@ -815,7 +832,13 @@ fn explorer_can_start_open_with_explorer_open() {
         .with_explorer(tree)
         .with_explorer_open(true);
     assert!(app.is_explorer_open());
-    assert_eq!(app.view().overlay.sidebar, vec!["a.txt", "b.txt"]);
+    assert_eq!(
+        app.view().overlay.sidebar,
+        vec![
+            format!("{} a.txt", txt_file_icon()),
+            format!("{} b.txt", txt_file_icon())
+        ]
+    );
     // Ctrl+E toggles it closed from the startup-open state.
     app.handle_event(ctrl_key('e')).expect("close explorer");
     assert!(!app.is_explorer_open());
@@ -836,7 +859,11 @@ fn explorer_sidebar_indents_and_marks_directories() {
     app.handle_event(ctrl_key('e')).expect("open");
     assert_eq!(
         app.view().overlay.sidebar,
-        vec!["src/", "  main.rs", "a.txt"]
+        vec![
+            format!("\u{F07C} src/"),
+            format!("  {} main.rs", rs_file_icon()),
+            format!("{} a.txt", txt_file_icon())
+        ]
     );
 }
 
@@ -1063,12 +1090,23 @@ fn explorer_left_collapses_right_expands_and_enter_toggles() {
     // Default expand-all: everything visible, `src` first.
     assert_eq!(
         app.view().overlay.sidebar,
-        vec!["src/", "  lib.rs", "  main.rs", "a.txt"]
+        vec![
+            format!("\u{F07C} src/"),
+            format!("  {} lib.rs", rs_file_icon()),
+            format!("  {} main.rs", rs_file_icon()),
+            format!("{} a.txt", txt_file_icon())
+        ]
     );
     assert!(app.explorer_expansion().is_expanded(&root.join("src")));
     // Left collapses the selected directory.
     app.handle_event(key(KC::Left)).expect("collapse");
-    assert_eq!(app.view().overlay.sidebar, vec!["src/", "a.txt"]);
+    assert_eq!(
+        app.view().overlay.sidebar,
+        vec![
+            format!("\u{F07B} src/"),
+            format!("{} a.txt", txt_file_icon())
+        ]
+    );
     assert!(!app.explorer_expansion().is_expanded(&root.join("src")));
     // Right expands it again.
     app.handle_event(key(KC::Right)).expect("expand");
@@ -1076,7 +1114,13 @@ fn explorer_left_collapses_right_expands_and_enter_toggles() {
     // Enter toggles a directory without closing the sidebar.
     app.handle_event(key(KC::Enter)).expect("toggle");
     assert!(app.is_explorer_open());
-    assert_eq!(app.view().overlay.sidebar, vec!["src/", "a.txt"]);
+    assert_eq!(
+        app.view().overlay.sidebar,
+        vec![
+            format!("\u{F07B} src/"),
+            format!("{} a.txt", txt_file_icon())
+        ]
+    );
     app.handle_event(key(KC::Enter)).expect("toggle back");
     assert_eq!(app.view().overlay.sidebar.len(), 4);
     // Down onto a file: Left/Right fall through to editing.
@@ -1184,14 +1228,24 @@ fn explorer_second_click_on_directory_toggles_it() {
     app.handle_event(ctrl_key('e')).expect("open explorer");
     assert_eq!(
         app.view().overlay.sidebar,
-        vec!["src/", "  main.rs", "a.txt"]
+        vec![
+            format!("\u{F07C} src/"),
+            format!("  {} main.rs", rs_file_icon()),
+            format!("{} a.txt", txt_file_icon())
+        ]
     );
     // Row 0 (`src/`) is initially selected, so clicking it
     // activates it: collapses without closing the sidebar.
     app.handle_event(mouse_down(0, 0))
         .expect("click selected dir");
     assert!(app.is_explorer_open());
-    assert_eq!(app.view().overlay.sidebar, vec!["src/", "a.txt"]);
+    assert_eq!(
+        app.view().overlay.sidebar,
+        vec![
+            format!("\u{F07B} src/"),
+            format!("{} a.txt", txt_file_icon())
+        ]
+    );
     assert!(!app.explorer_expansion().is_expanded(&root.join("src")));
     // Clicking it again (still selected) expands it back.
     app.handle_event(mouse_down(0, 0)).expect("click again");
@@ -1421,7 +1475,14 @@ fn explorer_down_uses_visible_entries_after_collapse() {
     let mut app = make_app("").with_explorer(tree);
     app.handle_event(ctrl_key('e')).expect("open");
     app.handle_event(key(KC::Enter)).expect("collapse src");
-    assert_eq!(app.view().overlay.sidebar, vec!["src/", "a.txt", "b.txt"]);
+    assert_eq!(
+        app.view().overlay.sidebar,
+        vec![
+            format!("\u{F07B} src/"),
+            format!("{} a.txt", txt_file_icon()),
+            format!("{} b.txt", txt_file_icon())
+        ]
+    );
     // Down walks only visible rows and clamps at the last one.
     for _ in 0..5 {
         app.handle_event(key(KC::Down)).expect("down");
@@ -1538,7 +1599,13 @@ fn refresh_explorer_and_files_preserves_collapsed_state_and_stays_functional() {
     app.handle_event(ctrl_key('e')).expect("open explorer");
     // Collapse `src` (selected row 0) via the explorer keys.
     app.handle_event(key(KC::Left)).expect("collapse src");
-    assert_eq!(app.view().overlay.sidebar, vec!["src/", "a.txt"]);
+    assert_eq!(
+        app.view().overlay.sidebar,
+        vec![
+            format!("\u{F07B} src/"),
+            format!("{} a.txt", txt_file_icon())
+        ]
+    );
     assert!(!app.explorer_expansion().is_expanded(&root.join("src")));
 
     // A watcher-style refresh: new file under src, new top file.
@@ -1562,7 +1629,14 @@ fn refresh_explorer_and_files_preserves_collapsed_state_and_stays_functional() {
     // Previously-collapsed `src` stays collapsed (new.rs hidden),
     // selection stays on `src/` (row 0), sidebar still shown.
     assert!(app.is_explorer_open());
-    assert_eq!(app.view().overlay.sidebar, vec!["src/", "a.txt", "b.txt"]);
+    assert_eq!(
+        app.view().overlay.sidebar,
+        vec![
+            format!("\u{F07B} src/"),
+            format!("{} a.txt", txt_file_icon()),
+            format!("{} b.txt", txt_file_icon())
+        ]
+    );
     assert_eq!(app.view().overlay.sidebar_selected, 0);
     // The app remains functional: editing still works...
     app.handle_event(key(KC::Char('!')))
@@ -1588,7 +1662,13 @@ fn refresh_explorer_and_files_without_previous_explorer_expands_all() {
     let mut app = make_app("");
     app.refresh_explorer_and_files(tree, vec![root.join("src/main.rs")]);
     app.handle_event(ctrl_key('e')).expect("open explorer");
-    assert_eq!(app.view().overlay.sidebar, vec!["src/", "  main.rs"]);
+    assert_eq!(
+        app.view().overlay.sidebar,
+        vec![
+            format!("\u{F07C} src/"),
+            format!("  {} main.rs", rs_file_icon())
+        ]
+    );
 }
 
 #[test]
@@ -1723,7 +1803,7 @@ fn paste_while_palette_open_edits_query_not_buffer() {
     assert!(!app.is_modified());
     let palette = app.view().overlay.palette.clone().expect("palette");
     assert_eq!(palette.query, "alpha", "CR/LF stripped, rest appended");
-    assert_eq!(palette.items, vec!["/x/alpha.md"]);
+    assert_eq!(palette.items, vec!["\u{E73E} /x/alpha.md"]);
     // Paste with the palette closed still inserts into the buffer.
     app.handle_event(key(KC::Esc)).expect("close palette");
     app.handle_event(TerminalEvent::Paste("!".to_owned()))
@@ -1863,5 +1943,135 @@ fn width_one_terminal_has_no_sidebar_so_click_lands_in_body() {
     assert!(
         app.explorer_expansion().is_expanded(&root.join("src")),
         "sidebar row must not have been toggled by the body click"
+    );
+}
+
+#[test]
+fn file_icons_on_by_default_sidebar_uses_nerd_font_glyphs() {
+    // Nerd Font icons are on by default (`Config::default()`): an
+    // expanded directory shows U+F07C (folder-open), a collapsed one
+    // U+F07B (folder), and a Markdown file U+E73E (dev-markdown).
+    let root = PathBuf::from("/root");
+    let tree = tide_explorer::ExplorerTree::build(
+        root.clone(),
+        [
+            (root.join("src/main.rs"), false),
+            (root.join("note.md"), false),
+        ],
+    );
+    let mut app = make_app("").with_explorer(tree);
+    assert!(app.config().editor.file_icons, "icons on by default");
+    app.handle_event(ctrl_key('e')).expect("open explorer");
+    assert_eq!(
+        app.view().overlay.sidebar,
+        vec![
+            format!("\u{F07C} src/"),
+            format!("  {} main.rs", rs_file_icon()),
+            format!("\u{E73E} note.md")
+        ]
+    );
+    // Collapsing `src` (selected row 0) flips it to the closed glyph.
+    app.handle_event(key(KC::Left)).expect("collapse src");
+    assert_eq!(
+        app.view().overlay.sidebar,
+        vec![format!("\u{F07B} src/"), format!("\u{E73E} note.md")]
+    );
+    assert!(
+        app.view().overlay.sidebar[0].starts_with('\u{F07B}'),
+        "collapsed dir line must start with U+F07B: {:?}",
+        app.view().overlay.sidebar
+    );
+}
+
+#[test]
+fn file_icons_off_sidebar_shows_plain_names() {
+    // Opt-out (`[editor] file_icons = false`): sidebar lines are
+    // exactly the legacy plain rendering, directories included.
+    let root = PathBuf::from("/root");
+    let tree = tide_explorer::ExplorerTree::build(
+        root.clone(),
+        [
+            (root.join("src/main.rs"), false),
+            (root.join("note.md"), false),
+        ],
+    );
+    let mut config = tide_config_model::Config::default();
+    config.editor.file_icons = false;
+    let mut app = make_app("").with_config(config).with_explorer(tree);
+    assert!(!app.config().editor.file_icons);
+    app.handle_event(ctrl_key('e')).expect("open explorer");
+    assert_eq!(
+        app.view().overlay.sidebar,
+        vec!["src/", "  main.rs", "note.md"]
+    );
+    app.handle_event(key(KC::Left)).expect("collapse src");
+    assert_eq!(app.view().overlay.sidebar, vec!["src/", "note.md"]);
+}
+
+#[test]
+fn palette_items_are_icon_prefixed_when_on_and_plain_when_off() {
+    let dir = unique_temp_dir("palette-icons");
+    let alpha = dir.join("alpha.md");
+    let beta = dir.join("beta.md");
+    std::fs::write(&alpha, "alpha body").expect("write alpha");
+    std::fs::write(&beta, "beta body").expect("write beta");
+    let files = vec![alpha.clone(), beta.clone()];
+
+    // Default (icons on): each item is "{icon} {path}".
+    let mut app = make_app("").with_files(files.clone());
+    app.handle_event(ctrl_key('p')).expect("open palette");
+    assert_eq!(
+        app.view().overlay.palette.as_ref().expect("palette").items,
+        vec![
+            format!("\u{E73E} {}", alpha.display()),
+            format!("\u{E73E} {}", beta.display())
+        ]
+    );
+    app.handle_event(key(KC::Esc)).expect("close palette");
+
+    // Opt-out: items are exactly the plain paths, unchanged.
+    let mut config = tide_config_model::Config::default();
+    config.editor.file_icons = false;
+    let mut app = make_app("").with_config(config).with_files(files);
+    app.handle_event(ctrl_key('p')).expect("open palette");
+    assert_eq!(
+        app.view().overlay.palette.as_ref().expect("palette").items,
+        vec![alpha.display().to_string(), beta.display().to_string()]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn toggling_expansion_flips_folder_glyph_in_sidebar_view() {
+    let root = PathBuf::from("/root");
+    let tree = tide_explorer::ExplorerTree::build(
+        root.clone(),
+        [
+            (root.join("src/main.rs"), false),
+            (root.join("a.txt"), false),
+        ],
+    );
+    let mut app = make_app("").with_explorer(tree);
+    app.handle_event(ctrl_key('e')).expect("open explorer");
+    // Expand-all wiring: `src` starts expanded (folder-open glyph).
+    assert_eq!(
+        app.view().overlay.sidebar[0],
+        format!("\u{F07C} src/"),
+        "expanded dir must use U+F07C"
+    );
+    // Enter toggles the selected directory: folder-open -> folder.
+    app.handle_event(key(KC::Enter)).expect("toggle collapse");
+    assert!(app.is_explorer_open());
+    assert_eq!(
+        app.view().overlay.sidebar[0],
+        format!("\u{F07B} src/"),
+        "collapsed dir must use U+F07B"
+    );
+    // Toggling again flips back to folder-open.
+    app.handle_event(key(KC::Enter)).expect("toggle expand");
+    assert_eq!(
+        app.view().overlay.sidebar[0],
+        format!("\u{F07C} src/"),
+        "re-expanded dir must use U+F07C again"
     );
 }

@@ -37,11 +37,22 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             match &self.explorer {
                 Some(_tree) => {
                     let flat = self.visible_explorer_entries();
+                    let file_icons = self.config.editor.file_icons;
                     let lines: Vec<String> = flat
                         .iter()
                         .map(|entry| {
                             let indent = "  ".repeat(entry.depth.saturating_sub(1));
-                            if entry.is_dir {
+                            if file_icons {
+                                if entry.is_dir {
+                                    let icon = tide_explorer::folder_icon(
+                                        self.explorer_expansion.is_expanded(&entry.path),
+                                    );
+                                    format!("{indent}{icon} {}/", entry.name)
+                                } else {
+                                    let icon = tide_explorer::file_icon(&entry.path);
+                                    format!("{indent}{icon} {}", entry.name)
+                                }
+                            } else if entry.is_dir {
                                 format!("{indent}{}/", entry.name)
                             } else {
                                 format!("{indent}{}", entry.name)
@@ -65,7 +76,13 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             items: state
                 .filtered
                 .iter()
-                .map(|path| path.display().to_string())
+                .map(|path| {
+                    if self.config.editor.file_icons {
+                        format!("{} {}", tide_explorer::file_icon(path), path.display())
+                    } else {
+                        path.display().to_string()
+                    }
+                })
                 .collect(),
             selected: state.selected,
             scroll_offset: state.scroll_offset,

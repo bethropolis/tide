@@ -16,6 +16,19 @@ while the sidebar is open); a mouse click selects the clicked row;
 clicking the already-selected row again activates it like Enter
 (toggles a directory, or opens a file and closes the sidebar).
 
+Nerd Font file icons are on by default: explorer sidebar lines and
+fuzzy palette items are prefixed with a single-glyph icon
+(`tide_explorer::file_icon` / `folder_icon`; directories keep their
+trailing `/`, and an expanded directory uses the folder-open glyph).
+This requires a terminal font with Nerd Font glyphs (private-use-area
+codepoints render as one cell). To render the plain legacy names
+instead, opt out in the configuration:
+
+```toml
+[editor]
+file_icons = false
+```
+
 Wave-2 notes (typed coordinates & shared geometry):
 
 - Source positions crossing into `tide-text`, `tide-history`,
