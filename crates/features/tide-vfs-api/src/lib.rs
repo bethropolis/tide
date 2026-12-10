@@ -46,6 +46,19 @@ pub enum VfsError {
         #[source]
         source: std::string::FromUtf8Error,
     },
+    /// The implementation does not support this operation (for
+    /// example a read-only or in-memory filesystem asked to write).
+    /// Distinct from [`VfsError::Io`] so callers can tell "this
+    /// provider cannot do that" from a genuine I/O failure — the
+    /// taxonomy leaves room here instead of faking an I/O error kind.
+    #[error("unsupported operation {operation} for {}", path.display())]
+    Unsupported {
+        /// Path the operation was attempted on.
+        path: PathBuf,
+        /// Name of the unsupported operation (for example
+        /// `"write_file"`).
+        operation: &'static str,
+    },
     /// Any other I/O failure.
     #[error("I/O error for {}: {source}", path.display())]
     Io {
@@ -79,9 +92,10 @@ impl VfsError {
     #[must_use]
     pub fn path(&self) -> &Path {
         match self {
-            Self::NotFound { path } | Self::NotAFile { path } | Self::NotADirectory { path } => {
-                path
-            }
+            Self::NotFound { path }
+            | Self::NotAFile { path }
+            | Self::NotADirectory { path }
+            | Self::Unsupported { path, .. } => path,
             Self::InvalidUtf8 { path, .. } | Self::Io { path, .. } => path,
         }
     }
@@ -101,6 +115,26 @@ pub enum FileKind {
     Other,
 }
 
+impl FileKind {
+    /// Whether this kind is a directory.
+    #[must_use]
+    pub fn is_dir(self) -> bool {
+        self == Self::Directory
+    }
+
+    /// Whether this kind is a regular file.
+    #[must_use]
+    pub fn is_file(self) -> bool {
+        self == Self::File
+    }
+
+    /// Whether this kind is a symbolic link.
+    #[must_use]
+    pub fn is_symlink(self) -> bool {
+        self == Self::Symlink
+    }
+}
+
 /// Metadata for a single path, without file contents.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Metadata {
@@ -117,19 +151,19 @@ impl Metadata {
     /// Whether this path is a directory.
     #[must_use]
     pub fn is_dir(&self) -> bool {
-        self.kind == FileKind::Directory
+        self.kind.is_dir()
     }
 
     /// Whether this path is a regular file.
     #[must_use]
     pub fn is_file(&self) -> bool {
-        self.kind == FileKind::File
+        self.kind.is_file()
     }
 
     /// Whether this path is a symbolic link.
     #[must_use]
     pub fn is_symlink(&self) -> bool {
-        self.kind == FileKind::Symlink
+        self.kind.is_symlink()
     }
 }
 
@@ -149,19 +183,19 @@ impl DirEntry {
     /// Whether this entry is a directory.
     #[must_use]
     pub fn is_dir(&self) -> bool {
-        self.kind == FileKind::Directory
+        self.kind.is_dir()
     }
 
     /// Whether this entry is a regular file.
     #[must_use]
     pub fn is_file(&self) -> bool {
-        self.kind == FileKind::File
+        self.kind.is_file()
     }
 
     /// Whether this entry is a symbolic link.
     #[must_use]
     pub fn is_symlink(&self) -> bool {
-        self.kind == FileKind::Symlink
+        self.kind.is_symlink()
     }
 }
 
@@ -196,18 +230,18 @@ pub trait VirtualFileSystem {
     /// and truncating it if it already exists. Parent directories are
     /// not created.
     ///
-    /// The default implementation reports an unsupported-operation
-    /// [`VfsError::Io`] (existing implementors keep compiling);
-    /// filesystem implementations override it.
+    /// The default implementation reports
+    /// [`VfsError::Unsupported`] (existing implementors keep
+    /// compiling); filesystem implementations override it.
     ///
     /// # Errors
     /// Returns [`VfsError::NotFound`] if the parent directory does not
     /// exist and [`VfsError::NotAFile`] if `path` is a directory.
     fn write_file(&self, path: &Path, contents: &[u8]) -> Result<(), VfsError> {
         let _ = contents;
-        Err(VfsError::Io {
+        Err(VfsError::Unsupported {
             path: path.to_path_buf(),
-            source: io::Error::new(io::ErrorKind::Unsupported, "write_file not supported"),
+            operation: "write_file",
         })
     }
 
@@ -328,11 +362,12 @@ mod tests {
         let err = fs
             .write_file(Path::new("/a"), b"hi")
             .expect_err("default write must fail");
-        assert!(matches!(err, VfsError::Io { .. }), "{err:?}");
+        assert!(matches!(err, VfsError::Unsupported { .. }), "{err:?}");
+        assert_eq!(err.path(), Path::new("/a"));
         let err = fs
             .write_to_string(Path::new("/a"), "hi")
             .expect_err("default write_to_string must fail");
-        assert!(matches!(err, VfsError::Io { .. }), "{err:?}");
+        assert!(matches!(err, VfsError::Unsupported { .. }), "{err:?}");
     }
 
     #[test]

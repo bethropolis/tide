@@ -10,13 +10,19 @@ use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 
+pub use tide_vfs_api::FileKind;
+
 /// Error returned by [`Walker::walk`].
+///
+/// The taxonomy mirrors `tide_vfs_api::VfsError`: every variant
+/// carries the path it concerns, so [`WalkError::path`] is total
+/// (exactly like `VfsError::path`).
 #[derive(Debug, thiserror::Error)]
 pub enum WalkError {
-    /// The walk root does not exist.
-    #[error("walk root not found: {}", path.display())]
-    RootNotFound {
-        /// Root path that was not found.
+    /// The path does not exist (usually the walk root).
+    #[error("not found: {}", path.display())]
+    NotFound {
+        /// Path that was not found.
         path: PathBuf,
     },
     /// An I/O failure while walking.
@@ -29,11 +35,12 @@ pub enum WalkError {
         #[source]
         source: io::Error,
     },
-    /// A non-I/O failure reported by the provider.
-    #[error("walk error: {message}")]
+    /// A non-I/O failure reported by the provider (for example a
+    /// symlink loop detected by the provider).
+    #[error("walk error for {}: {message}", path.display())]
     Other {
-        /// Path associated with the failure, if known.
-        path: Option<PathBuf>,
+        /// Path associated with the failure.
+        path: PathBuf,
         /// Provider-provided description.
         message: String,
     },
@@ -41,23 +48,23 @@ pub enum WalkError {
 
 impl WalkError {
     /// Maps an [`io::Error`] for `path` onto a `WalkError`
-    /// (`NotFound` becomes [`WalkError::RootNotFound`]).
+    /// (`NotFound` becomes [`WalkError::NotFound`], whatever the
+    /// path's role in the walk — root or mid-traversal).
     #[must_use]
     pub fn from_io(path: impl Into<PathBuf>, source: io::Error) -> Self {
         let path = path.into();
         if source.kind() == io::ErrorKind::NotFound {
-            Self::RootNotFound { path }
+            Self::NotFound { path }
         } else {
             Self::Io { path, source }
         }
     }
 
-    /// Returns the path associated with this error, if known.
+    /// Returns the path associated with this error.
     #[must_use]
-    pub fn path(&self) -> Option<&Path> {
+    pub fn path(&self) -> &Path {
         match self {
-            Self::RootNotFound { path } | Self::Io { path, .. } => Some(path),
-            Self::Other { path, .. } => path.as_deref(),
+            Self::NotFound { path } | Self::Io { path, .. } | Self::Other { path, .. } => path,
         }
     }
 }
@@ -123,17 +130,21 @@ impl WalkOptions {
         Self::default()
     }
 
-    /// Sets [`max_depth`](Self::max_depth) and returns `self`.
+    /// Sets [`max_depth`](Self::max_depth) to `Some(max_depth)` and
+    /// returns `self`. (Assign the `max_depth` field directly to
+    /// clear the limit back to `None`.)
     #[must_use]
-    pub fn with_max_depth(mut self, max_depth: Option<usize>) -> Self {
-        self.max_depth = max_depth;
+    pub fn with_max_depth(mut self, max_depth: usize) -> Self {
+        self.max_depth = Some(max_depth);
         self
     }
 
-    /// Sets [`max_entries`](Self::max_entries) and returns `self`.
+    /// Sets [`max_entries`](Self::max_entries) to `Some(max_entries)`
+    /// and returns `self`. (Assign the `max_entries` field directly
+    /// to clear the limit back to `None`.)
     #[must_use]
-    pub fn with_max_entries(mut self, max_entries: Option<usize>) -> Self {
-        self.max_entries = max_entries;
+    pub fn with_max_entries(mut self, max_entries: usize) -> Self {
+        self.max_entries = Some(max_entries);
         self
     }
 
@@ -175,16 +186,34 @@ pub struct WalkEntry {
     /// depth `1`, their children depth `2`, and so on. (The root itself,
     /// depth `0`, is never yielded.)
     pub depth: usize,
-    /// Whether this entry is a directory. A symlink to a directory only
-    /// counts when the walker follows links and reports the target type.
-    pub is_dir: bool,
+    /// Kind of node at `path`, using the same [`FileKind`] taxonomy
+    /// as `tide-vfs-api` (so a walker entry and a VFS directory entry
+    /// for the same path agree). A symlink is reported as
+    /// [`FileKind::Symlink`] unless the walker follows links, in
+    /// which case its target kind is reported.
+    pub kind: FileKind,
 }
 
 impl WalkEntry {
-    /// Whether this entry is not a directory.
+    /// Whether this entry is a directory.
+    #[must_use]
+    pub fn is_dir(&self) -> bool {
+        self.kind.is_dir()
+    }
+
+    /// Whether this entry is a regular file. Symlinks (even to
+    /// files), sockets, FIFOs and devices are *not* files under this
+    /// definition — use [`WalkEntry::is_symlink`] / `kind` to
+    /// distinguish them.
     #[must_use]
     pub fn is_file(&self) -> bool {
-        !self.is_dir
+        self.kind.is_file()
+    }
+
+    /// Whether this entry is a symbolic link.
+    #[must_use]
+    pub fn is_symlink(&self) -> bool {
+        self.kind.is_symlink()
     }
 
     /// Final component of `path`, if it has one.
@@ -204,7 +233,7 @@ pub trait Walker {
     /// `.gitignore`); see the implementation crate's documentation.
     ///
     /// # Errors
-    /// Returns [`WalkError::RootNotFound`] if `root` does not exist, and
+    /// Returns [`WalkError::NotFound`] if `root` does not exist, and
     /// a `WalkError` on the first provider/IO failure encountered during
     /// traversal (no partial results are returned).
     fn walk(&self, root: &Path, options: &WalkOptions) -> Result<Vec<WalkEntry>, WalkError>;
@@ -229,8 +258,8 @@ mod tests {
     #[test]
     fn builders_set_each_field() {
         let opts = WalkOptions::new()
-            .with_max_depth(Some(2))
-            .with_max_entries(Some(9))
+            .with_max_depth(2)
+            .with_max_entries(9)
             .with_follow_links(true)
             .with_include_hidden(true)
             .with_respect_ignore_files(false)
@@ -248,9 +277,10 @@ mod tests {
         let entry = WalkEntry {
             path: PathBuf::from("/r/src/main.rs"),
             depth: 2,
-            is_dir: false,
+            kind: FileKind::File,
         };
         assert!(entry.is_file());
+        assert!(!entry.is_dir() && !entry.is_symlink());
         assert_eq!(
             entry.name().map(|n| n.to_string_lossy()),
             Some("main.rs".into())
@@ -260,13 +290,13 @@ mod tests {
             "/r/missing",
             io::Error::new(io::ErrorKind::NotFound, "gone"),
         );
-        assert!(matches!(err, WalkError::RootNotFound { .. }));
-        assert_eq!(err.path(), Some(Path::new("/r/missing")));
+        assert!(matches!(err, WalkError::NotFound { .. }));
+        assert_eq!(err.path(), Path::new("/r/missing"));
         let other = WalkError::Other {
-            path: None,
+            path: PathBuf::from("/r/boom"),
             message: "boom".to_string(),
         };
-        assert_eq!(other.path(), None);
+        assert_eq!(other.path(), Path::new("/r/boom"));
     }
 
     #[test]
@@ -276,14 +306,14 @@ mod tests {
             io::Error::new(io::ErrorKind::PermissionDenied, "denied"),
         );
         assert!(matches!(err, WalkError::Io { .. }), "{err:?}");
-        assert_eq!(err.path(), Some(Path::new("/r/denied")));
+        assert_eq!(err.path(), Path::new("/r/denied"));
         assert!(err.to_string().contains("denied"), "{err}");
 
         let with_path = WalkError::Other {
-            path: Some(PathBuf::from("/r/loop")),
+            path: PathBuf::from("/r/loop"),
             message: "loop".to_string(),
         };
-        assert_eq!(with_path.path(), Some(Path::new("/r/loop")));
+        assert_eq!(with_path.path(), Path::new("/r/loop"));
     }
 
     #[test]
@@ -291,19 +321,27 @@ mod tests {
         let dir = WalkEntry {
             path: PathBuf::from("/r/src"),
             depth: 1,
-            is_dir: true,
+            kind: FileKind::Directory,
         };
         assert!(!dir.is_file());
+        assert!(dir.is_dir() && !dir.is_symlink());
         assert_eq!(dir.name().and_then(|n| n.to_str()), Some("src"));
 
         // A root path has no file name.
         let root = WalkEntry {
             path: PathBuf::from("/"),
             depth: 0,
-            is_dir: true,
+            kind: FileKind::Directory,
         };
         assert_eq!(root.name(), None);
         assert!(!root.is_file());
+        // A symlink entry is neither file nor directory.
+        let link = WalkEntry {
+            path: PathBuf::from("/r/link"),
+            depth: 1,
+            kind: FileKind::Symlink,
+        };
+        assert!(link.is_symlink() && !link.is_file() && !link.is_dir());
     }
 
     #[test]

@@ -1702,6 +1702,7 @@ name = "tide-walker-api"
 version = "0.1.0"
 dependencies = [
  "thiserror",
+ "tide-vfs-api",
 ]
 
 [[package]]

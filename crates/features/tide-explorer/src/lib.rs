@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 use tide_vfs_api::DirEntry;
-use tide_walker_api::WalkEntry;
+use tide_walker_api::{FileKind, WalkEntry};
 
 /// One node of an [`ExplorerTree`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,14 +103,34 @@ impl ExpansionState {
         walk(tree.roots(), &mut self.expanded);
     }
 
-    /// Expands every ancestor of `path` (not `path` itself), so that
-    /// flattening with this state reveals `path`.
-    pub fn expand_to_path(&mut self, path: &Path) {
+    /// Expands every ancestor of `path` (not `path` itself) that is a
+    /// directory node in `tree`, so that flattening `tree` with this
+    /// state reveals `path`.
+    ///
+    /// Taking the tree (rather than walking `path`'s parents to the
+    /// filesystem root) keeps the invariant that the state only ever
+    /// names directories of the tree it will be used with: the tree
+    /// root and ancestors above it are never inserted.
+    pub fn expand_to_path(&mut self, tree: &ExplorerTree, path: &Path) {
         let mut current = path.parent();
         while let Some(ancestor) = current {
-            self.expanded.insert(ancestor.to_path_buf());
+            if tree.find(ancestor).is_some_and(|node| node.is_dir) {
+                self.expanded.insert(ancestor.to_path_buf());
+            }
             current = ancestor.parent();
         }
+    }
+
+    /// Drops every expanded path that is not a directory node in
+    /// `tree` (stale entries left over from a previous tree, paths
+    /// to files, paths outside the tree). Returns how many entries
+    /// were removed. Call after rebuilding a tree to keep the state
+    /// scoped to it.
+    pub fn prune_to_tree(&mut self, tree: &ExplorerTree) -> usize {
+        let before = self.expanded.len();
+        self.expanded
+            .retain(|path| tree.find(path).is_some_and(|n| n.is_dir));
+        before - self.expanded.len()
     }
 
     /// Number of expanded directories.
@@ -125,10 +145,15 @@ impl ExpansionState {
         self.expanded.is_empty()
     }
 
-    /// Expanded directory paths.
+    /// Expanded directory paths, sorted for determinism.
+    ///
+    /// Returns an owned snapshot rather than the internal set, so
+    /// callers cannot depend on (or mutate) the representation.
     #[must_use]
-    pub fn expanded_paths(&self) -> &HashSet<PathBuf> {
-        &self.expanded
+    pub fn expanded_paths(&self) -> Vec<PathBuf> {
+        let mut paths: Vec<PathBuf> = self.expanded.iter().cloned().collect();
+        paths.sort();
+        paths
     }
 }
 
@@ -143,6 +168,17 @@ pub struct ExplorerFlatEntry {
     pub depth: usize,
     /// Whether this entry is a directory.
     pub is_dir: bool,
+}
+
+impl From<&ExplorerNode> for ExplorerFlatEntry {
+    fn from(node: &ExplorerNode) -> Self {
+        Self {
+            name: node.name.clone(),
+            path: node.path.clone(),
+            depth: node.depth,
+            is_dir: node.is_dir,
+        }
+    }
 }
 
 /// A rooted file tree: the root path plus its top-level nodes.
@@ -208,6 +244,18 @@ impl ExplorerTree {
         for path in implicit {
             kinds.entry(path).or_insert(true);
         }
+        // Invariant: a node with children is a directory, even if an
+        // explicit entry labelled it a file (synthetic/weird inputs).
+        for rel in &rel_paths {
+            let mut prefix = PathBuf::new();
+            let components: Vec<Component<'_>> = rel.components().collect();
+            for component in components.iter().take(components.len().saturating_sub(1)) {
+                prefix.push(component.as_os_str());
+                if let Some(is_dir) = kinds.get_mut(&root.join(&prefix)) {
+                    *is_dir = true;
+                }
+            }
+        }
 
         let mut tree = Self {
             root: root.clone(),
@@ -231,7 +279,7 @@ impl ExplorerTree {
             root,
             entries
                 .iter()
-                .map(|e| (e.path.clone(), e.is_dir))
+                .map(|e| (e.path.clone(), e.is_dir()))
                 .collect::<Vec<_>>(),
         )
     }
@@ -303,12 +351,7 @@ impl ExplorerTree {
     pub fn flatten(&self) -> Vec<ExplorerFlatEntry> {
         fn walk(nodes: &[ExplorerNode], out: &mut Vec<ExplorerFlatEntry>) {
             for node in nodes {
-                out.push(ExplorerFlatEntry {
-                    name: node.name.clone(),
-                    path: node.path.clone(),
-                    depth: node.depth,
-                    is_dir: node.is_dir,
-                });
+                out.push(ExplorerFlatEntry::from(node));
                 walk(&node.children, out);
             }
         }
@@ -320,18 +363,19 @@ impl ExplorerTree {
     /// Finds the node at `path`, if present in this tree.
     #[must_use]
     pub fn find(&self, path: &Path) -> Option<&ExplorerNode> {
-        fn search<'a>(nodes: &'a [ExplorerNode], path: &Path) -> Option<&'a ExplorerNode> {
-            for node in nodes {
-                if node.path == path {
-                    return Some(node);
-                }
-                if let Some(found) = search(&node.children, path) {
-                    return Some(found);
-                }
-            }
-            None
+        // Descend component by component instead of scanning every
+        // node: cost is O(depth * siblings), not O(tree).
+        let rel = path.strip_prefix(&self.root).ok()?;
+        let mut nodes: &[ExplorerNode] = &self.roots;
+        let mut current = self.root.clone();
+        let mut found: Option<&ExplorerNode> = None;
+        for component in rel.components() {
+            current.push(component.as_os_str());
+            let node = nodes.iter().find(|node| node.path == current)?;
+            found = Some(node);
+            nodes = &node.children;
         }
-        search(&self.roots, path)
+        found
     }
 
     /// Returns a tree containing only nodes for which `keep` returns
@@ -390,12 +434,7 @@ impl ExplorerTree {
             out: &mut Vec<ExplorerFlatEntry>,
         ) {
             for node in nodes {
-                out.push(ExplorerFlatEntry {
-                    name: node.name.clone(),
-                    path: node.path.clone(),
-                    depth: node.depth,
-                    is_dir: node.is_dir,
-                });
+                out.push(ExplorerFlatEntry::from(node));
                 if node.is_dir && expansion.is_expanded(&node.path) {
                     walk(&node.children, expansion, out);
                 }
@@ -433,14 +472,10 @@ fn insert_into(nodes: &mut Vec<ExplorerNode>, root: &Path, path: &Path, node: Ex
 }
 
 fn sort_nodes(nodes: &mut Vec<ExplorerNode>) {
-    nodes.sort_by(|a, b| {
-        b.is_dir.cmp(&a.is_dir).then_with(|| {
-            a.name
-                .to_lowercase()
-                .cmp(&b.name.to_lowercase())
-                .then_with(|| a.path.cmp(&b.path))
-        })
-    });
+    // Lowercase each name once (cached key) instead of allocating on
+    // every comparison. Directories first (`!is_dir` sorts false
+    // before true), then case-insensitive name, then full path.
+    nodes.sort_by_cached_key(|n| (!n.is_dir, n.name.to_lowercase(), n.path.clone()));
     for node in nodes {
         sort_nodes(&mut node.children);
     }
@@ -544,17 +579,17 @@ mod tests {
                 WalkEntry {
                     path: root.join("Banana.txt"),
                     depth: 1,
-                    is_dir: false,
+                    kind: FileKind::File,
                 },
                 WalkEntry {
                     path: root.join("apple.txt"),
                     depth: 1,
-                    is_dir: false,
+                    kind: FileKind::File,
                 },
                 WalkEntry {
                     path: root.join("Cherry"),
                     depth: 1,
-                    is_dir: true,
+                    kind: FileKind::Directory,
                 },
             ],
         );
@@ -626,7 +661,7 @@ mod tests {
         assert!(!state.toggle(root.join("src")));
         assert!(!state.is_expanded(&root.join("src")));
 
-        state.expand_to_path(&root.join("docs/guide.md"));
+        state.expand_to_path(&tree, &root.join("docs/guide.md"));
         assert!(state.is_expanded(&root.join("docs")));
         let visible = tree.flatten_visible(&state);
         assert!(visible.iter().any(|e| e.path == root.join("docs/guide.md")));
@@ -677,7 +712,7 @@ mod tests {
         let deep = root.join("a/b/c/deep.txt");
         let mut state = ExpansionState::new();
 
-        state.expand_to_path(&deep);
+        state.expand_to_path(&tree, &deep);
         // Every ancestor directory is expanded, but the file itself and
         // unrelated branches are not.
         assert!(state.is_expanded(&root.join("a")));
@@ -743,6 +778,42 @@ mod tests {
         assert!(state.is_empty());
         let visible = visible_names(&tree, &state);
         assert_eq!(visible.len(), tree.roots().len(), "{visible:?}");
+    }
+
+    #[test]
+    fn expand_to_path_never_inserts_root_or_above_and_prune_scopes_state() {
+        let (root, tree) = sample_tree();
+        let mut state = ExpansionState::new();
+        state.expand_to_path(&tree, &root.join("src/main.rs"));
+        // Only `src` (a tree dir below the root) is inserted: not the
+        // root, not "/" or any ancestor above the tree.
+        assert_eq!(state.expanded_paths(), vec![root.join("src")]);
+        assert!(!state.is_expanded(&root));
+        assert!(!state.is_expanded(Path::new("/")));
+
+        // Stale/file/outside entries are pruned, valid ones kept.
+        state.expand(root.join("README.md"));
+        state.expand(p("/elsewhere"));
+        state.expand(root.join("docs"));
+        assert_eq!(state.prune_to_tree(&tree), 2);
+        assert_eq!(
+            state.expanded_paths(),
+            vec![root.join("docs"), root.join("src")]
+        );
+        // Pruning again is a no-op.
+        assert_eq!(state.prune_to_tree(&tree), 0);
+    }
+
+    #[test]
+    fn explicit_file_with_children_is_promoted_to_directory() {
+        let root = p("/root");
+        let tree = ExplorerTree::build(
+            root.clone(),
+            [(root.join("a"), false), (root.join("a/b.txt"), false)],
+        );
+        let a = tree.find(&root.join("a")).expect("a node");
+        assert!(a.is_dir, "a node with children must be a directory");
+        assert_eq!(a.children.len(), 1);
     }
 
     #[test]

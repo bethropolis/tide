@@ -11,6 +11,7 @@ path = "src/lib.rs"
 
 [dependencies]
 thiserror = { workspace = true }
+tide_vfs_api = { workspace = true }
 
 [lints]
 workspace = true

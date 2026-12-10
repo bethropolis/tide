@@ -10,12 +10,11 @@
 #![forbid(unsafe_code)]
 
 use std::cmp::Reverse;
-use std::path::Path;
 use std::sync::Mutex;
 
 use nucleo::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo::{Config, Matcher as EngineMatcher, Utf32Str};
-use tide_search_api::{FuzzyMatch, FuzzyMatcher};
+use tide_search_api::{FuzzyMatch, FuzzyMatcher, unfiltered_matches};
 
 /// Fuzzy matcher backed by the `nucleo` crate.
 ///
@@ -39,38 +38,12 @@ impl NucleoFuzzyMatcher {
             engine: Mutex::new(EngineMatcher::new(Config::DEFAULT)),
         }
     }
-
-    /// Searches filesystem `paths` by their lossy string form (for
-    /// example `"src/main.rs"`), so path separators are matched
-    /// literally and a query such as `"src/main"` or `"smain"` finds
-    /// nested files.
-    ///
-    /// Returned [`FuzzyMatch`] `index` values refer to `paths`, and
-    /// `matched_indices` are UTF-8 byte offsets into the *lossy*
-    /// string form of each path (non-UTF-8 components are replaced).
-    #[must_use]
-    pub fn search_paths(&self, query: &str, paths: &[impl AsRef<Path>]) -> Vec<FuzzyMatch> {
-        let labels: Vec<String> = paths
-            .iter()
-            .map(|p| p.as_ref().to_string_lossy().into_owned())
-            .collect();
-        let borrowed: Vec<&str> = labels.iter().map(String::as_str).collect();
-        self.search(query, &borrowed)
-    }
 }
 
 impl FuzzyMatcher for NucleoFuzzyMatcher {
     fn search(&self, query: &str, items: &[&str]) -> Vec<FuzzyMatch> {
         if query.trim().is_empty() {
-            return items
-                .iter()
-                .enumerate()
-                .map(|(index, _)| FuzzyMatch {
-                    index,
-                    score: 0,
-                    matched_indices: Vec::new(),
-                })
-                .collect();
+            return unfiltered_matches(items.len());
         }
 
         // `Pattern::new` (not `parse`): whitespace splits the query
@@ -103,14 +76,22 @@ impl FuzzyMatcher for NucleoFuzzyMatcher {
                 continue;
             };
             // nucleo reports matched *character* positions; convert
-            // them to UTF-8 byte offsets of those characters.
-            let byte_offsets: Vec<usize> = item.char_indices().map(|(byte, _)| byte).collect();
-            let mut matched_indices: Vec<usize> = char_indices
-                .iter()
-                .filter_map(|&char_pos| byte_offsets.get(char_pos as usize).copied())
-                .collect();
-            matched_indices.sort_unstable();
-            matched_indices.dedup();
+            // them to UTF-8 byte offsets of those characters by
+            // walking the item once (no per-item offset table).
+            let mut char_positions: Vec<usize> = char_indices.iter().map(|&c| c as usize).collect();
+            char_positions.sort_unstable();
+            char_positions.dedup();
+            let mut matched_indices: Vec<usize> = Vec::with_capacity(char_positions.len());
+            let mut wanted = char_positions.iter().peekable();
+            for (char_pos, (byte_pos, _)) in item.char_indices().enumerate() {
+                if wanted.peek() == Some(&&char_pos) {
+                    matched_indices.push(byte_pos);
+                    wanted.next();
+                    if wanted.peek().is_none() {
+                        break;
+                    }
+                }
+            }
             results.push(FuzzyMatch {
                 index,
                 score,
@@ -121,13 +102,10 @@ impl FuzzyMatcher for NucleoFuzzyMatcher {
         // nucleo scores an exact match and a longer prefix match
         // equally (trailing characters are unpenalised), so break
         // ties toward the shorter item: exact beats prefix.
-        results.sort_by(|a, b| {
-            (Reverse(a.score), items[a.index].chars().count(), a.index).cmp(&(
-                Reverse(b.score),
-                items[b.index].chars().count(),
-                b.index,
-            ))
-        });
+        if results.len() > 1 {
+            let lengths: Vec<usize> = items.iter().map(|s| s.chars().count()).collect();
+            results.sort_by_key(|m| (Reverse(m.score), lengths[m.index], m.index));
+        }
         results
     }
 }
@@ -263,6 +241,24 @@ mod tests {
         // Trait default limit helper composes with this matcher.
         let got = matcher.search_limited("src", &["src/a", "src/b", "other"], 1);
         assert_eq!(got.len(), 1);
+    }
+
+    #[test]
+    fn search_paths_unicode_byte_offsets_slice_lossy_label() {
+        use std::path::PathBuf;
+        let matcher = NucleoFuzzyMatcher::new();
+        let paths = vec![
+            PathBuf::from("café/main.rs"),
+            PathBuf::from("plain/other.rs"),
+        ];
+        let got = matcher.search_paths("cafe/main", &paths);
+        assert_eq!(order(&got), vec![0], "{got:?}");
+        let label = paths[got[0].index].to_string_lossy().into_owned();
+        for &byte in &got[0].matched_indices {
+            assert!(label.is_char_boundary(byte), "byte {byte} in {label:?}");
+            assert!(label[byte..].chars().next().is_some());
+        }
+        assert!(!got[0].matched_indices.is_empty());
     }
 
     #[test]

@@ -37,6 +37,17 @@ pub mod style {
     /// Text with no recognised syntax (including unknown languages).
     pub const PLAIN: &str = "plain";
 
+    /// Whether `name` is one of the stable style names in [`ALL`].
+    ///
+    /// This is the single source of truth implementations and theme
+    /// layers check against: a span whose style fails this test does
+    /// not conform to the contract (themes fall back to their default
+    /// style for such names, silently losing the intended colour).
+    #[must_use]
+    pub fn is_known(name: &str) -> bool {
+        ALL.contains(&name)
+    }
+
     /// Every stable style name, in declaration order.
     pub const ALL: [&str; 11] = [
         KEYWORD,
@@ -65,7 +76,9 @@ pub struct HighlightedSpan {
     /// text with no recognised syntax (including unknown languages).
     ///
     /// Names are lowercase and stable; the theme layer maps them to
-    /// colours. Adjacent spans never share a style: equal-style runs
+    /// colours. Implementations must only emit names for which
+    /// [`style::is_known`] holds (see the [`style`] module constants).
+    /// Adjacent spans never share a style: equal-style runs
     /// are merged by implementations.
     pub style: String,
     /// The source text of this span. For well-formed output this is
@@ -168,6 +181,16 @@ mod tests {
             style::ALL.len(),
             "style names must be distinct"
         );
+    }
+
+    #[test]
+    fn is_known_matches_all_membership() {
+        for name in style::ALL {
+            assert!(style::is_known(name), "{name}");
+        }
+        for name in ["", "Keyword", "keywords", "heading1", "code", "selection"] {
+            assert!(!style::is_known(name), "{name:?}");
+        }
     }
 
     #[test]
