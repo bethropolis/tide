@@ -8,7 +8,7 @@
 //! conventional, non-modal model: typing inserts, arrows move, Ctrl+S
 //! saves, Ctrl+Q quits.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tide_buffer_api::{BufferError, SourceRange, TextBuffer};
@@ -18,15 +18,18 @@ use tide_document::Document;
 use tide_explorer::{ExpansionState, ExplorerFlatEntry, ExplorerTree};
 use tide_history::History;
 use tide_hit_test::{CellPosition, position_of_source, source_at, source_at_clamped};
-use tide_layout::{LayoutOptions, layout_with_syntax};
+use tide_layout::{CacheStats, LayoutCache, LayoutOptions};
 use tide_markdown_api::{MarkdownParser, ParseError};
 use tide_render_model::{OverlayData, PaletteData, RenderModel};
 use tide_search_api::FuzzyMatcher;
+use tide_session::{DocumentViewState, Session, SessionStoreError};
 use tide_syntax_api::SyntaxHighlighter;
 use tide_terminal_api::{
     KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind, TerminalEvent,
 };
-use tide_text::{next_grapheme_boundary, prev_grapheme_boundary};
+use tide_text::{
+    grapheme_at_byte, grapheme_to_byte, next_grapheme_boundary, prev_grapheme_boundary,
+};
 use tide_types::Revision;
 
 /// Fuzzy-palette state: the query being typed, the paths it currently
@@ -161,6 +164,20 @@ pub struct App<B: TextBuffer, P: MarkdownParser> {
     /// Optional syntax highlighter wired by the composition root; used
     /// by every subsequent layout pass when present.
     syntax: Option<Arc<dyn SyntaxHighlighter>>,
+    /// Cache over layout results (see `tide_layout::LayoutCache`); a
+    /// repeated `refresh` with unchanged inputs is a hit, any changed
+    /// input (source, cursor, options, syntax epoch) is a miss.
+    layout_cache: LayoutCache,
+    /// Bumped whenever the syntax highlighter is (re)attached, so a
+    /// cached layout computed under a different highlighter is never
+    /// reused. `LayoutCache` cannot hash an opaque `&dyn` highlighter.
+    syntax_epoch: u64,
+    /// Open-document session state: paths opened (this app is
+    /// single-document, so this is the initial file plus any file
+    /// opened via palette/explorer), the active path, and per-document
+    /// view states (cursor/selection-anchor/scroll) used to restore
+    /// the editor exactly where it was left.
+    session: Session,
     /// Optional fuzzy matcher for the palette; `None` falls back to
     /// substring filtering.
     matcher: Option<Arc<dyn FuzzyMatcher>>,
@@ -193,6 +210,10 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     ) -> Result<Self, AppError> {
         let saved_revision = buffer.revision();
         let initial_revision = buffer.revision();
+        let mut session = Session::new();
+        if let Some(path) = &path {
+            session.open(path.clone());
+        }
         let mut app = Self {
             buffer,
             parser,
@@ -211,6 +232,9 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             status: String::new(),
             config: Config::default(),
             syntax: None,
+            layout_cache: LayoutCache::new(),
+            syntax_epoch: 0,
+            session,
             matcher: None,
             show_explorer: false,
             explorer: None,
@@ -221,6 +245,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             palette: None,
         };
         app.refresh()?;
+        app.capture_current_view_state();
         app.status = app.default_status();
         Ok(app)
     }
@@ -274,8 +299,110 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     #[must_use]
     pub fn with_syntax_highlighter(mut self, syntax: Arc<dyn SyntaxHighlighter>) -> Self {
         self.syntax = Some(syntax);
+        // The cache cannot identify an opaque `&dyn` highlighter, so a
+        // new one must invalidate layouts computed under the old one.
+        self.syntax_epoch = self.syntax_epoch.saturating_add(1);
         let _ = self.refresh();
         self
+    }
+
+    /// Cumulative layout-cache hit/miss evidence (for tests/diagnostics).
+    #[must_use]
+    pub fn layout_cache_stats(&self) -> CacheStats {
+        self.layout_cache.stats()
+    }
+
+    /// Current open-document session state (open/active paths and
+    /// stored per-document view states).
+    #[must_use]
+    pub fn session(&self) -> &Session {
+        &self.session
+    }
+
+    /// Restores a previously saved [`Session`] (builder style).
+    ///
+    /// The restored session replaces the app's session, the currently
+    /// bound path becomes its active path (opened if the restored
+    /// session did not know it), and any view state stored for the
+    /// bound path is applied: cursor and selection anchor are snapped
+    /// *down* to grapheme boundaries and clamped to the buffer length,
+    /// and `scroll_line` is clamped to the laid-out model (see
+    /// `apply_document_view_state`).
+    #[must_use]
+    pub fn with_restored_session(mut self, session: Session) -> Self {
+        self.session = session;
+        if let Some(path) = self.path.clone() {
+            if self.session.is_open(&path) {
+                self.session.set_active(&path);
+            } else {
+                self.session.open(path.clone());
+            }
+            if let Some(state) = self.session.view_state(&path).cloned() {
+                let _ = self.apply_document_view_state(&state);
+            }
+            // Persist the snapped/clamped values back into the session
+            // so the next snapshot is already sanitised.
+            self.capture_current_view_state();
+        }
+        self
+    }
+
+    /// Captures fresh view state for the currently bound document
+    /// (cursor byte, selection anchor, scroll line) into the session
+    /// and saves the session snapshot to `path` via
+    /// `tide_session::save_session`.
+    ///
+    /// The error type is [`SessionStoreError`] directly (not wrapped
+    /// in [`AppError`]): session persistence is a composition-root
+    /// concern that callers treat as non-fatal (the CLI warns and
+    /// still exits cleanly), so surfacing the store error unwrapped
+    /// keeps that handling simple and loss-free.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionStoreError`] if serialisation or I/O fails.
+    pub fn save_session_to(&mut self, path: &Path) -> Result<(), SessionStoreError> {
+        self.capture_current_view_state();
+        tide_session::save_session(path, &self.session.snapshot())
+    }
+
+    /// Records the live view state of the currently bound document in
+    /// the session. No-op when no file is bound. The path must already
+    /// be open in the session (`set_view_state` drops unknown paths).
+    fn capture_current_view_state(&mut self) {
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        self.session.set_view_state(DocumentViewState {
+            path,
+            cursor_byte: self.cursor,
+            anchor_byte: self.selection_anchor,
+            scroll_line: self.scroll_line,
+        });
+    }
+
+    /// Applies a stored [`DocumentViewState`] to the bound document:
+    /// cursor/anchor snapped down to grapheme boundaries and clamped
+    /// to the text length, then a refresh, `scroll_line` clamped to
+    /// the freshly laid-out model, and finally the cursor scrolled
+    /// into view.
+    ///
+    /// Note on scroll clamping: `refresh` itself does not clamp
+    /// `scroll_line`, so the clamp here is explicit (bounded by the
+    /// model's line count and body rows) before
+    /// `ensure_cursor_visible` makes any final adjustment.
+    fn apply_document_view_state(&mut self, state: &DocumentViewState) -> Result<(), AppError> {
+        let source = self.buffer.text();
+        self.cursor = snap_to_grapheme_boundary(&source, state.cursor_byte);
+        self.selection_anchor = state
+            .anchor_byte
+            .map(|anchor| snap_to_grapheme_boundary(&source, anchor));
+        self.scroll_line = state.scroll_line;
+        self.refresh()?;
+        let max_scroll = self.model.line_count().saturating_sub(self.body_rows());
+        self.scroll_line = self.scroll_line.min(max_scroll);
+        self.ensure_cursor_visible();
+        Ok(())
     }
 
     /// Attaches a fuzzy matcher for the palette (builder style). When
@@ -1048,6 +1175,9 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     fn open_file(&mut self, path: PathBuf) -> Result<(), AppError> {
         let text = std::fs::read_to_string(&path)
             .map_err(|e| AppError::Io(format!("{}: {e}", path.display())))?;
+        // Remember where the previously active document was left
+        // before switching away from it.
+        self.capture_current_view_state();
         self.replace_buffer_contents(&text)?;
         self.history = History::new();
         self.cursor = 0;
@@ -1055,9 +1185,24 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         self.scroll_line = 0;
         // Reveal the opened file in the explorer tree if it is in it.
         self.explorer_expansion.expand_to_path(&path);
+        self.session.open(path.clone());
         self.path = Some(path);
         self.saved_revision = self.buffer.revision();
-        self.refresh()
+        self.refresh()?;
+        // Re-opening a document this session has seen before restores
+        // its stored view state (snapped/clamped in
+        // `apply_document_view_state`); a first open keeps the fresh
+        // cursor-at-0 position above. Either way the live state is the
+        // session's record for the new document from here on.
+        if let Some(state) = self
+            .path
+            .clone()
+            .and_then(|path| self.session.view_state(&path).cloned())
+        {
+            self.apply_document_view_state(&state)?;
+        }
+        self.capture_current_view_state();
+        Ok(())
     }
 
     /// Replaces the entire buffer contents directly (bypassing history;
@@ -1233,7 +1378,8 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// The app's selection reaches layout through
     /// `LayoutOptions.selection` (layout splits the spans), the
     /// configured tab width through `LayoutOptions.tab_width`, and the
-    /// optional syntax highlighter through `layout_with_syntax`.
+    /// optional syntax highlighter through the layout cache
+    /// (`LayoutCache::layout_cached`, keyed also on `syntax_epoch`).
     fn refresh(&mut self) -> Result<(), AppError> {
         let source = self.buffer.text();
         self.cursor = snap_to_boundary(&source, self.cursor);
@@ -1245,12 +1391,13 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         let mut options = LayoutOptions::new(usize::from(self.width.max(1)));
         options.tab_width = self.config.editor.tab_width;
         options.selection = self.selection();
-        self.model = layout_with_syntax(
+        self.model = self.layout_cache.layout_cached(
             &self.document,
             &source,
             Some(self.cursor),
             options,
             self.syntax.as_deref(),
+            self.syntax_epoch,
         );
         self.status = self.default_status();
         Ok(())
@@ -1288,6 +1435,19 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         self.status = self.default_status();
         Ok(())
     }
+}
+
+/// Clamps `offset` to `text.len()` and snaps it *down* to the nearest
+/// grapheme boundary (the start of the grapheme containing it; an
+/// offset at or past the end stays at `text.len()`). Used when
+/// restoring persisted cursor/anchor bytes, which may point into the
+/// middle of a multi-scalar grapheme cluster.
+fn snap_to_grapheme_boundary(text: &str, offset: usize) -> usize {
+    let offset = offset.min(text.len());
+    if offset == text.len() || text.is_empty() {
+        return offset;
+    }
+    grapheme_to_byte(text, grapheme_at_byte(text, offset))
 }
 
 /// Clamps `offset` to `text.len()` and snaps it down to a UTF-8 char
@@ -2139,6 +2299,156 @@ mod tests {
         app.handle_event(key(KC::Right))
             .expect("right falls through");
         assert_eq!(app.cursor_byte(), cursor + 1);
+    }
+
+    #[test]
+    fn layout_cache_hits_on_unchanged_refresh_and_misses_after_edit() {
+        let mut app = make_app("hello world");
+        let after_new = app.layout_cache_stats();
+        assert_eq!(
+            after_new.misses, 1,
+            "initial layout in new(): {after_new:?}"
+        );
+        assert_eq!(after_new.hits, 0);
+
+        // Second refresh with unchanged inputs: same source, document,
+        // cursor, options and syntax epoch -> cache hit, no new miss.
+        app.refresh().expect("unchanged refresh");
+        let after_hit = app.layout_cache_stats();
+        assert_eq!(after_hit.hits, after_new.hits + 1, "{after_hit:?}");
+        assert_eq!(after_hit.misses, after_new.misses, "{after_hit:?}");
+
+        // An edit changes source/revision, so the next layout misses.
+        app.handle_event(key(KC::Char('!'))).expect("type");
+        let after_edit = app.layout_cache_stats();
+        assert_eq!(after_edit.misses, after_hit.misses + 1, "{after_edit:?}");
+        assert_eq!(after_edit.hits, after_hit.hits, "{after_edit:?}");
+    }
+
+    #[test]
+    fn session_save_restore_round_trip_reopens_active_with_cursor() {
+        let dir = unique_temp_dir("session");
+        let a = dir.join("a.md");
+        let b = dir.join("b.md");
+        std::fs::write(&a, "abcd").expect("write a");
+        std::fs::write(&b, "wxyz").expect("write b");
+        let session_path = dir.join("session.toml");
+
+        let mut app = App::new(
+            CropBuffer::from_text("abcd"),
+            PulldownParser::new(),
+            Some(a.clone()),
+            40,
+            10,
+        )
+        .expect("app a");
+        app.handle_event(key(KC::Right)).expect("right");
+        app.handle_event(key(KC::Right)).expect("right");
+        assert_eq!(app.cursor_byte(), 2);
+
+        // Opening b captures a's view state before switching.
+        app.open_file(b.clone()).expect("open b");
+        assert_eq!(app.session().active_path(), Some(b.as_path()));
+        assert_eq!(
+            app.session()
+                .view_state(&a)
+                .expect("a view captured")
+                .cursor_byte,
+            2
+        );
+        for _ in 0..3 {
+            app.handle_event(key(KC::Right)).expect("right");
+        }
+        assert_eq!(app.cursor_byte(), 3);
+
+        app.save_session_to(&session_path).expect("save session");
+        let restored = tide_session::load_restored_session(&session_path)
+            .expect("load session")
+            .expect("session present");
+        assert_eq!(restored.active_path(), Some(b.as_path()));
+
+        let mut app = App::new(
+            CropBuffer::from_text("wxyz"),
+            PulldownParser::new(),
+            Some(b.clone()),
+            40,
+            10,
+        )
+        .expect("app restored")
+        .with_restored_session(restored);
+        assert_eq!(app.path(), Some(&b));
+        assert_eq!(app.cursor_byte(), 3, "cursor restored for active doc");
+        assert_eq!(app.session().active_path(), Some(b.as_path()));
+        assert_eq!(
+            app.session()
+                .view_state(&a)
+                .expect("a view survives")
+                .cursor_byte,
+            2
+        );
+        let _ = &mut app;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restored_view_state_snaps_mid_grapheme_and_clamps() {
+        // Graphemes: "e\u{301}" is one cluster (bytes 0..3), then x, y.
+        let text = "e\u{301}xy";
+        let dir = unique_temp_dir("session-snap");
+        let path = dir.join("doc.md");
+        std::fs::write(&path, text).expect("seed doc");
+
+        // Hand-built persisted session: mid-grapheme cursor (byte 2 is
+        // inside the combining cluster), mid-grapheme anchor (byte 1),
+        // and a scroll line far past the single-line model.
+        let mut session = Session::new();
+        session.open(path.clone());
+        let mut view = DocumentViewState::new(path.clone());
+        view.cursor_byte = 2;
+        view.anchor_byte = Some(1);
+        view.scroll_line = 999;
+        assert!(session.set_view_state(view));
+        let session_path = dir.join("session.toml");
+        tide_session::save_session(&session_path, &session.snapshot()).expect("save");
+
+        let restored = tide_session::load_restored_session(&session_path)
+            .expect("load")
+            .expect("present");
+        let app = App::new(
+            CropBuffer::from_text(text),
+            PulldownParser::new(),
+            Some(path.clone()),
+            40,
+            10,
+        )
+        .expect("app")
+        .with_restored_session(restored);
+        // Both bytes snap DOWN to the cluster start (0)...
+        assert_eq!(app.cursor_byte(), 0);
+        assert_eq!(app.selection(), None, "anchor snapped onto cursor");
+        // ...and the wild scroll line clamps to the 1-line model.
+        assert_eq!(app.view().scroll_line, 0);
+
+        // Past-the-end cursor clamps to text length (EOF is a valid
+        // grapheme boundary).
+        let mut session = Session::new();
+        session.open(path.clone());
+        let mut view = DocumentViewState::new(path.clone());
+        view.cursor_byte = 9999;
+        view.anchor_byte = Some(4); // boundary before 'y'
+        assert!(session.set_view_state(view));
+        let app = App::new(
+            CropBuffer::from_text(text),
+            PulldownParser::new(),
+            Some(path.clone()),
+            40,
+            10,
+        )
+        .expect("app 2")
+        .with_restored_session(session);
+        assert_eq!(app.cursor_byte(), text.len());
+        assert_eq!(app.selected_text(), "y");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
