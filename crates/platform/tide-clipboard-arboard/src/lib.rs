@@ -10,10 +10,14 @@
 use tide_clipboard_api::{Clipboard, ClipboardError};
 
 fn map_error(error: arboard::Error) -> ClipboardError {
+    let message = error.to_string();
     match error {
         arboard::Error::ContentNotAvailable => ClipboardError::ContentNotAvailable,
-        arboard::Error::ClipboardNotSupported => ClipboardError::Unavailable(error.to_string()),
-        other => ClipboardError::Failed(other.to_string()),
+        // No backend at all: callers degrade (e.g. to MemoryClipboard).
+        arboard::Error::ClipboardNotSupported => ClipboardError::unavailable(message),
+        // Backend exists but this operation failed (occupied,
+        // conversion, platform-specific, ...).
+        _other => ClipboardError::failed(message),
     }
 }
 
@@ -33,24 +37,11 @@ impl ArboardClipboard {
             .map(|inner| Self { inner })
     }
 
-    /// Probes backend availability without keeping a clipboard.
-    ///
-    /// `Ok(())` when a backend exists; otherwise the same error
-    /// [`Self::new`] would return — typically
-    /// [`ClipboardError::Unavailable`] on headless hosts, letting
-    /// callers fall back (e.g. to an in-memory clipboard) up front.
-    pub fn probe() -> Result<(), ClipboardError> {
-        // Constructing and dropping is enough to probe; the dropped
-        // instance holds no clipboard contents.
-        let _clipboard = Self::new()?;
-        Ok(())
-    }
-
-    /// Convenience: whether a backend appears available right now.
-    #[must_use]
-    pub fn is_available() -> bool {
-        Self::probe().is_ok()
-    }
+    // No static `probe()`/`is_available()`: construction already probes
+    // (it fails with `Unavailable` on headless hosts), and once an
+    // instance exists the trait's `Clipboard::probe` is the probe.
+    // Wave-2/bootstrap selects the fallback as
+    // `ArboardClipboard::new().ok()` -> `MemoryClipboard`.
 }
 
 impl Clipboard for ArboardClipboard {
@@ -60,6 +51,12 @@ impl Clipboard for ArboardClipboard {
 
     fn set_text(&mut self, text: &str) -> Result<(), ClipboardError> {
         self.inner.set_text(text).map_err(map_error)
+    }
+
+    fn clear(&mut self) -> Result<(), ClipboardError> {
+        // A real clear (contents absent), not the trait default of
+        // setting empty text — matching MemoryClipboard::clear.
+        self.inner.clear().map_err(map_error)
     }
 }
 
@@ -98,65 +95,15 @@ mod tests {
     }
 
     #[test]
-    fn probe_agrees_with_construction_availability() {
-        // Both degrade identically headless: probe's error category
-        // must match new()'s, and is_available() is probe().is_ok().
-        match (ArboardClipboard::probe(), ArboardClipboard::new()) {
-            (Ok(()), Ok(_)) => assert!(ArboardClipboard::is_available()),
-            (Err(probe_err), Err(new_err)) => {
-                assert!(!ArboardClipboard::is_available());
-                assert_eq!(
-                    std::mem::discriminant(&probe_err),
-                    std::mem::discriminant(&new_err),
-                    "probe {probe_err:?} vs new {new_err:?}"
-                );
-            }
-            (probe, new) => panic!(
-                "probe/new disagree: probe ok={}, new ok={}",
-                probe.is_ok(),
-                new.is_ok()
-            ),
-        }
-    }
-
-    #[test]
-    fn probe_is_available_and_instance_availability_agree() {
-        // Direct agreement, headless-safe: is_available() must be
-        // exactly probe().is_ok(), and repeated probes must be
-        // category-stable within this process.
-        assert_eq!(
-            ArboardClipboard::is_available(),
-            ArboardClipboard::probe().is_ok()
-        );
-        let first = ArboardClipboard::probe();
-        let second = ArboardClipboard::probe();
-        match (&first, &second) {
-            (Ok(()), Ok(())) => {}
-            (Err(a), Err(b)) => assert_eq!(
-                std::mem::discriminant(a),
-                std::mem::discriminant(b),
-                "repeated probes disagree: {a:?} vs {b:?}"
-            ),
-            _ => panic!("repeated probes disagree on availability: {first:?} vs {second:?}"),
-        }
-
-        // When a backend instance exists, the trait-default
-        // is_available() must never report Ok(false): an existing
-        // backend either holds text, is empty (ContentNotAvailable ->
-        // Ok(true)), or errors (propagated). Headless hosts take the
-        // early-return branch and assert the error taxonomy instead.
+    fn construction_probes_availability_and_instance_probe_agrees() {
+        // Headless-safe: construction is the probe. When it fails the
+        // error must be a backend-absence error; when it succeeds the
+        // trait probe reports Ok(()) (never an "unavailable" bool).
         match ArboardClipboard::new() {
             Ok(mut clipboard) => {
-                assert_ne!(clipboard.is_available(), Ok(false));
-                if let Err(error) = clipboard.is_available() {
-                    // Any propagated error keeps its category; the
-                    // default maps ContentNotAvailable to Ok(true),
-                    // so an Err here is never that variant.
-                    assert!(error.is_unavailable() || error.is_failed(), "{error:?}");
-                }
+                assert_eq!(clipboard.probe(), Ok(()));
             }
             Err(error) => {
-                assert!(!ArboardClipboard::is_available());
                 assert!(
                     error.is_unavailable() || error.is_failed(),
                     "headless construction error must be a backend-absence error: {error:?}"

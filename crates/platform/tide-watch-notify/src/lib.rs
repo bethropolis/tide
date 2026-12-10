@@ -17,7 +17,11 @@ use notify::Watcher as _;
 use tide_watch_api::{WatchError, WatchEvent, WatchFilter, WatchKind, WatchReceiver, Watcher};
 
 fn failed<E: std::fmt::Display>(e: E) -> WatchError {
-    WatchError::Failed(e.to_string())
+    WatchError::failed(e.to_string())
+}
+
+fn failed_at<E: std::fmt::Display>(path: &Path, e: E) -> WatchError {
+    WatchError::failed_at(path.to_path_buf(), e.to_string())
 }
 
 /// Maps a `notify` event onto a Tide [`WatchEvent`], or `None` when the
@@ -65,20 +69,17 @@ pub struct NotifyWatcher {
 }
 
 impl NotifyWatcher {
-    /// Creates a watcher delivering events to `sender`.
-    pub fn new(sender: Sender<WatchEvent>) -> Result<Self, WatchError> {
-        Self::new_filtered(sender, WatchFilter::new())
-    }
-
     /// Creates a watcher delivering only events accepted by `filter`
-    /// (see [`WatchFilter::accepts`]). Filtering happens in the backend
-    /// callback, so rejected events never reach the channel. For
-    /// debounce-style burst folding, feed the receiver into
-    /// `tide_watch_api::EventCoalescer` on the consumer side.
-    pub fn new_filtered(
-        sender: Sender<WatchEvent>,
-        filter: WatchFilter,
-    ) -> Result<Self, WatchError> {
+    /// (see [`WatchFilter::accepts`]) to `sender`; pass
+    /// [`WatchFilter::default`] to accept everything. Filtering happens
+    /// in the backend callback, so rejected events never reach the
+    /// channel. For debounce-style burst folding, feed the receiver
+    /// into `tide_watch_api::EventCoalescer` on the consumer side.
+    ///
+    /// This and [`Self::open`] are the only constructors (the old
+    /// `new`/`new_filtered`/`with_channel`/`with_channel_filtered`
+    /// quartet collapsed into them).
+    pub fn new(sender: Sender<WatchEvent>, filter: WatchFilter) -> Result<Self, WatchError> {
         let callback_filter = filter.clone();
         let inner = notify::recommended_watcher(move |result| {
             // Must not panic: backend callbacks run on notify's threads.
@@ -99,16 +100,11 @@ impl NotifyWatcher {
         })
     }
 
-    /// Creates a watcher together with its event receiver.
-    pub fn with_channel() -> Result<(Self, WatchReceiver), WatchError> {
+    /// Creates a watcher together with its event receiver. Pass
+    /// [`WatchFilter::default`] to accept everything.
+    pub fn open(filter: WatchFilter) -> Result<(Self, WatchReceiver), WatchError> {
         let (sender, receiver) = std::sync::mpsc::channel();
-        Ok((Self::new(sender)?, receiver))
-    }
-
-    /// Creates a filtered watcher together with its event receiver.
-    pub fn with_channel_filtered(filter: WatchFilter) -> Result<(Self, WatchReceiver), WatchError> {
-        let (sender, receiver) = std::sync::mpsc::channel();
-        Ok((Self::new_filtered(sender, filter)?, receiver))
+        Ok((Self::new(sender, filter)?, receiver))
     }
 
     /// The filter applied to events from this watcher.
@@ -118,10 +114,12 @@ impl NotifyWatcher {
     }
 
     /// Paths currently passed to [`Watcher::watch`] and not yet
-    /// [`Watcher::unwatch`]ed, in unspecified order.
+    /// [`Watcher::unwatch`]ed, sorted for determinism.
     #[must_use]
     pub fn watched_paths(&self) -> Vec<PathBuf> {
-        self.watched.iter().cloned().collect()
+        let mut paths: Vec<PathBuf> = self.watched.iter().cloned().collect();
+        paths.sort();
+        paths
     }
 }
 
@@ -132,7 +130,9 @@ impl Watcher for NotifyWatcher {
         } else {
             notify::RecursiveMode::NonRecursive
         };
-        self.inner.watch(path, mode).map_err(failed)?;
+        self.inner
+            .watch(path, mode)
+            .map_err(|e| failed_at(path, e))?;
         self.watched.insert(path.to_path_buf());
         Ok(())
     }
@@ -144,9 +144,11 @@ impl Watcher for NotifyWatcher {
                 Ok(())
             }
             Err(e) if matches!(e.kind, notify::ErrorKind::WatchNotFound) => {
+                // Backend no longer watches it: keep our set in sync.
+                self.watched.remove(path);
                 Err(WatchError::NotWatching(path.to_path_buf()))
             }
-            Err(e) => Err(failed(e)),
+            Err(e) => Err(failed_at(path, e)),
         }
     }
 }
@@ -272,7 +274,7 @@ mod tests {
     #[test]
     fn creating_and_modifying_a_file_delivers_an_event() {
         let dir = TempDir::new("create-modify");
-        let (mut watcher, receiver) = NotifyWatcher::with_channel().expect("watcher");
+        let (mut watcher, receiver) = NotifyWatcher::open(WatchFilter::default()).expect("watcher");
         watcher.watch(dir.path(), true).expect("watch temp dir");
 
         let target = dir.path().join("note.md");
@@ -326,7 +328,7 @@ mod tests {
         let target = dir.path().join("gone.md");
         fs::write(&target, "bye\n").expect("seed file");
 
-        let (mut watcher, receiver) = NotifyWatcher::with_channel().expect("watcher");
+        let (mut watcher, receiver) = NotifyWatcher::open(WatchFilter::default()).expect("watcher");
         watcher.watch(dir.path(), true).expect("watch temp dir");
 
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -354,18 +356,17 @@ mod tests {
             );
         }
 
-        watcher.stop_watching(dir.path()).expect("stop watching");
+        watcher.unwatch(dir.path()).expect("stop watching");
         assert!(watcher.watched_paths().is_empty());
     }
 
     #[test]
     fn filtered_watcher_keeps_its_filter_and_default_accepts_all() {
         let filter = WatchFilter::only_kinds([WatchKind::Removed]);
-        let (watcher, _receiver) =
-            NotifyWatcher::with_channel_filtered(filter.clone()).expect("watcher");
+        let (watcher, _receiver) = NotifyWatcher::open(filter.clone()).expect("watcher");
         assert_eq!(watcher.filter(), &filter);
 
-        let (watcher, _receiver) = NotifyWatcher::with_channel().expect("watcher");
+        let (watcher, _receiver) = NotifyWatcher::open(WatchFilter::default()).expect("watcher");
         assert_eq!(watcher.filter(), &WatchFilter::new());
         // The default filter accepts what map_event produces.
         let mapped = map_event(&notify_event(
@@ -467,13 +468,15 @@ mod tests {
     #[test]
     fn watch_errors_are_tide_errors() {
         let dir = TempDir::new("errors");
-        let (mut watcher, _receiver) = NotifyWatcher::with_channel().expect("watcher");
+        let (mut watcher, _receiver) =
+            NotifyWatcher::open(WatchFilter::default()).expect("watcher");
 
         // Watching a missing path fails with the Tide error type.
         let missing = dir.path().join("missing");
         match watcher.watch(&missing, true) {
-            Err(WatchError::Failed(message)) => assert!(!message.is_empty()),
-            other => panic!("expected WatchError::Failed, got {other:?}"),
+            Err(ref e @ WatchError::Failed { .. })
+                if e.is_failed() && e.path() == Some(missing.as_path()) => {}
+            other => panic!("expected WatchError::Failed for {missing:?}, got {other:?}"),
         }
 
         // Unwatching a path that was never watched is NotWatching.
@@ -485,10 +488,10 @@ mod tests {
         // A successfully watched path can be stop_watching'd exactly once.
         watcher.watch(dir.path(), false).expect("watch temp dir");
         assert_eq!(watcher.watched_paths(), vec![dir.path().to_path_buf()]);
-        watcher.stop_watching(dir.path()).expect("stop watching");
+        watcher.unwatch(dir.path()).expect("stop watching");
         assert!(watcher.watched_paths().is_empty());
         assert_eq!(
-            watcher.stop_watching(dir.path()),
+            watcher.unwatch(dir.path()),
             Err(WatchError::NotWatching(dir.path().to_path_buf()))
         );
     }

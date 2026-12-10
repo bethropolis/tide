@@ -64,6 +64,19 @@ pub enum ConfigError {
     EmptyLogLevel,
 }
 
+impl ConfigError {
+    /// Dotted TOML/model field this error is about — the stable handle
+    /// callers should key diagnostics on, instead of matching variants.
+    #[must_use]
+    pub fn field(&self) -> &'static str {
+        match self {
+            ConfigError::InvalidTabWidth { .. } => "editor.tab_width",
+            ConfigError::EmptyTheme => "theme",
+            ConfigError::EmptyLogLevel => "log_level",
+        }
+    }
+}
+
 /// Editor-specific settings.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EditorConfig {
@@ -93,12 +106,19 @@ impl EditorConfig {
     /// greater than [`MAX_TAB_WIDTH`]. `scroll_off` has no upper bound: any
     /// value is meaningful (a large value simply keeps more context visible).
     pub fn validate(&self) -> Result<(), ConfigError> {
+        self.problems().into_iter().next().map_or(Ok(()), Err)
+    }
+
+    /// Every validation problem here (at most one today: `tab_width`).
+    #[must_use]
+    pub fn problems(&self) -> Vec<ConfigError> {
         if self.tab_width == 0 || self.tab_width > MAX_TAB_WIDTH {
-            return Err(ConfigError::InvalidTabWidth {
+            vec![ConfigError::InvalidTabWidth {
                 value: self.tab_width,
-            });
+            }]
+        } else {
+            Vec::new()
         }
-        Ok(())
     }
 }
 
@@ -157,21 +177,36 @@ impl EditorConfigOverlay {
     /// Returns [`ConfigError::InvalidTabWidth`] for a set `tab_width` of
     /// `0` or above [`MAX_TAB_WIDTH`].
     pub fn validate(&self) -> Result<(), ConfigError> {
-        if let Some(tab_width) = self.tab_width
-            && (tab_width == 0 || tab_width > MAX_TAB_WIDTH)
-        {
-            return Err(ConfigError::InvalidTabWidth { value: tab_width });
+        self.problems().into_iter().next().map_or(Ok(()), Err)
+    }
+
+    /// Problems among the fields that are set.
+    #[must_use]
+    pub fn problems(&self) -> Vec<ConfigError> {
+        match self.tab_width {
+            Some(tab_width) if tab_width == 0 || tab_width > MAX_TAB_WIDTH => {
+                vec![ConfigError::InvalidTabWidth { value: tab_width }]
+            }
+            _ => Vec::new(),
         }
-        Ok(())
     }
 
     /// Returns `base` with every set field replaced.
-    #[must_use]
-    pub fn apply_to(&self, base: &EditorConfig) -> EditorConfig {
-        EditorConfig {
+    ///
+    /// # Errors
+    ///
+    /// Returns the overlay's (or the merged result's) first
+    /// [`ConfigError`]. Previously infallible, which let callers
+    /// silently manufacture an invalid config; validation policy is
+    /// "errors, never silently reset" (crate docs), so this now checks.
+    pub fn apply_to(&self, base: &EditorConfig) -> Result<EditorConfig, ConfigError> {
+        self.validate()?;
+        let merged = EditorConfig {
             tab_width: self.tab_width.unwrap_or(base.tab_width),
             scroll_off: self.scroll_off.unwrap_or(base.scroll_off),
-        }
+        };
+        merged.validate()?;
+        Ok(merged)
     }
 }
 
@@ -207,29 +242,42 @@ impl ConfigOverlay {
     ///
     /// Returns the first problem: editor, then theme, then log level.
     pub fn validate(&self) -> Result<(), ConfigError> {
-        if let Some(editor) = &self.editor {
-            editor.validate()?;
-        }
-        if let Some(theme) = &self.theme
-            && theme.trim().is_empty()
-        {
-            return Err(ConfigError::EmptyTheme);
-        }
-        if let Some(log_level) = &self.log_level
-            && log_level.trim().is_empty()
-        {
-            return Err(ConfigError::EmptyLogLevel);
-        }
-        Ok(())
+        self.problems().into_iter().next().map_or(Ok(()), Err)
     }
 
-    /// Returns `base` with every set field replaced. The result is not
-    /// validated; call [`Config::validate`] on it.
+    /// Every problem among the fields that are set, in editor, theme,
+    /// log-level order.
     #[must_use]
-    pub fn apply_to(&self, base: &Config) -> Config {
-        Config {
+    pub fn problems(&self) -> Vec<ConfigError> {
+        let mut problems = Vec::new();
+        if let Some(editor) = &self.editor {
+            problems.extend(editor.problems());
+        }
+        if self.theme.as_deref().is_some_and(|t| t.trim().is_empty()) {
+            problems.push(ConfigError::EmptyTheme);
+        }
+        if self
+            .log_level
+            .as_deref()
+            .is_some_and(|level| level.trim().is_empty())
+        {
+            problems.push(ConfigError::EmptyLogLevel);
+        }
+        problems
+    }
+
+    /// Returns `base` with every set field replaced, validated.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first [`ConfigError`] from overlay validation or
+    /// from validating the merged result (the base itself may be the
+    /// invalid part). Previously infallible with an unvalidated result.
+    pub fn apply_to(&self, base: &Config) -> Result<Config, ConfigError> {
+        self.validate()?;
+        let merged = Config {
             editor: match &self.editor {
-                Some(editor) => editor.apply_to(&base.editor),
+                Some(editor) => editor.apply_to(&base.editor)?,
                 None => base.editor.clone(),
             },
             theme: self.theme.clone().unwrap_or_else(|| base.theme.clone()),
@@ -237,7 +285,9 @@ impl ConfigOverlay {
                 .log_level
                 .clone()
                 .unwrap_or_else(|| base.log_level.clone()),
-        }
+        };
+        merged.validate()?;
+        Ok(merged)
     }
 }
 
@@ -247,10 +297,7 @@ impl Config {
     /// when valid. Unlike `validate`, this does not stop at the first error.
     #[must_use]
     pub fn problems(&self) -> Vec<ConfigError> {
-        let mut problems = Vec::new();
-        if let Err(error) = self.editor.validate() {
-            problems.push(error);
-        }
+        let mut problems = self.editor.problems();
         if self.theme.trim().is_empty() {
             problems.push(ConfigError::EmptyTheme);
         }
@@ -267,14 +314,7 @@ impl Config {
     /// Returns the first [`ConfigError`] encountered: editor validation
     /// first, then theme, then log level.
     pub fn validate(&self) -> Result<(), ConfigError> {
-        self.editor.validate()?;
-        if self.theme.trim().is_empty() {
-            return Err(ConfigError::EmptyTheme);
-        }
-        if self.log_level.trim().is_empty() {
-            return Err(ConfigError::EmptyLogLevel);
-        }
-        Ok(())
+        self.problems().into_iter().next().map_or(Ok(()), Err)
     }
 }
 
@@ -382,7 +422,7 @@ mod tests {
             theme: Some("over".to_owned()),
             log_level: None,
         };
-        let merged = overlay.apply_to(&base);
+        let merged = overlay.apply_to(&base).expect("valid overlay");
         assert_eq!(merged.editor.tab_width, 2);
         assert_eq!(merged.editor.scroll_off, 9);
         assert_eq!(merged.theme, "over");
@@ -436,6 +476,37 @@ mod tests {
     }
 
     #[test]
+    fn apply_to_rejects_invalid_overlay_and_invalid_base() {
+        let bad = ConfigOverlay {
+            editor: Some(EditorConfigOverlay {
+                tab_width: Some(0),
+                scroll_off: None,
+            }),
+            ..ConfigOverlay::default()
+        };
+        assert_eq!(
+            bad.apply_to(&Config::default()),
+            Err(ConfigError::InvalidTabWidth { value: 0 })
+        );
+        // An empty overlay over an invalid base surfaces the base error
+        // instead of silently propagating it.
+        let invalid_base = Config {
+            theme: String::new(),
+            ..Config::default()
+        };
+        assert_eq!(
+            ConfigOverlay::default().apply_to(&invalid_base),
+            Err(ConfigError::EmptyTheme)
+        );
+        assert_eq!(
+            ConfigError::InvalidTabWidth { value: 0 }.field(),
+            "editor.tab_width"
+        );
+        assert_eq!(ConfigError::EmptyTheme.field(), "theme");
+        assert_eq!(ConfigError::EmptyLogLevel.field(), "log_level");
+    }
+
+    #[test]
     fn error_messages_are_descriptive() {
         let err = ConfigError::InvalidTabWidth { value: 0 };
         assert!(err.to_string().contains("tab_width"));
@@ -449,7 +520,9 @@ mod tests {
             scroll_off: 9,
         };
         assert_eq!(
-            EditorConfigOverlay::default().apply_to(&base),
+            EditorConfigOverlay::default()
+                .apply_to(&base)
+                .expect("empty overlay"),
             base,
             "empty overlay is the identity"
         );
@@ -459,7 +532,8 @@ mod tests {
                 tab_width: None,
                 scroll_off: Some(1)
             }
-            .apply_to(&base),
+            .apply_to(&base)
+            .expect("valid overlay"),
             EditorConfig {
                 tab_width: 8,
                 scroll_off: 1
@@ -470,7 +544,8 @@ mod tests {
                 tab_width: Some(3),
                 scroll_off: None
             }
-            .apply_to(&base),
+            .apply_to(&base)
+            .expect("valid overlay"),
             EditorConfig {
                 tab_width: 3,
                 scroll_off: 9
@@ -481,7 +556,8 @@ mod tests {
                 tab_width: Some(2),
                 scroll_off: Some(0)
             }
-            .apply_to(&base),
+            .apply_to(&base)
+            .expect("valid overlay"),
             EditorConfig {
                 tab_width: 2,
                 scroll_off: 0
@@ -507,7 +583,10 @@ mod tests {
             ..ConfigOverlay::default()
         };
         assert!(overlay.is_empty());
-        assert_eq!(overlay.apply_to(&Config::default()), Config::default());
+        assert_eq!(
+            overlay.apply_to(&Config::default()).expect("valid"),
+            Config::default()
+        );
 
         // A set-but-empty log_level is the one overlay branch not
         // covered elsewhere; editor-set values pass when valid.

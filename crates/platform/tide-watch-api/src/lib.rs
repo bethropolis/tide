@@ -116,6 +116,31 @@ impl WatchFilter {
         self
     }
 
+    /// Whether this filter accepts everything (no kind, path, or
+    /// exclusion restriction).
+    #[must_use]
+    pub fn is_accept_all(&self) -> bool {
+        self.allowed_kinds.is_none() && self.under.is_none() && self.excluded.is_empty()
+    }
+
+    /// Kinds this filter accepts, or `None` for all kinds.
+    #[must_use]
+    pub fn allowed_kinds(&self) -> Option<&[WatchKind]> {
+        self.allowed_kinds.as_deref()
+    }
+
+    /// The `under` prefix restriction, if any.
+    #[must_use]
+    pub fn under_prefix(&self) -> Option<&Path> {
+        self.under.as_deref()
+    }
+
+    /// Excluded prefixes, in insertion order.
+    #[must_use]
+    pub fn excluded_prefixes(&self) -> &[PathBuf] {
+        &self.excluded
+    }
+
     fn path_passes(&self, path: &Path) -> bool {
         if self
             .excluded
@@ -213,6 +238,13 @@ impl EventCoalescer {
         self.pending.push(event);
     }
 
+    /// Folds every event from `events` into the pending set, in order.
+    pub fn extend(&mut self, events: impl IntoIterator<Item = WatchEvent>) {
+        for event in events {
+            self.push(event);
+        }
+    }
+
     /// Takes all pending events in first-occurrence order, leaving the
     /// coalescer empty.
     pub fn drain(&mut self) -> Vec<WatchEvent> {
@@ -221,15 +253,68 @@ impl EventCoalescer {
 }
 
 /// Filesystem-watch backend errors.
+///
+/// Path-carrying: a
+/// `Failed` from `watch(path)` names that `path` instead of losing it
+/// in an opaque backend string (the old `Failed(String)` did).
+/// `Unavailable` is deliberately absent: watching has no
+/// "no backend at all" state distinct from a failed `watch` call.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum WatchError {
-    /// Backend operation failed with a message.
-    #[error("watch operation failed: {0}")]
-    Failed(String),
+    /// Backend operation failed. `path` is the path the failing call
+    /// was about, when there is one (constructor failures have none).
+    #[error("watch operation failed{}: {message}", path.as_ref().map_or_else(String::new, |p| format!(" for {}", p.display())))]
+    Failed {
+        /// Path the failing operation was about, if any.
+        path: Option<PathBuf>,
+        /// Backend-supplied detail.
+        message: String,
+    },
     /// The path was not being watched (for example, `unwatch` of a path
     /// that was never `watch`ed).
     #[error("path is not being watched: {0}")]
     NotWatching(PathBuf),
+}
+
+impl WatchError {
+    /// A backend failure with no associated path (e.g. watcher creation).
+    #[must_use]
+    pub fn failed(message: impl Into<String>) -> Self {
+        Self::Failed {
+            path: None,
+            message: message.into(),
+        }
+    }
+
+    /// A backend failure about `path`.
+    #[must_use]
+    pub fn failed_at(path: impl Into<PathBuf>, message: impl Into<String>) -> Self {
+        Self::Failed {
+            path: Some(path.into()),
+            message: message.into(),
+        }
+    }
+
+    /// The path this error is about, if any.
+    #[must_use]
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            WatchError::Failed { path, .. } => path.as_deref(),
+            WatchError::NotWatching(path) => Some(path),
+        }
+    }
+
+    /// Whether the backend operation itself failed.
+    #[must_use]
+    pub fn is_failed(&self) -> bool {
+        matches!(self, WatchError::Failed { .. })
+    }
+
+    /// Whether the path simply was not being watched.
+    #[must_use]
+    pub fn is_not_watching(&self) -> bool {
+        matches!(self, WatchError::NotWatching(_))
+    }
 }
 
 /// Receiving end of a watch-event channel.
@@ -243,17 +328,10 @@ pub trait Watcher: Send {
     fn watch(&mut self, path: &Path, recursive: bool) -> Result<(), WatchError>;
 
     /// Stops watching a previously `watch`ed `path`.
+    ///
+    /// Fails with [`WatchError::NotWatching`] if `path` was not watched.
     fn unwatch(&mut self, path: &Path) -> Result<(), WatchError>;
-
-    /// Alias for [`Watcher::watch`] using start/stop vocabulary.
-    fn start_watching(&mut self, path: &Path, recursive: bool) -> Result<(), WatchError> {
-        self.watch(path, recursive)
-    }
-
-    /// Alias for [`Watcher::unwatch`] using start/stop vocabulary.
-    fn stop_watching(&mut self, path: &Path) -> Result<(), WatchError> {
-        self.unwatch(path)
-    }
+    // No start/stop aliases: one verb pair (`watch`/`unwatch`) only.
 }
 
 #[cfg(test)]
@@ -261,8 +339,7 @@ mod tests {
     use super::*;
     use std::collections::BTreeSet;
 
-    /// Records calls so the default `start_watching`/`stop_watching`
-    /// forwarding can be exercised without a real backend.
+    /// Records calls so `watch`/`unwatch` can be exercised without a real backend.
     struct StubWatcher {
         watching: BTreeSet<PathBuf>,
     }
@@ -283,21 +360,19 @@ mod tests {
     }
 
     #[test]
-    fn start_and_stop_watching_delegate_to_watch_and_unwatch() {
+    fn watch_and_unwatch_round_trip() {
         let mut watcher = StubWatcher {
             watching: BTreeSet::new(),
         };
         let path = Path::new("notes");
 
-        watcher.start_watching(path, true).expect("start watching");
+        watcher.watch(path, true).expect("watch");
         assert!(watcher.watching.contains(path));
 
-        watcher.stop_watching(path).expect("stop watching");
+        watcher.unwatch(path).expect("unwatch");
         assert!(watcher.watching.is_empty());
 
-        let err = watcher
-            .stop_watching(path)
-            .expect_err("not watching anymore");
+        let err = watcher.unwatch(path).expect_err("not watching anymore");
         assert_eq!(err, WatchError::NotWatching(path.to_path_buf()));
     }
 
@@ -366,6 +441,39 @@ mod tests {
     fn error_display_mentions_path() {
         let err = WatchError::NotWatching(PathBuf::from("gone.md"));
         assert!(err.to_string().contains("gone.md"));
+        assert_eq!(err.path(), Some(Path::new("gone.md")));
+        assert!(err.is_not_watching() && !err.is_failed());
+
+        let failed = WatchError::failed_at("missing.md", "no such path");
+        assert!(failed.is_failed() && !failed.is_not_watching());
+        assert_eq!(failed.path(), Some(Path::new("missing.md")));
+        assert!(failed.to_string().contains("missing.md"), "{failed}");
+        assert_eq!(WatchError::failed("boom").path(), None);
+    }
+
+    #[test]
+    fn filter_accessors_and_coalescer_extend() {
+        let filter = WatchFilter::only_kinds([WatchKind::Removed])
+            .under("root")
+            .excluding("root/target");
+        assert!(!filter.is_accept_all());
+        assert_eq!(filter.allowed_kinds(), Some(&[WatchKind::Removed][..]));
+        assert_eq!(filter.under_prefix(), Some(Path::new("root")));
+        assert_eq!(filter.excluded_prefixes(), &[PathBuf::from("root/target")]);
+        assert!(WatchFilter::new().is_accept_all());
+
+        let mut coalescer = EventCoalescer::new();
+        coalescer.extend([
+            WatchEvent::new(WatchKind::Created, vec![PathBuf::from("a.md")]),
+            WatchEvent::new(WatchKind::Changed, vec![PathBuf::from("a.md")]),
+        ]);
+        assert_eq!(
+            coalescer.drain(),
+            vec![WatchEvent::new(
+                WatchKind::Changed,
+                vec![PathBuf::from("a.md")]
+            )]
+        );
     }
 
     #[test]

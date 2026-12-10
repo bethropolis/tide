@@ -24,6 +24,14 @@ pub use tide_config_model::{
 };
 
 /// Errors returned by TOML load/save operations.
+///
+/// One taxonomy, mirroring `tide-config-model`'s field-carrying style:
+/// `Io`/`Parse` carry the path they failed at (`Parse` uses
+/// `path: None` for in-memory strings), `Invalid` wraps the model
+/// error, and `ExistingDocumentParse` is the `render`-only refusal to
+/// clobber an unparseable existing file. The old separate
+/// `Parse{path}` / `ParseStr(#[from])` pair (and the string-rewriting
+/// in every loader to convert one into the other) is gone.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigTomlError {
     /// Reading or writing the file failed.
@@ -32,23 +40,27 @@ pub enum ConfigTomlError {
         /// Path that was being read or written.
         path: PathBuf,
         /// Underlying I/O error.
+        #[source]
         source: io::Error,
     },
-    /// The document at `path` is not valid TOML (or not valid config shape).
-    #[error("failed to parse config at {path}: {source}")]
+    /// The document is not valid TOML (or not valid config shape).
+    /// `path` is `None` when parsing an in-memory string.
+    #[error("failed to parse config{}: {source}", path.as_ref().map_or_else(String::new, |p| format!(" at {}", p.display())))]
     Parse {
-        /// Path that was parsed.
-        path: PathBuf,
+        /// Path that was parsed, if it came from a file.
+        path: Option<PathBuf>,
         /// Underlying parse error.
+        #[source]
         source: toml::de::Error,
     },
-    /// A string document is not valid TOML (or not valid config shape).
-    #[error("failed to parse config: {0}")]
-    ParseStr(#[from] toml::de::Error),
     /// The existing document passed to [`render`] is not valid TOML; saving
     /// refuses to clobber it.
-    #[error("failed to parse existing config document: {0}")]
-    ExistingParse(toml_edit::TomlError),
+    #[error("failed to parse existing config document: {source}")]
+    ExistingDocumentParse {
+        /// Underlying `toml_edit` error.
+        #[source]
+        source: toml_edit::TomlError,
+    },
     /// The configuration failed validation (see `tide-config-model`).
     #[error("invalid config: {0}")]
     Invalid(#[from] ConfigError),
@@ -70,6 +82,61 @@ impl ConfigTomlError {
             source,
         }
     }
+
+    fn parse(path: Option<&Path>, source: toml::de::Error) -> Self {
+        Self::Parse {
+            path: path.map(Path::to_path_buf),
+            source,
+        }
+    }
+
+    /// Path this error is tied to, if any (`Io` always; `Parse` when
+    /// the document came from a file).
+    #[must_use]
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            ConfigTomlError::Io { path, .. } => Some(path),
+            ConfigTomlError::Parse { path, .. } => path.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Whether this is a validation failure (see `tide-config-model`).
+    #[must_use]
+    pub fn is_invalid(&self) -> bool {
+        matches!(self, ConfigTomlError::Invalid(_))
+    }
+
+    /// Whether this is a TOML parse failure.
+    #[must_use]
+    pub fn is_parse(&self) -> bool {
+        matches!(
+            self,
+            ConfigTomlError::Parse { .. } | ConfigTomlError::ExistingDocumentParse { .. }
+        )
+    }
+}
+
+fn read_optional(path: &Path) -> Result<Option<String>, ConfigTomlError> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(ConfigTomlError::io(path, source)),
+    }
+}
+
+fn parse_config(text: &str, path: Option<&Path>) -> Result<Config, ConfigTomlError> {
+    let config: Config =
+        toml::from_str(text).map_err(|source| ConfigTomlError::parse(path, source))?;
+    config.validate()?;
+    Ok(config)
+}
+
+fn parse_merged(text: &str, base: &Config, path: Option<&Path>) -> Result<Config, ConfigTomlError> {
+    let overlay: ConfigOverlay =
+        toml::from_str(text).map_err(|source| ConfigTomlError::parse(path, source))?;
+    // `apply_to` validates the overlay and the merged result.
+    Ok(overlay.apply_to(base)?)
 }
 
 /// Loads configuration from `path`.
@@ -82,16 +149,9 @@ impl ConfigTomlError {
 ///
 /// See [`ConfigTomlError`].
 pub fn load(path: &Path) -> Result<Config, ConfigTomlError> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => load_from_str(&text).map_err(|err| match err {
-            ConfigTomlError::ParseStr(source) => ConfigTomlError::Parse {
-                path: path.to_path_buf(),
-                source,
-            },
-            other => other,
-        }),
-        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(Config::default()),
-        Err(source) => Err(ConfigTomlError::io(path, source)),
+    match read_optional(path)? {
+        Some(text) => parse_config(&text, Some(path)),
+        None => Ok(Config::default()),
     }
 }
 
@@ -100,12 +160,10 @@ pub fn load(path: &Path) -> Result<Config, ConfigTomlError> {
 ///
 /// # Errors
 ///
-/// Returns [`ConfigTomlError::ParseStr`] for malformed TOML and
-/// [`ConfigTomlError::Invalid`] for values failing validation.
-pub fn load_from_str(text: &str) -> Result<Config, ConfigTomlError> {
-    let config: Config = toml::from_str(text)?;
-    config.validate()?;
-    Ok(config)
+/// Returns [`ConfigTomlError::Parse`] (`path: None`) for malformed TOML
+/// and [`ConfigTomlError::Invalid`] for values failing validation.
+pub fn load_str(text: &str) -> Result<Config, ConfigTomlError> {
+    parse_config(text, None)
 }
 
 /// Loads configuration from `path` merged over `base` (rather than over
@@ -118,53 +176,9 @@ pub fn load_from_str(text: &str) -> Result<Config, ConfigTomlError> {
 /// See [`ConfigTomlError`]; validation failures in the merged result are
 /// [`ConfigTomlError::Invalid`].
 pub fn load_merged_over(path: &Path, base: &Config) -> Result<Config, ConfigTomlError> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => load_from_str_merged_over(&text, base).map_err(|err| match err {
-            ConfigTomlError::ParseStr(source) => ConfigTomlError::Parse {
-                path: path.to_path_buf(),
-                source,
-            },
-            other => other,
-        }),
-        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(base.clone()),
-        Err(source) => Err(ConfigTomlError::io(path, source)),
-    }
-}
-
-/// Loads any TOML-deserialisable value from a string (generic,
-/// additive helper; the [`Config`]-specific loaders above remain the
-/// validating entry points for configuration). Unknown fields are
-/// ignored by serde unless `T` opts into denying them.
-///
-/// # Errors
-///
-/// Returns [`ConfigTomlError::ParseStr`] for malformed TOML or a
-/// shape mismatch with `T`.
-pub fn load_toml_str<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, ConfigTomlError> {
-    Ok(toml::from_str(text)?)
-}
-
-/// Loads any TOML-deserialisable value from `path`. A missing file
-/// yields `Ok(None)`; other I/O failures and malformed content are
-/// errors. Generic counterpart of [`load`], without [`Config`]
-/// defaults/validation.
-///
-/// # Errors
-///
-/// Returns [`ConfigTomlError::Io`] or [`ConfigTomlError::Parse`].
-pub fn load_toml_file<T: serde::de::DeserializeOwned>(
-    path: &Path,
-) -> Result<Option<T>, ConfigTomlError> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => load_toml_str(&text).map_err(|err| match err {
-            ConfigTomlError::ParseStr(source) => ConfigTomlError::Parse {
-                path: path.to_path_buf(),
-                source,
-            },
-            other => other,
-        }),
-        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(source) => Err(ConfigTomlError::io(path, source)),
+    match read_optional(path)? {
+        Some(text) => parse_merged(&text, base, Some(path)),
+        None => Ok(base.clone()),
     }
 }
 
@@ -173,14 +187,10 @@ pub fn load_toml_file<T: serde::de::DeserializeOwned>(
 ///
 /// # Errors
 ///
-/// Returns [`ConfigTomlError::ParseStr`] for malformed TOML and
+/// Returns [`ConfigTomlError::Parse`] for malformed TOML and
 /// [`ConfigTomlError::Invalid`] for values failing validation.
-pub fn load_from_str_merged_over(text: &str, base: &Config) -> Result<Config, ConfigTomlError> {
-    let overlay: ConfigOverlay = toml::from_str(text)?;
-    overlay.validate()?;
-    let merged = overlay.apply_to(base);
-    merged.validate()?;
-    Ok(merged)
+pub fn load_str_merged_over(text: &str, base: &Config) -> Result<Config, ConfigTomlError> {
+    parse_merged(text, base, None)
 }
 
 /// Saves `config` to `path`, preserving unknown keys (and comments) already
@@ -192,7 +202,7 @@ pub fn load_from_str_merged_over(text: &str, base: &Config) -> Result<Config, Co
 /// # Errors
 ///
 /// Returns [`ConfigTomlError::Invalid`] if `config` fails validation, and
-/// [`ConfigTomlError::Io`] / [`ConfigTomlError::ExistingParse`] otherwise.
+/// [`ConfigTomlError::Io`] / [`ConfigTomlError::ExistingDocumentParse`] otherwise.
 pub fn save(path: &Path, config: &Config) -> Result<(), ConfigTomlError> {
     let existing = match std::fs::read_to_string(path) {
         Ok(text) => Some(text),
@@ -213,14 +223,14 @@ pub fn save(path: &Path, config: &Config) -> Result<(), ConfigTomlError> {
 /// # Errors
 ///
 /// Returns [`ConfigTomlError::Invalid`] if `config` fails validation and
-/// [`ConfigTomlError::ExistingParse`] if `existing` is not valid TOML.
+/// [`ConfigTomlError::ExistingDocumentParse`] if `existing` is not valid TOML.
 pub fn render(config: &Config, existing: Option<&str>) -> Result<String, ConfigTomlError> {
     config.validate()?;
 
     let mut document = match existing {
         Some(text) if !text.trim().is_empty() => text
             .parse::<toml_edit::DocumentMut>()
-            .map_err(ConfigTomlError::ExistingParse)?,
+            .map_err(|source| ConfigTomlError::ExistingDocumentParse { source })?,
         _ => toml_edit::DocumentMut::new(),
     };
 
@@ -279,7 +289,7 @@ mod tests {
 
     #[test]
     fn partial_file_merges_over_defaults() {
-        let config = load_from_str("theme = \"gruvbox\"\n").expect("partial parses");
+        let config = load_str("theme = \"gruvbox\"\n").expect("partial parses");
         assert_eq!(config.theme, "gruvbox");
         assert_eq!(config.editor.tab_width, 4);
         assert_eq!(config.editor.scroll_off, 3);
@@ -288,24 +298,27 @@ mod tests {
 
     #[test]
     fn partial_editor_table_merges_over_defaults() {
-        let config = load_from_str("[editor]\ntab_width = 8\n").expect("partial editor parses");
+        let config = load_str("[editor]\ntab_width = 8\n").expect("partial editor parses");
         assert_eq!(config.editor.tab_width, 8);
         assert_eq!(config.editor.scroll_off, 3);
     }
 
     #[test]
     fn empty_document_loads_defaults() {
-        assert_eq!(load_from_str("").expect("empty parses"), Config::default());
+        assert_eq!(load_str("").expect("empty parses"), Config::default());
         assert_eq!(
-            load_from_str("\n# only a comment\n").expect("comment parses"),
+            load_str("\n# only a comment\n").expect("comment parses"),
             Config::default()
         );
     }
 
     #[test]
     fn invalid_toml_is_an_error() {
-        let err = load_from_str("theme = [unclosed\n").expect_err("must fail");
-        assert!(matches!(err, ConfigTomlError::ParseStr(_)), "{err:?}");
+        let err = load_str("theme = [unclosed\n").expect_err("must fail");
+        assert!(
+            matches!(err, ConfigTomlError::Parse { path: None, .. }),
+            "{err:?}"
+        );
     }
 
     #[test]
@@ -316,7 +329,7 @@ mod tests {
         std::fs::write(&path, "tab_width == 2\n= oops [\n").expect("write fixture");
         let err = load(&path).expect_err("must fail");
         assert!(
-            matches!(&err, ConfigTomlError::Parse { path: p, .. } if *p == path),
+            matches!(&err, ConfigTomlError::Parse { path: Some(p), .. } if *p == path),
             "{err:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -324,7 +337,7 @@ mod tests {
 
     #[test]
     fn validation_failure_is_an_error_not_a_reset() {
-        let err = load_from_str("[editor]\ntab_width = 0\n").expect_err("must fail");
+        let err = load_str("[editor]\ntab_width = 0\n").expect_err("must fail");
         assert!(
             matches!(
                 err,
@@ -332,7 +345,7 @@ mod tests {
             ),
             "{err:?}"
         );
-        let err = load_from_str("theme = \"\"\n").expect_err("must fail");
+        let err = load_str("theme = \"\"\n").expect_err("must fail");
         assert!(
             matches!(err, ConfigTomlError::Invalid(ConfigError::EmptyTheme)),
             "{err:?}"
@@ -342,7 +355,7 @@ mod tests {
     #[test]
     fn render_writes_known_keys_for_new_document() {
         let text = render(&custom_config(), None).expect("renders");
-        let loaded = load_from_str(&text).expect("rendered parses");
+        let loaded = load_str(&text).expect("rendered parses");
         assert_eq!(loaded, custom_config());
     }
 
@@ -353,7 +366,7 @@ mod tests {
         assert!(text.contains("# my config"), "comment lost:\n{text}");
         assert!(text.contains("[custom]"), "unknown table lost:\n{text}");
         assert!(text.contains("answer = 42"), "unknown key lost:\n{text}");
-        let loaded = load_from_str(&text).expect("rendered parses");
+        let loaded = load_str(&text).expect("rendered parses");
         assert_eq!(loaded, custom_config());
     }
 
@@ -361,7 +374,10 @@ mod tests {
     fn render_rejects_unparseable_existing_document() {
         let err =
             render(&custom_config(), Some("[editor\ntab_width = [\n")).expect_err("must fail");
-        assert!(matches!(err, ConfigTomlError::ExistingParse(_)), "{err:?}");
+        assert!(
+            matches!(err, ConfigTomlError::ExistingDocumentParse { .. }),
+            "{err:?}"
+        );
     }
 
     #[test]
@@ -434,7 +450,7 @@ mod tests {
             theme: "base-theme".to_owned(),
             log_level: "warn".to_owned(),
         };
-        let merged = load_from_str_merged_over("[editor]\ntab_width = 2\ntheme = \"x\"\n", &base)
+        let merged = load_str_merged_over("[editor]\ntab_width = 2\ntheme = \"x\"\n", &base)
             .expect("merged parses");
         // tab_width overridden; everything else from base.
         assert_eq!(merged.editor.tab_width, 2);
@@ -444,14 +460,14 @@ mod tests {
         assert_eq!(merged.theme, "base-theme");
         assert_eq!(merged.log_level, "warn");
 
-        let merged = load_from_str_merged_over("theme = \"top\"\n", &base).expect("merged");
+        let merged = load_str_merged_over("theme = \"top\"\n", &base).expect("merged");
         assert_eq!(merged.theme, "top");
         assert_eq!(merged.editor.tab_width, 8);
     }
 
     #[test]
     fn merged_over_rejects_invalid_overlay_values() {
-        let err = load_from_str_merged_over("[editor]\ntab_width = 0\n", &Config::default())
+        let err = load_str_merged_over("[editor]\ntab_width = 0\n", &Config::default())
             .expect_err("must fail");
         assert!(
             matches!(
@@ -471,57 +487,9 @@ mod tests {
     }
 
     #[test]
-    fn generic_load_toml_str_and_file() {
-        #[derive(Debug, PartialEq, serde::Deserialize)]
-        struct Custom {
-            name: String,
-            #[serde(default)]
-            count: usize,
-        }
-
-        let value: Custom =
-            load_toml_str("name = \"x\"\ncount = 3\nextra = true\n").expect("generic str parses");
-        assert_eq!(
-            value,
-            Custom {
-                name: "x".to_owned(),
-                count: 3
-            }
-        );
-
-        let err = load_toml_str::<Custom>("name = [\n").expect_err("must fail");
-        assert!(matches!(err, ConfigTomlError::ParseStr(_)), "{err:?}");
-
-        let dir = unique_temp_dir("generic-file");
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        let missing: Option<Custom> =
-            load_toml_file(&dir.join("nope.toml")).expect("missing is Ok(None)");
-        assert_eq!(missing, None);
-
-        let path = dir.join("custom.toml");
-        std::fs::write(&path, "name = \"y\"\n").expect("write fixture");
-        let loaded: Option<Custom> = load_toml_file(&path).expect("loads");
-        assert_eq!(
-            loaded,
-            Some(Custom {
-                name: "y".to_owned(),
-                count: 0
-            })
-        );
-
-        std::fs::write(&path, "count = \"nope\"\nname = 1\n").expect("write bad fixture");
-        let err = load_toml_file::<Custom>(&path).expect_err("must fail");
-        assert!(
-            matches!(&err, ConfigTomlError::Parse { path: p, .. } if *p == path),
-            "{err:?}"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn defaults_round_trip() {
         let text = render(&Config::default(), None).expect("renders defaults");
-        assert_eq!(load_from_str(&text).expect("parses"), Config::default());
+        assert_eq!(load_str(&text).expect("parses"), Config::default());
     }
 
     #[test]
@@ -550,7 +518,7 @@ mod tests {
         std::fs::write(&path, "log_level = [\n").expect("write bad fixture");
         let err = load_merged_over(&path, &base).expect_err("must fail");
         assert!(
-            matches!(&err, ConfigTomlError::Parse { path: p, .. } if *p == path),
+            matches!(&err, ConfigTomlError::Parse { path: Some(p), .. } if *p == path),
             "{err:?}"
         );
 
@@ -574,7 +542,7 @@ mod tests {
         );
         assert!(text.contains("x = 1"), "unknown table lost:\n{text}");
         // Known editor keys were updated to the rendered config's values.
-        let loaded = load_from_str(&text).expect("rendered parses");
+        let loaded = load_str(&text).expect("rendered parses");
         assert_eq!(loaded, custom_config());
         assert!(text.contains("tab_width = 2"), "{text}");
         assert!(text.contains("scroll_off = 5"), "{text}");
@@ -584,7 +552,7 @@ mod tests {
     fn render_with_whitespace_only_existing_is_a_fresh_document() {
         for existing in ["", "   ", "\n# just a comment\n"] {
             let text = render(&custom_config(), Some(existing)).expect("renders");
-            assert_eq!(load_from_str(&text).expect("parses"), custom_config());
+            assert_eq!(load_str(&text).expect("parses"), custom_config());
         }
     }
 

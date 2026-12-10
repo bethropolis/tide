@@ -19,8 +19,8 @@
 //! This crate is pure logic: no runtime, no I/O, and **no plugin code
 //! execution**. It does keep an in-process registry
 //! ([`PluginHost::register`]) so commands/event subscriptions can be
-//! resolved and capability-checked ([`PluginHost::dispatch_command`],
-//! [`PluginHost::check_event_subscription`]). When a scripting runtime
+//! resolved and capability-checked ([`PluginHost::resolve_command`],
+//! [`PluginHost::ensure_subscribed`]). When a scripting runtime
 //! is eventually chosen, the host wrapper must route every privileged
 //! operation through these checks.
 
@@ -98,13 +98,27 @@ pub enum CapabilityError {
     },
 }
 
-/// Host-side grant table and capability policy.
-///
-/// Grants are keyed by plugin id and owned by the host. Plugins cannot
-/// mutate this table; only host code (driven by user configuration) calls
-/// [`PluginHost::grant`] / [`PluginHost::revoke`].
+impl CapabilityError {
+    /// Plugin this error is about, when it carries one. Every variant
+    /// except the two wrapping a [`PluginApiError`] (`InvalidManifest`,
+    /// `InvalidContribution` — those name a field, not a plugin) does.
+    #[must_use]
+    pub fn plugin_id(&self) -> Option<&PluginId> {
+        match self {
+            CapabilityError::CapabilityNotGranted { plugin, .. }
+            | CapabilityError::CapabilityNotRequested { plugin, .. }
+            | CapabilityError::MissingCapabilities { plugin, .. }
+            | CapabilityError::AlreadyRegistered { plugin }
+            | CapabilityError::PluginNotRegistered { plugin }
+            | CapabilityError::CommandNotFound { plugin, .. }
+            | CapabilityError::EventNotSubscribed { plugin, .. } => Some(plugin),
+            CapabilityError::InvalidManifest(_) | CapabilityError::InvalidContribution(_) => None,
+        }
+    }
+}
+
 /// A plugin accepted by [`PluginHost::register`]: its validated manifest
-/// plus the contributions the host may dispatch to. In-process and typed
+/// plus the contributions the host may resolve. In-process and typed
 /// only — no plugin code is executed by registration or lookup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegisteredPlugin {
@@ -132,6 +146,11 @@ impl RegisteredPlugin {
     }
 }
 
+/// Host-side grant table and plugin registry.
+///
+/// Grants are keyed by plugin id and owned by the host. Plugins cannot
+/// mutate this table; only host code (driven by user configuration) calls
+/// [`PluginHost::grant`] / [`PluginHost::revoke`].
 #[derive(Debug, Clone, Default)]
 pub struct PluginHost {
     grants: BTreeMap<PluginId, BTreeSet<Capability>>,
@@ -156,31 +175,52 @@ impl PluginHost {
     }
 
     /// Grants every capability in `capabilities` to `plugin_id`.
+    /// Granting an empty iterator creates no entry.
     pub fn grant_many(
         &mut self,
         plugin_id: &PluginId,
         capabilities: impl IntoIterator<Item = Capability>,
     ) {
-        let granted = self.grants.entry(plugin_id.clone()).or_default();
-        granted.extend(capabilities);
+        let capabilities: Vec<Capability> = capabilities.into_iter().collect();
+        if !capabilities.is_empty() {
+            self.grants
+                .entry(plugin_id.clone())
+                .or_default()
+                .extend(capabilities);
+        }
     }
 
     /// Revokes one capability. Returns `true` if it had been granted.
+    /// Revoking the last capability drops the plugin's grant entry.
     pub fn revoke(&mut self, plugin_id: &PluginId, capability: Capability) -> bool {
-        self.grants
-            .get_mut(plugin_id)
-            .is_some_and(|granted| granted.remove(&capability))
+        let (removed, became_empty) = match self.grants.get_mut(plugin_id) {
+            Some(granted) => {
+                let removed = granted.remove(&capability);
+                (removed, granted.is_empty())
+            }
+            None => return false,
+        };
+        if became_empty {
+            self.grants.remove(plugin_id);
+        }
+        removed
     }
 
     /// Revokes every grant for `plugin_id`. Returns `true` if the plugin
-    /// had any grant entry.
+    /// had any grants (an empty entry, which this type no longer
+    /// creates, would not count).
     pub fn revoke_all(&mut self, plugin_id: &PluginId) -> bool {
-        self.grants.remove(plugin_id).is_some()
+        self.grants
+            .remove(plugin_id)
+            .is_some_and(|granted| !granted.is_empty())
     }
 
-    /// Capabilities currently granted to `plugin_id` (empty if none).
-    pub fn granted_capabilities(&self, plugin_id: &PluginId) -> BTreeSet<Capability> {
-        self.grants.get(plugin_id).cloned().unwrap_or_default()
+    /// Capabilities currently granted to `plugin_id`, or `None` if the
+    /// plugin has no grant entry. Borrows instead of cloning the set
+    /// (the old API returned an owned `BTreeSet`).
+    #[must_use]
+    pub fn granted_capabilities(&self, plugin_id: &PluginId) -> Option<&BTreeSet<Capability>> {
+        self.grants.get(plugin_id)
     }
 
     /// Whether the host grants `capability` to `plugin_id` — regardless of
@@ -335,19 +375,21 @@ impl PluginHost {
 
     /// Ids of all registered plugins, sorted by id.
     #[must_use]
-    pub fn registered_ids(&self) -> Vec<PluginId> {
+    pub fn plugin_ids(&self) -> Vec<PluginId> {
         self.registry.keys().cloned().collect()
     }
 
     /// The registered plugin with `plugin_id`, if any.
     #[must_use]
-    pub fn registered_plugin(&self, plugin_id: &PluginId) -> Option<&RegisteredPlugin> {
+    pub fn plugin(&self, plugin_id: &PluginId) -> Option<&RegisteredPlugin> {
         self.registry.get(plugin_id)
     }
 
-    /// Resolves a command for dispatch by plugin and command id,
-    /// enforcing the command's required capability at dispatch time
-    /// (grants may have been revoked since registration).
+    /// Resolves a command by plugin and command id, enforcing the
+    /// command's required capability at lookup time (grants may have
+    /// been revoked since registration). Renamed from
+    /// `dispatch_command`: resolving a contribution runs no plugin
+    /// code, and the old name implied execution.
     ///
     /// Returns the stored contribution; no plugin code runs.
     ///
@@ -355,7 +397,7 @@ impl PluginHost {
     ///
     /// [`CapabilityError::PluginNotRegistered`],
     /// [`CapabilityError::CommandNotFound`], or a capability denial.
-    pub fn dispatch_command<'a>(
+    pub fn resolve_command<'a>(
         &'a self,
         plugin_id: &PluginId,
         command_id: &str,
@@ -393,7 +435,7 @@ impl PluginHost {
     ///
     /// [`CapabilityError::PluginNotRegistered`] or
     /// [`CapabilityError::EventNotSubscribed`].
-    pub fn check_event_subscription(
+    pub fn ensure_subscribed(
         &self,
         plugin_id: &PluginId,
         event: EventKind,
@@ -538,8 +580,23 @@ mod tests {
             host.check_capability(&manifest, Capability::ReadBuffer)
                 .is_err()
         );
+        // Revoking the only grant dropped the entry, so revoke_all
+        // correctly reports there was nothing left to revoke.
+        assert!(!host.revoke_all(&plugin_id()));
+        host.grant(&plugin_id(), Capability::ReadBuffer);
         assert!(host.revoke_all(&plugin_id()));
         assert!(!host.revoke_all(&plugin_id()));
+    }
+
+    #[test]
+    fn capability_error_plugin_id_covers_denials_not_wrappers() {
+        let denied = CapabilityError::CapabilityNotGranted {
+            plugin: plugin_id(),
+            capability: Capability::ReadBuffer,
+        };
+        assert_eq!(denied.plugin_id(), Some(&plugin_id()));
+        let wrapped = CapabilityError::InvalidManifest(PluginApiError::EmptyPluginName);
+        assert_eq!(wrapped.plugin_id(), None);
     }
 
     #[test]
@@ -548,7 +605,7 @@ mod tests {
         host.grant(&plugin_id(), Capability::ReadBuffer);
         host.grant(&plugin_id(), Capability::WriteBuffer);
         assert!(host.revoke_all(&plugin_id()));
-        assert!(host.granted_capabilities(&plugin_id()).is_empty());
+        assert_eq!(host.granted_capabilities(&plugin_id()), None);
     }
 
     #[test]
@@ -560,12 +617,25 @@ mod tests {
         );
         assert_eq!(
             host.granted_capabilities(&plugin_id()),
-            BTreeSet::from([Capability::ReadBuffer, Capability::ShowNotification])
+            Some(&BTreeSet::from([
+                Capability::ReadBuffer,
+                Capability::ShowNotification
+            ]))
         );
-        assert!(
-            host.granted_capabilities(&PluginId::new("nobody").expect("id"))
-                .is_empty()
+        assert_eq!(
+            host.granted_capabilities(&PluginId::new("nobody").expect("id")),
+            None
         );
+        // Revoking the last grant drops the entry; revoke_all then
+        // reports nothing left (old code left an empty entry behind
+        // and reported `true`).
+        assert!(host.revoke(&plugin_id(), Capability::ReadBuffer));
+        assert!(host.revoke(&plugin_id(), Capability::ShowNotification));
+        assert_eq!(host.granted_capabilities(&plugin_id()), None);
+        assert!(!host.revoke_all(&plugin_id()));
+        // grant_many with nothing grants nothing and creates no entry.
+        host.grant_many(&plugin_id(), []);
+        assert_eq!(host.granted_capabilities(&plugin_id()), None);
     }
 
     #[test]
@@ -693,7 +763,7 @@ mod tests {
             .expect("register");
 
         assert!(host.is_registered(&plugin_id()));
-        assert_eq!(host.registered_ids(), vec![plugin_id()]);
+        assert_eq!(host.plugin_ids(), vec![plugin_id()]);
         // Duplicate registration is refused, original kept.
         assert_eq!(
             host.register(manifest.clone(), contributions()),
@@ -703,7 +773,7 @@ mod tests {
         );
 
         let command = host
-            .dispatch_command(&plugin_id(), "wordcount.count")
+            .resolve_command(&plugin_id(), "wordcount.count")
             .expect("dispatch");
         assert_eq!(command.title, "Count Words");
         assert_eq!(
@@ -711,11 +781,11 @@ mod tests {
             vec![plugin_id()]
         );
         assert_eq!(
-            host.check_event_subscription(&plugin_id(), tide_plugin_api::EventKind::BufferSaved),
+            host.ensure_subscribed(&plugin_id(), tide_plugin_api::EventKind::BufferSaved),
             Ok(())
         );
         assert_eq!(
-            host.check_event_subscription(&plugin_id(), tide_plugin_api::EventKind::BufferOpened),
+            host.ensure_subscribed(&plugin_id(), tide_plugin_api::EventKind::BufferOpened),
             Err(CapabilityError::EventNotSubscribed {
                 plugin: plugin_id(),
                 event: tide_plugin_api::EventKind::BufferOpened,
@@ -725,17 +795,14 @@ mod tests {
         // Revocation takes effect at dispatch time, not just registration.
         host.revoke(&plugin_id(), Capability::ReadBuffer);
         assert_eq!(
-            host.dispatch_command(&plugin_id(), "wordcount.count"),
+            host.resolve_command(&plugin_id(), "wordcount.count"),
             Err(CapabilityError::CapabilityNotGranted {
                 plugin: plugin_id(),
                 capability: Capability::ReadBuffer,
             })
         );
         // Capability-free command still dispatches.
-        assert!(
-            host.dispatch_command(&plugin_id(), "wordcount.ping")
-                .is_ok()
-        );
+        assert!(host.resolve_command(&plugin_id(), "wordcount.ping").is_ok());
     }
 
     #[test]
@@ -764,7 +831,7 @@ mod tests {
         host.register(manifest, contributions())
             .expect("register after fixes");
         assert_eq!(
-            host.dispatch_command(&plugin_id(), "nope.cmd"),
+            host.resolve_command(&plugin_id(), "nope.cmd"),
             Err(CapabilityError::CommandNotFound {
                 plugin: plugin_id(),
                 command: "nope.cmd".to_owned(),
@@ -772,12 +839,12 @@ mod tests {
         );
         let other = PluginId::new("com.example.other").expect("id");
         assert_eq!(
-            host.dispatch_command(&other, "wordcount.ping"),
+            host.resolve_command(&other, "wordcount.ping"),
             Err(CapabilityError::PluginNotRegistered { plugin: other })
         );
         assert!(host.unregister(&plugin_id()));
         assert!(!host.unregister(&plugin_id()));
-        assert!(host.registered_ids().is_empty());
+        assert!(host.plugin_ids().is_empty());
     }
 
     #[test]
@@ -799,23 +866,23 @@ mod tests {
         host.register(manifest.clone(), contributions())
             .expect("register");
         assert!(
-            host.dispatch_command(&plugin_id(), "wordcount.count")
+            host.resolve_command(&plugin_id(), "wordcount.count")
                 .is_ok()
         );
 
         assert!(host.unregister(&plugin_id()));
         assert!(!host.is_registered(&plugin_id()));
-        assert!(host.registered_plugin(&plugin_id()).is_none());
+        assert!(host.plugin(&plugin_id()).is_none());
         // Dispatch and event checks both report the plugin as gone,
         // even for a command id that existed before unregistering.
         assert_eq!(
-            host.dispatch_command(&plugin_id(), "wordcount.count"),
+            host.resolve_command(&plugin_id(), "wordcount.count"),
             Err(CapabilityError::PluginNotRegistered {
                 plugin: plugin_id()
             })
         );
         assert_eq!(
-            host.check_event_subscription(&plugin_id(), tide_plugin_api::EventKind::BufferSaved),
+            host.ensure_subscribed(&plugin_id(), tide_plugin_api::EventKind::BufferSaved),
             Err(CapabilityError::PluginNotRegistered {
                 plugin: plugin_id()
             })
@@ -832,11 +899,11 @@ mod tests {
             .expect("re-register after unregister");
         assert!(host.is_registered(&plugin_id()));
         let command = host
-            .dispatch_command(&plugin_id(), "wordcount.count")
+            .resolve_command(&plugin_id(), "wordcount.count")
             .expect("dispatch after re-register");
         assert_eq!(command.title, "Count Words");
         assert_eq!(
-            host.check_event_subscription(&plugin_id(), tide_plugin_api::EventKind::BufferSaved),
+            host.ensure_subscribed(&plugin_id(), tide_plugin_api::EventKind::BufferSaved),
             Ok(())
         );
     }
@@ -861,15 +928,15 @@ mod tests {
             })
         );
         let command = host
-            .dispatch_command(&plugin_id(), "wordcount.count")
+            .resolve_command(&plugin_id(), "wordcount.count")
             .expect("original still dispatchable");
         assert_eq!(command.title, "Count Words");
         let ping = host
-            .dispatch_command(&plugin_id(), "wordcount.ping")
+            .resolve_command(&plugin_id(), "wordcount.ping")
             .expect("original ping still dispatchable");
         assert_eq!(ping.title, "Ping");
         assert_eq!(
-            host.registered_plugin(&plugin_id())
+            host.plugin(&plugin_id())
                 .expect("registered")
                 .manifest()
                 .id(),
@@ -887,7 +954,7 @@ mod tests {
         assert!(!host.revoke_all(&plugin_id()));
         // Capability-requiring command is denied at dispatch time...
         assert_eq!(
-            host.dispatch_command(&plugin_id(), "wordcount.count"),
+            host.resolve_command(&plugin_id(), "wordcount.count"),
             Err(CapabilityError::CapabilityNotGranted {
                 plugin: plugin_id(),
                 capability: Capability::ReadBuffer,
@@ -895,18 +962,15 @@ mod tests {
         );
         // ...while the capability-free command still dispatches, and
         // event subscription checks are unaffected by grants.
-        assert!(
-            host.dispatch_command(&plugin_id(), "wordcount.ping")
-                .is_ok()
-        );
+        assert!(host.resolve_command(&plugin_id(), "wordcount.ping").is_ok());
         assert_eq!(
-            host.check_event_subscription(&plugin_id(), tide_plugin_api::EventKind::BufferSaved),
+            host.ensure_subscribed(&plugin_id(), tide_plugin_api::EventKind::BufferSaved),
             Ok(())
         );
         // Re-granting restores dispatch without re-registration.
         host.grant(&plugin_id(), Capability::ReadBuffer);
         assert!(
-            host.dispatch_command(&plugin_id(), "wordcount.count")
+            host.resolve_command(&plugin_id(), "wordcount.count")
                 .is_ok()
         );
     }

@@ -21,6 +21,30 @@ pub enum ClipboardError {
 }
 
 impl ClipboardError {
+    /// No backend exists (e.g. headless host). Callers should degrade
+    /// silently (e.g. fall back to [`MemoryClipboard`]) rather than
+    /// surfacing this the way they surface [`ClipboardError::Failed`].
+    #[must_use]
+    pub fn unavailable(message: impl Into<String>) -> Self {
+        Self::Unavailable(message.into())
+    }
+
+    /// The backend exists but the operation failed.
+    #[must_use]
+    pub fn failed(message: impl Into<String>) -> Self {
+        Self::Failed(message.into())
+    }
+
+    /// Backend-supplied detail for `Unavailable`/`Failed`; `None` for
+    /// [`ClipboardError::ContentNotAvailable`], which carries no detail.
+    #[must_use]
+    pub fn message(&self) -> Option<&str> {
+        match self {
+            ClipboardError::Unavailable(message) | ClipboardError::Failed(message) => Some(message),
+            ClipboardError::ContentNotAvailable => None,
+        }
+    }
+
     /// Whether no backend exists at all (e.g. headless host). Callers
     /// typically degrade silently on this, versus surfacing
     /// [`ClipboardError::Failed`] to the user.
@@ -61,13 +85,17 @@ pub trait Clipboard: Send {
         self.set_text("")
     }
 
-    /// Whether a get would currently succeed, probing the backend.
-    /// Propagates the probe error instead of collapsing it to `false`
-    /// so callers can distinguish "empty" from "unavailable".
-    fn is_available(&mut self) -> Result<bool, ClipboardError> {
+    /// Probes whether a backend exists and can be read, without
+    /// returning the clipboard contents. `Ok(())` means a backend is
+    /// usable (even if it currently holds no text); the probe error is
+    /// propagated unchanged so callers can distinguish "empty"
+    /// ([`ClipboardError::ContentNotAvailable`] is *not* an error here)
+    /// from "unavailable" / "failed". This replaces the old
+    /// `is_available() -> Result<bool, _>`, which could never return
+    /// `Ok(false)` and so encoded no information in its `bool`.
+    fn probe(&mut self) -> Result<(), ClipboardError> {
         match self.get_text() {
-            Ok(_) => Ok(true),
-            Err(ClipboardError::ContentNotAvailable) => Ok(true),
+            Ok(_) | Err(ClipboardError::ContentNotAvailable) => Ok(()),
             Err(error) => Err(error),
         }
     }
@@ -119,6 +147,12 @@ impl Clipboard for MemoryClipboard {
         self.text = None;
         Ok(())
     }
+
+    fn probe(&mut self) -> Result<(), ClipboardError> {
+        // In-memory storage is always available; it has no display
+        // server to miss. (The trait default, via `get_text`, agrees.)
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -126,11 +160,11 @@ mod tests {
     use super::*;
 
     /// In-memory stub exercising the trait contract without a display server.
-    struct MemoryClipboard {
+    struct StubClipboard {
         text: String,
     }
 
-    impl Clipboard for MemoryClipboard {
+    impl Clipboard for StubClipboard {
         fn get_text(&mut self) -> Result<String, ClipboardError> {
             if self.text.is_empty() {
                 Err(ClipboardError::ContentNotAvailable)
@@ -147,7 +181,7 @@ mod tests {
 
     #[test]
     fn stub_round_trips_text() {
-        let mut clipboard = MemoryClipboard {
+        let mut clipboard = StubClipboard {
             text: String::new(),
         };
         assert_eq!(
@@ -167,7 +201,7 @@ mod tests {
             clipboard.get_text(),
             Err(ClipboardError::ContentNotAvailable)
         );
-        assert_eq!(clipboard.is_available(), Ok(true));
+        assert_eq!(clipboard.probe(), Ok(()));
 
         clipboard.set_text("copied").expect("set");
         assert!(clipboard.has_text());
@@ -231,6 +265,17 @@ mod tests {
                 .to_string()
                 .contains("io boom")
         );
+        // Constructors and message() agree with the variants.
+        assert_eq!(
+            ClipboardError::unavailable("x"),
+            ClipboardError::Unavailable("x".into())
+        );
+        assert_eq!(
+            ClipboardError::failed("y"),
+            ClipboardError::Failed("y".into())
+        );
+        assert_eq!(ClipboardError::unavailable("x").message(), Some("x"));
+        assert_eq!(ClipboardError::ContentNotAvailable.message(), None);
     }
 
     #[test]
@@ -240,7 +285,7 @@ mod tests {
         clipboard.set_text("").expect("set empty");
         assert!(clipboard.has_text());
         assert_eq!(clipboard.get_text().expect("get empty"), "");
-        assert_eq!(clipboard.is_available(), Ok(true));
+        assert_eq!(clipboard.probe(), Ok(()));
 
         // clear() stores None instead: has_text false, get reports
         // ContentNotAvailable, yet the backend is still "available".
@@ -250,7 +295,7 @@ mod tests {
             clipboard.get_text(),
             Err(ClipboardError::ContentNotAvailable)
         );
-        assert_eq!(clipboard.is_available(), Ok(true));
+        assert_eq!(clipboard.probe(), Ok(()));
 
         // with_text("") likewise holds (empty) text, and overwriting
         // works in both directions without display assumptions.
@@ -269,7 +314,7 @@ mod tests {
     }
 
     /// Backend that always fails get_text with a selectable error, to
-    /// exercise the trait-default `is_available` propagation.
+    /// exercise the trait-default `probe` propagation.
     struct FailingClipboard(ClipboardError);
 
     impl Clipboard for FailingClipboard {
@@ -283,21 +328,21 @@ mod tests {
     }
 
     #[test]
-    fn default_is_available_propagates_unavailable_and_failed() {
+    fn default_probe_propagates_unavailable_and_failed() {
         // ContentNotAvailable collapses to Ok(true) (backend exists,
         // clipboard merely empty)...
         let mut empty = FailingClipboard(ClipboardError::ContentNotAvailable);
-        assert_eq!(empty.is_available(), Ok(true));
+        assert_eq!(empty.probe(), Ok(()));
 
         // ...but Unavailable / Failed propagate as Err, never Ok(false),
         // so callers can distinguish "empty" from "no backend".
         let mut unavailable = FailingClipboard(ClipboardError::Unavailable("headless".into()));
         assert_eq!(
-            unavailable.is_available(),
+            unavailable.probe(),
             Err(ClipboardError::Unavailable("headless".into()))
         );
         let mut failed = FailingClipboard(ClipboardError::Failed("boom".into()));
-        let result = failed.is_available();
+        let result = failed.probe();
         assert!(
             matches!(result, Err(ClipboardError::Failed(_))),
             "{result:?}"
@@ -310,7 +355,7 @@ mod tests {
         // The local stub does not override clear(): the trait default
         // delegates to set_text(""), which the stub reports as
         // ContentNotAvailable on the next get.
-        let mut clipboard = MemoryClipboard {
+        let mut clipboard = StubClipboard {
             text: "something".to_string(),
         };
         clipboard.clear().expect("default clear");
@@ -319,6 +364,6 @@ mod tests {
             clipboard.get_text(),
             Err(ClipboardError::ContentNotAvailable)
         );
-        assert_eq!(clipboard.is_available(), Ok(true));
+        assert_eq!(clipboard.probe(), Ok(()));
     }
 }

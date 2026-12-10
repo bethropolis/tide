@@ -80,6 +80,33 @@ pub enum PluginApiError {
     },
 }
 
+impl PluginApiError {
+    /// Contract field this error is about — the stable handle for
+    /// diagnostics, mirroring `tide_config_model::ConfigError::field`
+    /// (that crate is not a dependency here, so the name is only
+    /// conventional, not shared code).
+    #[must_use]
+    pub fn field(&self) -> &'static str {
+        match self {
+            PluginApiError::EmptyPluginId | PluginApiError::InvalidPluginId { .. } => "id",
+            PluginApiError::EmptyPluginName => "name",
+            PluginApiError::EmptyPluginVersion => "version",
+            PluginApiError::EmptyCommandId | PluginApiError::DuplicateCommandId { .. } => {
+                "command.id"
+            }
+            PluginApiError::EmptyCommandTitle => "command.title",
+            PluginApiError::EmptyKeymapKey | PluginApiError::DuplicateKeymapKey { .. } => {
+                "keymap.key"
+            }
+            PluginApiError::EmptyKeymapCommand | PluginApiError::KeymapForUnknownCommand { .. } => {
+                "keymap.command"
+            }
+            PluginApiError::UnknownCapability { .. } => "capability",
+            PluginApiError::UnknownEventKind { .. } => "event_kind",
+        }
+    }
+}
+
 fn is_valid_id(value: &str) -> bool {
     !value.is_empty()
         && value
@@ -216,7 +243,10 @@ pub struct PluginIdentity {
 }
 
 impl PluginIdentity {
-    /// Creates an identity from already-validated parts.
+    /// Creates an identity from parts. `id`/`version` are validated by
+    /// their own constructors; `name` is not checked here — call
+    /// [`PluginIdentity::validate`].
+    #[must_use]
     pub fn new(id: PluginId, name: impl Into<String>, version: PluginVersion) -> Self {
         Self {
             id,
@@ -231,11 +261,24 @@ impl PluginIdentity {
     ///
     /// Returns the first problem found: id, then name, then version.
     pub fn validate(&self) -> Result<(), PluginApiError> {
-        self.id.validate()?;
-        if self.name.trim().is_empty() {
-            return Err(PluginApiError::EmptyPluginName);
+        self.problems().into_iter().next().map_or(Ok(()), Err)
+    }
+
+    /// Every identity problem, in id, name, version order (mirrors
+    /// `tide_config_model::Config::problems`).
+    #[must_use]
+    pub fn problems(&self) -> Vec<PluginApiError> {
+        let mut problems = Vec::new();
+        if let Err(error) = self.id.validate() {
+            problems.push(error);
         }
-        self.version.validate()
+        if self.name.trim().is_empty() {
+            problems.push(PluginApiError::EmptyPluginName);
+        }
+        if let Err(error) = self.version.validate() {
+            problems.push(error);
+        }
+        problems
     }
 }
 
@@ -332,6 +375,7 @@ pub struct PluginManifest {
 
 impl PluginManifest {
     /// Creates a manifest requesting no capabilities.
+    #[must_use]
     pub fn new(identity: PluginIdentity) -> Self {
         Self {
             identity,
@@ -340,6 +384,7 @@ impl PluginManifest {
     }
 
     /// Adds a requested capability (no-op if already requested).
+    #[must_use]
     pub fn with_capability(mut self, capability: Capability) -> Self {
         if !self.requested_capabilities.contains(&capability) {
             self.requested_capabilities.push(capability);
@@ -387,6 +432,7 @@ pub struct CommandContribution {
 
 impl CommandContribution {
     /// Creates a command contribution requiring no capability.
+    #[must_use]
     pub fn new(id: impl Into<String>, title: impl Into<String>) -> Self {
         Self {
             id: id.into(),
@@ -440,6 +486,7 @@ pub struct KeymapContribution {
 
 impl KeymapContribution {
     /// Creates a keymap contribution binding `key` to `command`.
+    #[must_use]
     pub fn new(key: impl Into<String>, command: impl Into<String>) -> Self {
         Self {
             key: key.into(),
@@ -491,15 +538,7 @@ impl EventKind {
             EventKind::BufferClosed => "buffer_closed",
         }
     }
-}
 
-impl fmt::Display for EventKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl EventKind {
     /// All event kinds, in declaration order.
     pub const ALL: [EventKind; 4] = [
         EventKind::BufferOpened,
@@ -507,6 +546,12 @@ impl EventKind {
         EventKind::BufferSaved,
         EventKind::BufferClosed,
     ];
+}
+
+impl fmt::Display for EventKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 impl FromStr for EventKind {
@@ -606,11 +651,22 @@ impl PluginContributions {
     ///
     /// Returns the first validation error encountered.
     pub fn validate(&self) -> Result<(), PluginApiError> {
+        self.problems().into_iter().next().map_or(Ok(()), Err)
+    }
+
+    /// Every contribution problem: per-item validation plus duplicate
+    /// command ids / keymap chords, commands before keymaps. (Unlike
+    /// `validate_references`, this does not resolve keymap targets.)
+    #[must_use]
+    pub fn problems(&self) -> Vec<PluginApiError> {
+        let mut problems = Vec::new();
         let mut command_ids: Vec<&str> = Vec::with_capacity(self.commands.len());
         for command in &self.commands {
-            command.validate()?;
+            if let Err(error) = command.validate() {
+                problems.push(error);
+            }
             if command_ids.contains(&command.id.as_str()) {
-                return Err(PluginApiError::DuplicateCommandId {
+                problems.push(PluginApiError::DuplicateCommandId {
                     value: command.id.clone(),
                 });
             }
@@ -618,15 +674,17 @@ impl PluginContributions {
         }
         let mut keys: Vec<&str> = Vec::with_capacity(self.keymaps.len());
         for keymap in &self.keymaps {
-            keymap.validate()?;
+            if let Err(error) = keymap.validate() {
+                problems.push(error);
+            }
             if keys.contains(&keymap.key.as_str()) {
-                return Err(PluginApiError::DuplicateKeymapKey {
+                problems.push(PluginApiError::DuplicateKeymapKey {
                     value: keymap.key.clone(),
                 });
             }
             keys.push(keymap.key.as_str());
         }
-        Ok(())
+        problems
     }
 
     /// Additionally checks that every keymap targets a command this
@@ -932,6 +990,42 @@ mod tests {
             PluginContributions::default()
                 .required_capabilities()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn problems_collects_all_and_field_names_fields() {
+        let bad = PluginContributions {
+            commands: vec![
+                CommandContribution::new("", ""),
+                CommandContribution::new("a.b", "One"),
+                CommandContribution::new("a.b", "Two"),
+            ],
+            keymaps: vec![KeymapContribution::new("", "")],
+            ..PluginContributions::default()
+        };
+        let problems = bad.problems();
+        assert!(
+            problems
+                .iter()
+                .any(|e| *e == PluginApiError::EmptyCommandId)
+        );
+        assert!(
+            problems
+                .iter()
+                .any(|e| matches!(e, PluginApiError::DuplicateCommandId { .. }))
+        );
+        assert!(
+            problems
+                .iter()
+                .any(|e| *e == PluginApiError::EmptyKeymapKey)
+        );
+        // validate() is still the first problem.
+        assert_eq!(bad.validate(), Err(problems[0].clone()));
+        assert_eq!(PluginApiError::EmptyPluginName.field(), "name");
+        assert_eq!(
+            PluginApiError::UnknownCapability { value: "x".into() }.field(),
+            "capability"
         );
     }
 
