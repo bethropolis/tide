@@ -24,7 +24,8 @@ fn err<E: std::fmt::Display>(e: E) -> TerminalError {
     TerminalError::Failed(e.to_string())
 }
 
-/// A crossterm-backed terminal (raw mode + alternate screen + bracketed paste).
+/// A crossterm-backed terminal (raw mode + alternate screen + bracketed
+/// paste + mouse capture; hidden cursor).
 pub struct CrosstermTerminal {
     terminal: RatatuiTerminal<CrosstermBackend<Stdout>>,
     started: bool,

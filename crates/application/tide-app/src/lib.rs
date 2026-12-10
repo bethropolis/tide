@@ -3,10 +3,11 @@
 //!
 //! Input interpretation (which key does what) lives here as a pure mapping
 //! from [`tide_terminal_api`] events to editor actions, deliberately
-//! separate from buffer logic so configurable or modal keybindings can be
-//! introduced later without restructuring. This first version uses a
-//! conventional, non-modal model: typing inserts, arrows move, Ctrl+S
-//! saves, Ctrl+Q quits.
+//! separate from buffer logic so configurable keybindings can be
+//! introduced later without restructuring. Editing is conventional and
+//! non-modal — typing inserts, arrows move, Ctrl+S saves, Ctrl+Q quits —
+//! except while the fuzzy palette is open (modal) and while the explorer
+//! captures navigation keys.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -101,8 +102,8 @@ enum EditorAction {
     None,
 }
 
-/// Maps a key event to an editor action. Pure and easily extended with
-/// user-configurable or modal bindings later.
+/// Maps a key event to an editor action. Pure; modal dispatch (palette,
+/// explorer) happens in the event handlers before this mapping is used.
 fn action_for(key: &KeyEvent) -> EditorAction {
     let ctrl = key.modifiers.control();
     let alt = key.modifiers.alt();
