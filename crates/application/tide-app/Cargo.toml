@@ -16,6 +16,7 @@ tide_buffer_api = { workspace = true }
 tide_document = { workspace = true }
 tide_history = { workspace = true }
 tide_layout = { workspace = true }
+tide_session = { workspace = true }
 tide_hit_test = { workspace = true }
 tide_markdown_api = { workspace = true }
 tide_render_model = { workspace = true }

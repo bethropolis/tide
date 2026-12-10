@@ -132,6 +132,16 @@ fn reaim_watcher<W: tide_watch_api::Watcher>(
     }
 }
 
+/// Whether any (coalesced) watch event concerns `current`, using the
+/// same path-match semantics as before coalescing was introduced:
+/// any event path denoting the same file as `current` counts.
+fn events_match_current(events: &[tide_watch_api::WatchEvent], current: &Path) -> bool {
+    events
+        .iter()
+        .flat_map(|event| event.paths.iter())
+        .any(|path| same_path(path, current))
+}
+
 /// Whether an event path and the app's current path denote the same
 /// file: exact equality, or equal canonical paths (watchers may report
 /// absolute/canonicalised paths for a relatively-opened file).
@@ -161,14 +171,29 @@ fn main() -> anyhow::Result<()> {
     let result = run(&mut terminal, path, config);
 
     terminal.stop().context("failed to restore terminal")?;
-    result
+    // Clean exit (the run loop returned the app via Ctrl+Q/Esc): after
+    // the terminal is restored, persist the session. A failed save is
+    // a warning on stderr only — it must never fail the exit code.
+    match result? {
+        Some(mut app) => {
+            if let Err(err) = app.save_session_to(&tide_bootstrap::default_session_path()) {
+                eprintln!("warning: failed to save session: {err}");
+            }
+        }
+        None => {}
+    }
+    Ok(())
 }
 
+/// Runs the editor loop. Returns the app on a clean exit (Ctrl+Q/Esc)
+/// so the caller can persist the session after terminal restore;
+/// errors (including editor errors) propagate with `None` semantics
+/// via `?`, i.e. no session save is attempted on failure.
 fn run(
     terminal: &mut tide_bootstrap::CrosstermTerminal,
     path: Option<PathBuf>,
     config: tide_config_toml::Config,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<tide_bootstrap::EditorApp>> {
     let (width, height) = terminal.size().context("failed to query terminal size")?;
     let theme = theme_for_config(&config);
     let mut app = build_app_with_config(path.clone(), config, width, height)
@@ -185,6 +210,13 @@ fn run(
         Err(_) => (None, None),
     };
     let mut watched_dir: Option<PathBuf> = None;
+    // Watch events are coalesced per loop iteration: all currently
+    // queued events are pushed in and drained once, so a burst of
+    // backend events for one logical change triggers at most one
+    // reload check instead of one per event. The receiver is a plain
+    // `std::sync::mpsc::Receiver` (`tide_watch_api::WatchReceiver`),
+    // so `try_recv` draining composes directly with the coalescer.
+    let mut coalescer = tide_watch_api::EventCoalescer::new();
 
     loop {
         // Re-aim each iteration in case the event handler (or an
@@ -214,23 +246,17 @@ fn run(
         if let Some(receiver) = &receiver
             && let Some(current) = app.path().cloned()
         {
-            let mut changed = false;
             while let Ok(watch_event) = receiver.try_recv() {
-                if watch_event
-                    .paths
-                    .iter()
-                    .any(|path| same_path(path, &current))
-                {
-                    changed = true;
-                }
+                coalescer.push(watch_event);
             }
-            if changed {
+            let events = coalescer.drain();
+            if events_match_current(&events, &current) {
                 app.handle_external_change()
                     .context("failed to reload externally changed file")?;
             }
         }
     }
-    Ok(())
+    Ok(Some(app))
 }
 
 #[cfg(test)]
@@ -265,6 +291,28 @@ mod tests {
                 Err(WatchError::NotWatching(path.to_path_buf()))
             }
         }
+    }
+
+    #[test]
+    fn coalesced_burst_matches_current_once_with_same_path_semantics() {
+        use tide_watch_api::{EventCoalescer, WatchEvent, WatchKind};
+
+        // A burst of queued events for the bound file folds into one
+        // coalesced event, and the match helper still recognises it.
+        let mut coalescer = EventCoalescer::new();
+        for kind in [WatchKind::Created, WatchKind::Changed, WatchKind::Changed] {
+            coalescer.push(WatchEvent::new(kind, vec![PathBuf::from("/a/note.md")]));
+        }
+        coalescer.push(WatchEvent::new(
+            WatchKind::Changed,
+            vec![PathBuf::from("/a/other.md")],
+        ));
+        let events = coalescer.drain();
+        assert_eq!(events.len(), 2, "burst folds per path: {events:?}");
+        assert!(events_match_current(&events, Path::new("/a/note.md")));
+        assert!(events_match_current(&events, Path::new("/a/other.md")));
+        assert!(!events_match_current(&events, Path::new("/a/missing.md")));
+        assert!(!events_match_current(&[], Path::new("/a/note.md")));
     }
 
     #[test]

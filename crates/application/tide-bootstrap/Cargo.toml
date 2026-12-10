@@ -22,6 +22,7 @@ tide_vfs_std = { workspace = true }
 tide_walker_ignore = { workspace = true }
 tide_watch_api = { workspace = true }
 tide_watch_notify = { workspace = true }
+tide_session = { workspace = true }
 tide_clipboard_api = { workspace = true }
 tide_clipboard_arboard = { workspace = true }
 tide_config_toml = { workspace = true }

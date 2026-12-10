@@ -9,6 +9,7 @@ pub use tide_app::{Action, App, AppError};
 pub use tide_clipboard_arboard::ArboardClipboard;
 pub use tide_config_toml::Config as LoadedConfig;
 pub use tide_search_nucleo::NucleoFuzzyMatcher;
+pub use tide_session::{Session, default_session_path};
 pub use tide_syntax_syntect::SyntectHighlighter;
 pub use tide_terminal_crossterm::CrosstermTerminal;
 pub use tide_theme::Theme;
@@ -21,6 +22,7 @@ use std::sync::Arc;
 
 use tide_app::App as TideApp;
 use tide_buffer_crop::CropBuffer;
+use tide_clipboard_api::MemoryClipboard;
 use tide_markdown_pulldown::PulldownParser;
 use tide_vfs_api::VirtualFileSystem;
 use tide_walker_api::{WalkOptions, Walker};
@@ -51,6 +53,19 @@ pub fn build_app_with_config(
     width: u16,
     height: u16,
 ) -> Result<EditorApp, AppError> {
+    // Session restore (non-fatal): only when the caller passed no
+    // explicit path. A missing/unreadable/malformed session file
+    // simply means "start fresh" — never a startup failure. An
+    // explicit CLI path always wins over the session's active doc
+    // (see `choose_initial_path`).
+    let restored: Option<Session> = if path.is_none() {
+        tide_session::load_restored_session(&tide_session::default_session_path())
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let path = choose_initial_path(path.as_deref(), restored.as_ref(), |p| p.exists());
     let text = match &path {
         Some(p) => match std::fs::read_to_string(p) {
             Ok(text) => text,
@@ -71,12 +86,84 @@ pub fn build_app_with_config(
         Some((tree, files)) => app.with_explorer(tree).with_files(files),
         None => app,
     };
-    // Wire the system clipboard when a display backend is available;
-    // otherwise copy/cut/paste fall back to the app's internal yank buffer.
-    Ok(match clipboard() {
-        Ok(provider) => app.with_clipboard(provider),
-        Err(_) => app,
+    // Apply the restored session last: its view state for the bound
+    // document (cursor/anchor snapped to grapheme boundaries and
+    // clamped, scroll clamped) takes effect on the fully wired app.
+    let app = match restored {
+        Some(session) => app.with_restored_session(session),
+        None => app,
+    };
+    // Clipboard: probe the system backend up front; when it exists use
+    // arboard, otherwise degrade to the in-memory clipboard so
+    // headless runs still have working copy/cut/paste within the
+    // session (the app's yank buffer remains as a further fallback).
+    Ok(match choose_clipboard(ArboardClipboard::probe().is_ok()) {
+        ClipboardChoice::Arboard => match ArboardClipboard::new() {
+            Ok(provider) => app.with_clipboard(provider),
+            Err(_) => app.with_clipboard(MemoryClipboard::new()),
+        },
+        ClipboardChoice::Memory => app.with_clipboard(MemoryClipboard::new()),
     })
+}
+
+/// Chooses which file (if any) a freshly built editor opens.
+///
+/// * An explicit `path` always wins — even over a restored session,
+///   and even when it does not exist yet (a missing explicit file
+///   opens as an empty buffer bound to that path, as before).
+/// * Otherwise the restored session's active path wins, provided it
+///   still exists (`path_exists`); files deleted since the session
+///   was saved are skipped rather than resurrected as empty buffers,
+///   falling back to the first still-existing path in MRU order.
+/// * No explicit path and no usable restored file: `None` (empty
+///   buffer).
+fn choose_initial_path(
+    explicit: Option<&Path>,
+    restored: Option<&Session>,
+    path_exists: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    if let Some(path) = explicit {
+        return Some(path.to_path_buf());
+    }
+    let session = restored?;
+    if let Some(active) = session.active_path()
+        && path_exists(active)
+    {
+        return Some(active.to_path_buf());
+    }
+    session
+        .mru_paths()
+        .iter()
+        .find(|path| path_exists(path))
+        .cloned()
+        .or_else(|| {
+            session
+                .open_paths()
+                .iter()
+                .find(|path| path_exists(path))
+                .cloned()
+        })
+}
+
+/// Which clipboard backend the composition root wires, decided by
+/// probing the system backend (see [`choose_clipboard`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardChoice {
+    /// The system clipboard via arboard (`ArboardClipboard::probe` ok).
+    Arboard,
+    /// The in-process fallback (`MemoryClipboard`); used headless.
+    Memory,
+}
+
+/// Pure selection rule for [`ClipboardChoice`]: a successful probe
+/// picks arboard, any probe failure picks the memory clipboard.
+#[must_use]
+pub fn choose_clipboard(probe_ok: bool) -> ClipboardChoice {
+    if probe_ok {
+        ClipboardChoice::Arboard
+    } else {
+        ClipboardChoice::Memory
+    }
 }
 
 /// Directory the explorer/palette file list is built from: the opened
@@ -214,4 +301,59 @@ pub fn draw_frame(frame: &mut ratatui::Frame, view: &tide_app::AppView<'_>, them
         view.status,
         &view.overlay,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session_with_active(active: &Path, others: &[&Path]) -> Session {
+        let mut session = Session::new();
+        for other in others {
+            session.open(other.to_path_buf());
+        }
+        session.open(active.to_path_buf());
+        session
+    }
+
+    #[test]
+    fn explicit_path_always_wins_over_restored_session() {
+        let session = session_with_active(Path::new("/session.md"), &[Path::new("/other.md")]);
+        // Wins even when the session's active file exists...
+        assert_eq!(
+            choose_initial_path(Some(Path::new("/explicit.md")), Some(&session), |_| true),
+            Some(PathBuf::from("/explicit.md"))
+        );
+        // ...and even when nothing exists (missing explicit file opens
+        // as an empty buffer bound to that path, as before).
+        assert_eq!(
+            choose_initial_path(Some(Path::new("/explicit.md")), Some(&session), |_| false),
+            Some(PathBuf::from("/explicit.md"))
+        );
+    }
+
+    #[test]
+    fn restored_active_wins_then_existing_mru_fallback() {
+        let session = session_with_active(Path::new("/active.md"), &[Path::new("/fallback.md")]);
+        assert_eq!(
+            choose_initial_path(None, Some(&session), |_| true),
+            Some(PathBuf::from("/active.md"))
+        );
+        // Active deleted since the session was saved: skipped (not
+        // resurrected as an empty buffer); first existing MRU wins.
+        assert_eq!(
+            choose_initial_path(None, Some(&session), |p| p == Path::new("/fallback.md")),
+            Some(PathBuf::from("/fallback.md"))
+        );
+        // Everything deleted: no file to open.
+        assert_eq!(choose_initial_path(None, Some(&session), |_| false), None);
+        // No session at all: no file.
+        assert_eq!(choose_initial_path(None, None, |_| true), None);
+    }
+
+    #[test]
+    fn clipboard_choice_follows_probe() {
+        assert_eq!(choose_clipboard(true), ClipboardChoice::Arboard);
+        assert_eq!(choose_clipboard(false), ClipboardChoice::Memory);
+    }
 }
