@@ -1,0 +1,266 @@
+//! The [`App`] type: owns the buffer, derived document/layout, cursor and
+//! terminal size, plus builder-style wiring used by the composition root.
+//! Behavioural impl blocks live in the sibling modules (`input`, `mouse`,
+//! `palette`, `explorer`, `session`, `edit`, `view`); this module holds
+//! the struct definition, construction, accessors and wiring builders.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use tide_buffer_api::{SourceRange, TextBuffer};
+use tide_clipboard_api::Clipboard;
+use tide_config_model::Config;
+use tide_document::Document;
+use tide_explorer::{ExpansionState, ExplorerTree};
+use tide_history::History;
+use tide_layout::{CacheStats, LayoutCache};
+use tide_markdown_api::{CachingParser, MarkdownParser, ParseCacheStats};
+use tide_render_model::RenderModel;
+use tide_search_api::FuzzyMatcher;
+use tide_session::Session;
+use tide_syntax_api::SyntaxHighlighter;
+use tide_types::Revision;
+
+use crate::types::{AppError, PaletteState};
+
+/// The Tide application: owns the buffer, derived document/layout, cursor,
+/// and terminal size, and coordinates edits.
+pub struct App<B: TextBuffer, P: MarkdownParser> {
+    pub(crate) buffer: B,
+    pub(crate) parser: CachingParser<P>,
+    pub(crate) history: History,
+    pub(crate) path: Option<PathBuf>,
+    pub(crate) cursor: usize,
+    /// Byte offset where the current selection started, if any. The
+    /// selection is the range between this anchor and `cursor`.
+    pub(crate) selection_anchor: Option<usize>,
+    /// Optional system-clipboard provider (wired by the composition root);
+    /// `None` means copy/cut/paste use only the internal yank buffer.
+    pub(crate) clipboard: Option<Box<dyn Clipboard>>,
+    /// Last copied/cut text, kept even if the clipboard provider is
+    /// unavailable or fails, so Ctrl+V always has a fallback.
+    pub(crate) yank: String,
+    pub(crate) width: u16,
+    pub(crate) height: u16,
+    pub(crate) document: Document,
+    pub(crate) model: RenderModel,
+    pub(crate) scroll_line: usize,
+    pub(crate) saved_revision: Revision,
+    pub(crate) status: String,
+    /// Typed configuration (tab width reaches layout; see `refresh`;
+    /// `editor.scroll_off` reaches cursor visibility; see
+    /// `ensure_cursor_visible`).
+    pub(crate) config: Config,
+    /// Optional syntax highlighter wired by the composition root; used
+    /// by every subsequent layout pass when present.
+    pub(crate) syntax: Option<Arc<dyn SyntaxHighlighter>>,
+    /// Cache over layout results (see `tide_layout::LayoutCache`); a
+    /// repeated `refresh` with unchanged inputs is a hit, any changed
+    /// input (source, cursor, options, syntax epoch) is a miss.
+    pub(crate) layout_cache: LayoutCache,
+    /// Bumped whenever the syntax highlighter is (re)attached, so a
+    /// cached layout computed under a different highlighter is never
+    /// reused. `LayoutCache` cannot hash an opaque `&dyn` highlighter.
+    pub(crate) syntax_epoch: u64,
+    /// Open-document session state: paths opened (this app is
+    /// single-document, so this is the initial file plus any file
+    /// opened via palette/explorer), the active path, and per-document
+    /// view states (cursor/selection-anchor/scroll) used to restore
+    /// the editor exactly where it was left.
+    pub(crate) session: Session,
+    /// Optional fuzzy matcher for the palette; `None` falls back to
+    /// substring filtering.
+    pub(crate) matcher: Option<Arc<dyn FuzzyMatcher>>,
+    /// Whether the explorer sidebar is shown.
+    pub(crate) show_explorer: bool,
+    /// File tree backing the explorer sidebar, if wired.
+    pub(crate) explorer: Option<ExplorerTree>,
+    /// Selected index into the flattened visible explorer entries.
+    pub(crate) explorer_selected: usize,
+    /// Explorer expand/collapse state (default: everything expanded,
+    /// set by `with_explorer`).
+    pub(crate) explorer_expansion: ExpansionState,
+    /// Whether the left mouse button is currently held down over the
+    /// document body (a drag extends the selection from its anchor).
+    pub(crate) mouse_dragging: bool,
+    /// Files offered by the fuzzy palette (and explorer opening).
+    pub(crate) files: Vec<PathBuf>,
+    /// Fuzzy palette state while it is open.
+    pub(crate) palette: Option<PaletteState>,
+}
+
+impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
+    /// Creates an app over `buffer`, parsing it immediately.
+    pub fn new(
+        buffer: B,
+        parser: P,
+        path: Option<PathBuf>,
+        width: u16,
+        height: u16,
+    ) -> Result<Self, AppError> {
+        let saved_revision = buffer.revision();
+        let initial_revision = buffer.revision();
+        let mut session = Session::new();
+        if let Some(path) = &path {
+            session.open(path.clone());
+        }
+        let mut app = Self {
+            buffer,
+            parser: CachingParser::new(parser),
+            history: History::new(),
+            path,
+            cursor: 0,
+            selection_anchor: None,
+            clipboard: None,
+            yank: String::new(),
+            width: width.max(1),
+            height: height.max(1),
+            document: Document::new(initial_revision),
+            model: RenderModel::new(initial_revision, usize::from(width.max(1))),
+            scroll_line: 0,
+            saved_revision,
+            status: String::new(),
+            config: Config::default(),
+            syntax: None,
+            layout_cache: LayoutCache::new(),
+            syntax_epoch: 0,
+            session,
+            matcher: None,
+            show_explorer: false,
+            explorer: None,
+            explorer_selected: 0,
+            explorer_expansion: ExpansionState::new(),
+            mouse_dragging: false,
+            files: Vec::new(),
+            palette: None,
+        };
+        app.refresh()?;
+        app.capture_current_view_state();
+        app.status = app.default_status();
+        Ok(app)
+    }
+
+    /// Current buffer contents.
+    #[must_use]
+    pub fn buffer_text(&self) -> String {
+        self.buffer.text()
+    }
+
+    /// Cursor position as a source byte offset.
+    #[must_use]
+    pub fn cursor_byte(&self) -> usize {
+        self.cursor
+    }
+
+    /// Current selection as a half-open source byte range, if the cursor
+    /// has been moved away from its anchor (Shift+arrows, Ctrl+A, ...).
+    ///
+    /// An anchor that coincides with the cursor is an empty selection and
+    /// reports `None`.
+    #[must_use]
+    pub fn selection(&self) -> Option<SourceRange> {
+        let anchor = self.selection_anchor?;
+        let (start, end) = (anchor.min(self.cursor), anchor.max(self.cursor));
+        let end = end.min(self.buffer.byte_len());
+        let start = start.min(end);
+        (start < end).then_some(SourceRange { start, end })
+    }
+
+    /// Text covered by the current selection, or empty if there is none.
+    #[must_use]
+    pub fn selected_text(&self) -> String {
+        match self.selection() {
+            Some(range) => self.buffer.slice(range).unwrap_or_default(),
+            None => String::new(),
+        }
+    }
+
+    /// Attaches a clipboard provider (builder style). Copy/cut mirror the
+    /// selection to it; paste prefers its current contents and falls back
+    /// to the internal yank buffer when it is missing, empty, or errors.
+    #[must_use]
+    pub fn with_clipboard<C: Clipboard + 'static>(mut self, clipboard: C) -> Self {
+        self.clipboard = Some(Box::new(clipboard));
+        self
+    }
+
+    /// Attaches a syntax highlighter (builder style) and re-lays out so
+    /// code blocks pick up highlighting immediately.
+    #[must_use]
+    pub fn with_syntax_highlighter(mut self, syntax: Arc<dyn SyntaxHighlighter>) -> Self {
+        self.syntax = Some(syntax);
+        // The cache cannot identify an opaque `&dyn` highlighter, so a
+        // new one must invalidate layouts computed under the old one.
+        self.syntax_epoch = self.syntax_epoch.saturating_add(1);
+        let _ = self.refresh();
+        self
+    }
+
+    /// Cumulative layout-cache hit/miss evidence (for tests/diagnostics).
+    #[must_use]
+    pub fn layout_cache_stats(&self) -> CacheStats {
+        self.layout_cache.stats()
+    }
+
+    /// Cumulative parse-cache hit/miss evidence (for tests/diagnostics).
+    #[must_use]
+    pub fn parse_cache_stats(&self) -> ParseCacheStats {
+        self.parser.stats()
+    }
+
+    /// Attaches typed configuration (builder style) and re-lays out so
+    /// settings such as `editor.tab_width` take effect immediately.
+    /// `editor.scroll_off` takes effect on the next cursor-visibility
+    /// adjustment (`ensure_cursor_visible`, run after cursor moves,
+    /// external reloads, and session restore) — `refresh` alone does not
+    /// move `scroll_line`.
+    #[must_use]
+    pub fn with_config(mut self, config: Config) -> Self {
+        self.config = config;
+        let _ = self.refresh();
+        self
+    }
+
+    /// Current configuration.
+    #[must_use]
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// Whether the explorer sidebar is currently shown.
+    #[must_use]
+    pub fn is_explorer_open(&self) -> bool {
+        self.show_explorer
+    }
+
+    /// Whether the fuzzy palette is currently open.
+    #[must_use]
+    pub fn is_palette_open(&self) -> bool {
+        self.palette.is_some()
+    }
+
+    /// Text most recently copied or cut in this session (internal yank
+    /// buffer), whether or not a clipboard provider received it.
+    #[must_use]
+    pub fn yanked_text(&self) -> &str {
+        &self.yank
+    }
+
+    /// Whether the buffer has unsaved changes.
+    #[must_use]
+    pub fn is_modified(&self) -> bool {
+        self.buffer.revision() != self.saved_revision
+    }
+
+    /// The path this buffer is bound to, if any.
+    #[must_use]
+    pub fn path(&self) -> Option<&PathBuf> {
+        self.path.as_ref()
+    }
+
+    /// Current status-line text.
+    #[must_use]
+    pub fn status(&self) -> &str {
+        &self.status
+    }
+}
