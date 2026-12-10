@@ -322,4 +322,195 @@ mod tests {
         assert_eq!(next_grapheme_boundary("", 0), 0);
         assert_eq!(prev_grapheme_boundary("", 9), 0);
     }
+
+    #[test]
+    fn display_col_to_byte_at_wide_cjk_boundaries() {
+        // "a" (col 0..1), CJK (cols 1..3, bytes 1..4), "b" (col 3, byte 4).
+        let s = "a\u{4e16}b";
+        assert_eq!(s.len(), 5);
+        assert_eq!(byte_to_display_col(s, 0, 4), 0);
+        assert_eq!(byte_to_display_col(s, 1, 4), 1);
+        assert_eq!(byte_to_display_col(s, 4, 4), 3);
+        assert_eq!(byte_to_display_col(s, 5, 4), 4);
+        // The second cell of the wide grapheme is not a grapheme-start
+        // column; the inverse walk has already passed the wide grapheme
+        // by then, so it resolves forward to the next grapheme's byte.
+        // (tide-hit-test, by contrast, resolves inside a wide grapheme
+        // back to its start.)
+        assert_eq!(display_col_to_byte(s, 0, 4), 0);
+        assert_eq!(display_col_to_byte(s, 1, 4), 1);
+        assert_eq!(
+            display_col_to_byte(s, 2, 4),
+            4,
+            "second cell of wide grapheme resolves forward"
+        );
+        // The column exactly after the wide grapheme is the next grapheme.
+        assert_eq!(display_col_to_byte(s, 3, 4), 4);
+        assert_eq!(display_col_to_byte(s, 4, 4), 5, "past end maps to len");
+        assert_eq!(display_col_to_byte(s, 99, 4), 5);
+    }
+
+    #[test]
+    fn tab_width_exact_column_boundaries() {
+        // Flat tab width here (not layout tab stops): a tab at col 1 with
+        // width 4 occupies cols 1..5, so col 5 is the grapheme after it.
+        let s = "a\tb";
+        assert_eq!(byte_to_display_col(s, 2, 4), 5);
+        assert_eq!(byte_to_display_col(s, 3, 4), 6);
+        assert_eq!(display_col_to_byte(s, 1, 4), 1, "column at the tab itself");
+        assert_eq!(
+            display_col_to_byte(s, 2, 4),
+            2,
+            "first column inside the flat tab span resolves forward"
+        );
+        assert_eq!(display_col_to_byte(s, 4, 4), 2, "inside the flat tab span");
+        assert_eq!(
+            display_col_to_byte(s, 5, 4),
+            2,
+            "exactly tab_width past the tab start"
+        );
+        // tab_width 1: tab occupies exactly one cell.
+        assert_eq!(byte_to_display_col(s, 2, 1), 2);
+        assert_eq!(display_col_to_byte(s, 2, 1), 2);
+        assert_eq!(display_col_to_byte(s, 1, 1), 1);
+        // tab_width 8: tab occupies cols 1..9.
+        assert_eq!(byte_to_display_col(s, 2, 8), 9);
+        assert_eq!(display_col_to_byte(s, 8, 8), 1);
+        assert_eq!(display_col_to_byte(s, 9, 8), 2);
+        // A leading tab occupies cols 0..width.
+        assert_eq!(display_col_to_byte("\tb", 0, 8), 0);
+        assert_eq!(display_col_to_byte("\tb", 8, 8), 1);
+        assert_eq!(byte_to_display_col("\tb", 1, 8), 8);
+    }
+
+    #[test]
+    fn byte_range_of_graphemes_clamped_and_inverted() {
+        let s = "e\u{301}x€"; // graphemes at bytes 0..3, 3..4, 4..7
+        assert_eq!(
+            byte_range_of_graphemes(s, 0, 0),
+            (0, 0),
+            "empty selection at start"
+        );
+        assert_eq!(
+            byte_range_of_graphemes(s, 1, 1),
+            (3, 3),
+            "empty selection mid-text"
+        );
+        assert_eq!(
+            byte_range_of_graphemes(s, 3, 3),
+            (7, 7),
+            "empty selection at EOF grapheme index == count"
+        );
+        assert_eq!(
+            byte_range_of_graphemes(s, 99, 99),
+            (7, 7),
+            "both indexes past the end"
+        );
+        assert_eq!(byte_range_of_graphemes(s, 99, 150), (7, 7));
+        assert_eq!(
+            byte_range_of_graphemes(s, 2, 0),
+            (4, 4),
+            "inverted collapses to clamped start"
+        );
+        assert_eq!(byte_range_of_graphemes("", 0, 0), (0, 0));
+        assert_eq!(
+            byte_range_of_graphemes("", 5, 9),
+            (0, 0),
+            "empty text clamps to the origin"
+        );
+        assert_eq!(byte_range_of_graphemes(s, 0, 99), (0, 7));
+    }
+
+    #[test]
+    fn grapheme_at_byte_and_boundaries_inside_clusters() {
+        // ZWJ family emoji: one grapheme spanning several scalars. Bytes
+        // at char boundaries inside the cluster still belong to grapheme 0.
+        let fam = "👨\u{200d}👩\u{200d}👧x";
+        assert_eq!(grapheme_count(fam), 2);
+        let man_len = "👨".len();
+        let zwj_end = man_len + "\u{200d}".len();
+        assert_eq!(grapheme_at_byte(fam, 0), 0);
+        assert_eq!(
+            grapheme_at_byte(fam, man_len),
+            0,
+            "byte after first scalar, still inside cluster"
+        );
+        assert_eq!(
+            grapheme_at_byte(fam, zwj_end),
+            0,
+            "byte after the ZWJ, still inside cluster"
+        );
+        assert_eq!(grapheme_at_byte(fam, fam.len() - 1), 1, "the trailing x");
+        assert_eq!(grapheme_at_byte(fam, fam.len()), 1);
+        // Interior bytes (even non-char-boundaries) snap/find the cluster.
+        assert_eq!(
+            next_grapheme_boundary(fam, 1),
+            fam.len() - 1,
+            "interior of first scalar -> cluster end"
+        );
+        assert_eq!(next_grapheme_boundary(fam, man_len), fam.len() - 1);
+        assert_eq!(prev_grapheme_boundary(fam, man_len), 0);
+        assert_eq!(prev_grapheme_boundary(fam, zwj_end), 0);
+        assert_eq!(prev_grapheme_boundary(fam, fam.len() - 1), 0);
+        assert_eq!(next_grapheme_boundary(fam, fam.len() - 1), fam.len());
+
+        // Combining cluster interiors: byte 1 is a char boundary inside
+        // the grapheme, byte 2 is inside the combining char itself.
+        let comb = "e\u{301}x";
+        assert_eq!(next_grapheme_boundary(comb, 1), 3);
+        assert_eq!(next_grapheme_boundary(comb, 2), 3);
+        assert_eq!(prev_grapheme_boundary(comb, 1), 0);
+        assert_eq!(prev_grapheme_boundary(comb, 2), 0);
+        assert_eq!(grapheme_at_byte(comb, 1), 0);
+    }
+
+    #[test]
+    fn empty_text_conversions() {
+        assert_eq!(grapheme_count(""), 0);
+        assert_eq!(byte_to_grapheme("", 0), 0);
+        assert_eq!(byte_to_grapheme("", 9), 0);
+        assert_eq!(grapheme_to_byte("", 0), 0);
+        assert_eq!(grapheme_to_byte("", 9), 0);
+        assert_eq!(display_width(""), 0);
+        assert_eq!(byte_to_display_col("", 0, 4), 0);
+        assert_eq!(byte_to_display_col("", 9, 4), 0);
+        assert_eq!(display_col_to_byte("", 0, 4), 0);
+    }
+
+    #[test]
+    fn width_of_zwj_and_control_graphemes() {
+        // Cluster width is the max scalar width: the family emoji is one
+        // wide grapheme (2 cells), not the sum of its members.
+        assert_eq!(grapheme_display_width("👨\u{200d}👩\u{200d}👧"), 2);
+        assert_eq!(display_width("👨\u{200d}👩\u{200d}👧x"), 3);
+        // Tabs and controls measure zero at this layer (callers expand tabs).
+        assert_eq!(char_display_width('\t'), 0);
+        assert_eq!(display_width("a\tb"), 2);
+        assert_eq!(
+            grapheme_display_width("\u{301}"),
+            0,
+            "lone combining mark has no cell width"
+        );
+    }
+
+    #[test]
+    fn display_col_byte_inverse_at_grapheme_starts() {
+        // For every grapheme-start byte, col -> byte must round-trip, for
+        // a mix of narrow, wide, combining, and tab graphemes.
+        let s = "a\u{4e16}e\u{301}\tb\u{1f600}";
+        let mut byte = 0;
+        while byte < s.len() {
+            let col = byte_to_display_col(s, byte, 4);
+            assert_eq!(
+                display_col_to_byte(s, col, 4),
+                byte,
+                "byte {byte} via col {col}"
+            );
+            byte = next_grapheme_boundary(s, byte);
+        }
+        assert_eq!(
+            display_col_to_byte(s, byte_to_display_col(s, s.len(), 4), 4),
+            s.len()
+        );
+    }
 }

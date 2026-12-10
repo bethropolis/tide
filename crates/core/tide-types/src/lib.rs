@@ -352,4 +352,165 @@ mod tests {
         assert!(GraphemeIndex(0) < GraphemeIndex(1));
         assert!(CellColumn(0) < CellColumn(2));
     }
+
+    #[test]
+    fn revision_saturating_next_at_max() {
+        let max = Revision(u64::MAX);
+        assert_eq!(max.saturating_next(), max);
+        assert_eq!(max.next(), max);
+        assert_eq!(max.checked_next(), None);
+        assert_eq!(Revision(u64::MAX - 1).saturating_next(), max);
+        assert_eq!(Revision(u64::MAX - 1).checked_next(), Some(max));
+        assert_eq!(Revision::INITIAL.saturating_next(), Revision(1));
+    }
+
+    #[test]
+    fn distance_from_and_is_after_are_symmetric() {
+        for (higher, lower) in [
+            (0_u64, 0_u64),
+            (1, 0),
+            (9, 4),
+            (u64::MAX, 0),
+            (u64::MAX, u64::MAX - 1),
+        ] {
+            let (hi, lo) = (Revision(higher), Revision(lower));
+            assert_eq!(
+                hi.distance_from(lo),
+                Some(higher - lower),
+                "{hi:?} from {lo:?}"
+            );
+            assert_eq!(
+                lo.distance_from(hi),
+                if higher == lower { Some(0) } else { None }
+            );
+            assert_eq!(hi.is_after(lo), higher > lower);
+            assert_eq!(lo.is_after(hi), lower > higher);
+            assert!(!hi.is_after(hi), "a revision is never after itself");
+            assert_eq!(hi.distance_from(hi), Some(0));
+        }
+    }
+
+    #[test]
+    fn empty_and_adjacent_range_algebra() {
+        let point = SourceRange::point(4);
+        let a = SourceRange::try_new(2, 6).expect("valid");
+        // Empty ranges: no bytes, contain only their own offset, overlap nothing.
+        assert_eq!(point.len(), 0);
+        assert!(point.is_empty());
+        assert!(point.contains(4));
+        assert!(!point.contains(3) && !point.contains(5));
+        assert!(!point.overlaps(a) && !a.overlaps(point));
+        assert!(!point.overlaps(point));
+        assert_eq!(point.intersection(a), None);
+        assert_eq!(a.intersection(point), None);
+        assert_eq!(point.intersection(point), None);
+        assert!(
+            a.contains_range(point),
+            "empty range inside a range is contained"
+        );
+        assert!(!point.contains_range(a));
+
+        // Adjacent (touching) ranges share no byte but are ordered.
+        let left = SourceRange::try_new(0, 3).expect("valid");
+        let right = SourceRange::try_new(3, 7).expect("valid");
+        assert!(!left.overlaps(right) && !right.overlaps(left));
+        assert_eq!(left.intersection(right), None);
+        assert!(left.is_before(right));
+        assert!(!right.is_before(left));
+        assert!(
+            !left.is_before(left),
+            "a non-empty range is not before itself"
+        );
+        assert!(
+            SourceRange::point(3).is_before(SourceRange::point(3)),
+            "empty range is before itself"
+        );
+        assert!(SourceRange::point(3).is_before(SourceRange::try_new(3, 5).expect("valid")));
+
+        // Disjoint ranges far apart.
+        let far = SourceRange::try_new(20, 25).expect("valid");
+        assert_eq!(a.intersection(far), None);
+        assert!(!a.overlaps(far) && a.is_before(far));
+    }
+
+    #[test]
+    fn union_of_disjoint_nested_and_empty() {
+        let a = SourceRange::try_new(2, 6).expect("valid");
+        let disjoint = SourceRange::try_new(10, 12).expect("valid");
+        let expected = SourceRange::try_new(2, 12).expect("valid");
+        assert_eq!(a.union(disjoint), expected);
+        assert_eq!(disjoint.union(a), expected, "union is commutative");
+        // Nested union is the outer range; empty union extends to the point.
+        let outer = SourceRange::try_new(0, 20).expect("valid");
+        assert_eq!(a.union(outer), outer);
+        assert_eq!(outer.union(a), outer);
+        assert_eq!(
+            a.union(SourceRange::point(9)),
+            SourceRange::try_new(2, 9).expect("valid")
+        );
+        assert_eq!(a.union(SourceRange::point(2)), a);
+        assert_eq!(
+            SourceRange::point(3).union(SourceRange::point(3)),
+            SourceRange::point(3)
+        );
+    }
+
+    #[test]
+    fn clamped_to_len_edges() {
+        // Past-the-end start and end both clamp to a point at len.
+        assert_eq!(
+            SourceRange::try_new(50, 60)
+                .expect("valid")
+                .clamped_to_len(10),
+            SourceRange::point(10)
+        );
+        // Clamping to an empty buffer collapses everything to origin.
+        assert_eq!(
+            SourceRange::try_new(3, 7).expect("valid").clamped_to_len(0),
+            SourceRange::point(0)
+        );
+        // In-range ranges are unchanged; end exactly at len is unchanged.
+        let r = SourceRange::try_new(2, 10).expect("valid");
+        assert_eq!(r.clamped_to_len(10), r);
+        assert_eq!(r.clamped_to_len(100), r);
+        // Directly constructed inverted range: start is clamped first, so
+        // the result is an empty range at the clamped start, never inverted.
+        let inverted = SourceRange { start: 8, end: 3 };
+        let clamped = inverted.clamped_to_len(10);
+        assert_eq!(clamped, SourceRange::point(8));
+        assert!(clamped.start <= clamped.end && clamped.end <= 10);
+        let inverted_past = SourceRange { start: 99, end: 3 };
+        assert_eq!(inverted_past.clamped_to_len(10), SourceRange::point(10));
+    }
+
+    #[test]
+    fn contains_range_edges() {
+        let a = SourceRange::try_new(2, 6).expect("valid");
+        assert!(a.contains_range(a), "a range contains itself");
+        assert!(a.contains_range(SourceRange::point(2)));
+        assert!(
+            a.contains_range(SourceRange::point(6)),
+            "cursor at end counts as inside"
+        );
+        assert!(!a.contains_range(SourceRange::point(7)));
+        assert!(!a.contains_range(SourceRange::try_new(2, 7).expect("valid")));
+        assert!(!a.contains_range(SourceRange::try_new(1, 6).expect("valid")));
+        assert_eq!(SourceRange::try_new(4, 4).expect("valid").len(), 0);
+        assert!(SourceRange::try_new(4, 4).expect("valid").is_empty());
+    }
+
+    #[test]
+    fn coordinate_newtype_from_round_trips() {
+        for value in [0_usize, 1, 12, 4096, usize::MAX] {
+            assert_eq!(usize::from(ByteOffset::from(value)), value);
+            assert_eq!(ByteOffset::from(value).get(), value);
+            assert_eq!(usize::from(GraphemeIndex::from(value)), value);
+            assert_eq!(GraphemeIndex::from(value).get(), value);
+            assert_eq!(usize::from(CellColumn::from(value)), value);
+            assert_eq!(CellColumn::from(value).get(), value);
+        }
+        assert_eq!(GraphemeIndex::ZERO.get(), 0);
+        assert_eq!(CellColumn::ZERO.get(), 0);
+        assert_eq!(ByteOffset(3).get(), usize::from(ByteOffset(3)));
+    }
 }

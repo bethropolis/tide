@@ -1209,6 +1209,22 @@ mod tests {
         layout_with_syntax(&doc, &text, cursor, opts, highlighter)
     }
 
+    fn lay_with_tab(
+        source: &str,
+        cursor: Option<usize>,
+        width: usize,
+        tab_width: usize,
+    ) -> RenderModel {
+        let buf = CropBuffer::from_text(source);
+        let text = buf.text();
+        let doc = PulldownParser::new()
+            .parse(&text, buf.revision())
+            .expect("parse");
+        let mut opts = LayoutOptions::new(width);
+        opts.tab_width = tab_width;
+        layout_with_syntax(&doc, &text, cursor, opts, None)
+    }
+
     fn spans_with_style<'a>(model: &'a RenderModel, style: &str) -> Vec<&'a Span> {
         model
             .lines
@@ -1872,6 +1888,223 @@ mod tests {
                 "    eeee".to_owned(),
                 "    ffff".to_owned(),
             ]
+        );
+    }
+
+    #[test]
+    fn tab_width_one_and_eight_expand_code_lines() {
+        let source = "```\n\tlet x;\n```";
+        let tab_at = source.find('\t').expect("tab offset");
+        let tab_range = SourceRange {
+            start: tab_at,
+            end: tab_at + 1,
+        };
+
+        // Rendered code lines (no cursor): tabs expand to tab_width
+        // spaces, every space keeping the tab's own source range.
+        for (tab_width, expected) in [(1_usize, " let x;"), (8, "        let x;")] {
+            let model = lay_with_tab(source, None, 40, tab_width);
+            let line = model
+                .lines
+                .iter()
+                .find(|l| l.text() == expected)
+                .unwrap_or_else(|| panic!("tab_width {tab_width}: {model:?}"));
+            assert_eq!(line.spans.len(), 1, "tab_width {tab_width}: {line:?}");
+            assert_eq!(line.spans[0].grapheme_sources.len(), expected.len());
+            for source_range in &line.spans[0].grapheme_sources[..tab_width] {
+                assert_eq!(
+                    *source_range, tab_range,
+                    "expanded spaces keep the tab source"
+                );
+            }
+            let let_at = source.find("let").expect("let offset");
+            assert_eq!(
+                line.spans[0].grapheme_sources[tab_width],
+                SourceRange {
+                    start: let_at,
+                    end: let_at + 1
+                }
+            );
+        }
+
+        // Revealed (cursor inside the fence) uses the same expansion.
+        let let_at = source.find("let").expect("let offset");
+        let revealed = lay_with_tab(source, Some(let_at), 40, 8);
+        let texts: Vec<String> = revealed.lines.iter().map(|l| l.text()).collect();
+        assert!(texts.iter().any(|t| t == "        let x;"), "{texts:?}");
+        let line = revealed
+            .lines
+            .iter()
+            .find(|l| l.text() == "        let x;")
+            .expect("revealed tab line");
+        assert!(
+            line.spans[0].grapheme_sources[..8]
+                .iter()
+                .all(|r| *r == tab_range),
+            "revealed expansion duplicates the tab source: {line:?}"
+        );
+    }
+
+    #[test]
+    fn cursor_at_block_boundaries_reveals_only_that_block() {
+        let source = "one **a**\n\ntwo **b**";
+        let joined = |model: &RenderModel| {
+            model
+                .lines
+                .iter()
+                .map(|l| l.text())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        // Cursor at the first byte of the document reveals block one only.
+        let model = lay(source, Some(0), 40);
+        let text = joined(&model);
+        assert!(text.contains("**a**"), "first block revealed: {text:?}");
+        assert!(
+            !text.contains("**b**"),
+            "second block stays rendered: {text:?}"
+        );
+
+        // Cursor exactly at the first byte of the second block reveals
+        // only that block; its grapheme sources stay exact.
+        let two_start = source.find("two").expect("second block start");
+        let model = lay(source, Some(two_start), 40);
+        let text = joined(&model);
+        assert!(text.contains("**b**"), "second block revealed: {text:?}");
+        assert!(
+            !text.contains("**a**"),
+            "first block stays rendered: {text:?}"
+        );
+        assert!(
+            model.lines.iter().any(|l| l.text() == "one a"),
+            "rendered first block"
+        );
+        let revealed_line = model
+            .lines
+            .iter()
+            .find(|l| l.text() == "two **b**")
+            .expect("revealed second block line");
+        assert_eq!(
+            revealed_line
+                .spans
+                .iter()
+                .flat_map(|s| s.grapheme_sources.iter())
+                .copied()
+                .collect::<Vec<_>>(),
+            byte_ranges(two_start, "two **b**"),
+            "revealed sources must not drift at the block boundary"
+        );
+
+        // Cursor at EOF (the exclusive end of the last block) still
+        // counts as inside that block (SourceRange::contains is
+        // end-inclusive), so the last block stays revealed.
+        let model = lay(source, Some(source.len()), 40);
+        let text = joined(&model);
+        assert!(
+            text.contains("**b**"),
+            "EOF cursor reveals last block: {text:?}"
+        );
+        assert!(!text.contains("**a**"));
+    }
+
+    #[test]
+    fn selection_splits_inside_syntax_span() {
+        let highlighter = tide_syntax_syntect::SyntectHighlighter::new();
+        let start = CODE_SOURCE.find("fn main").expect("fn offset");
+
+        // Selecting only the first grapheme of the keyword span splits
+        // it: "f" is selection-styled, the remaining "n" keeps keyword.
+        let selection = SourceRange {
+            start,
+            end: start + 1,
+        };
+        let model = lay_with(CODE_SOURCE, None, 40, Some(selection), Some(&highlighter));
+        let selected = spans_with_style(&model, "selection");
+        assert_eq!(selected.len(), 1, "{model:?}");
+        assert_eq!(selected[0].text, "f");
+        assert_eq!(selected[0].grapheme_sources, byte_ranges(start, "f"));
+        let keywords: Vec<&Span> = spans_with_style(&model, "keyword")
+            .into_iter()
+            .filter(|span| span.text == "n")
+            .collect();
+        assert_eq!(keywords.len(), 1, "{model:?}");
+        assert_eq!(keywords[0].grapheme_sources, byte_ranges(start + 1, "n"));
+
+        // Selecting across several syntax spans yields selection text
+        // covering exactly the selected bytes, with exact sources.
+        let selection = SourceRange {
+            start,
+            end: start + "fn main".len(),
+        };
+        let model = lay_with(CODE_SOURCE, None, 40, Some(selection), Some(&highlighter));
+        let selected_text: String = spans_with_style(&model, "selection")
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect();
+        assert_eq!(selected_text, "fn main");
+        let selected_sources: Vec<SourceRange> = spans_with_style(&model, "selection")
+            .iter()
+            .flat_map(|s| s.grapheme_sources.iter().copied())
+            .collect();
+        assert_eq!(selected_sources, byte_ranges(start, "fn main"));
+    }
+
+    #[test]
+    fn empty_selection_is_a_noop() {
+        let highlighter = tide_syntax_syntect::SyntectHighlighter::new();
+        let start = CODE_SOURCE.find("fn main").expect("fn offset");
+        let with_empty = lay_with(
+            CODE_SOURCE,
+            None,
+            40,
+            Some(SourceRange::point(start + 1)),
+            Some(&highlighter),
+        );
+        let without = lay_with(CODE_SOURCE, None, 40, None, Some(&highlighter));
+        assert_eq!(
+            with_empty, without,
+            "an empty selection must not split any span"
+        );
+        assert!(spans_with_style(&with_empty, "selection").is_empty());
+    }
+
+    #[test]
+    fn crlf_revealed_code_block_keeps_exact_offsets() {
+        let source = "```rust\r\nlet x = 1;\r\n```";
+        let let_start = source.find("let x").expect("code offset");
+        let model = lay(source, Some(let_start), 40);
+        let texts: Vec<String> = model.lines.iter().map(|l| l.text()).collect();
+        assert_eq!(texts, vec!["```rust", "let x = 1;", "```"], "{texts:?}");
+        assert!(texts.iter().all(|t| !t.contains('\r')), "{texts:?}");
+
+        let code_line = model
+            .lines
+            .iter()
+            .find(|l| l.text() == "let x = 1;")
+            .expect("code line");
+        assert_eq!(
+            code_line.spans[0].grapheme_sources[0],
+            SourceRange {
+                start: let_start,
+                end: let_start + 1
+            },
+            "code offsets must not drift by the CR byte in revealed mode"
+        );
+        assert_eq!(
+            code_line.spans[0].grapheme_sources,
+            byte_ranges(let_start, "let x = 1;")
+        );
+
+        let closing = source.rfind("```").expect("closing fence");
+        let fence_line = model.lines.last().expect("closing fence line");
+        assert_eq!(fence_line.text(), "```");
+        assert_eq!(
+            fence_line.spans[0].grapheme_sources[0],
+            SourceRange {
+                start: closing,
+                end: closing + 1
+            }
         );
     }
 }

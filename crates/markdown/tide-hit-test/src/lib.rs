@@ -343,4 +343,210 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn position_of_source_at_eof_is_past_last_grapheme() {
+        let source = "hi";
+        let m = model(source, None, 40);
+        // EOF (one past the last byte) sits just after the final
+        // grapheme, at the column where a cursor would rest.
+        assert_eq!(
+            position_of_source(&m, source.len()),
+            Some(CellPosition { line: 0, column: 2 })
+        );
+        assert_eq!(
+            position_of_source_snapped(&m, source.len()),
+            Some(CellPosition { line: 0, column: 2 })
+        );
+        // The exact lookups stay bounded: one byte further is uncovered.
+        assert_eq!(position_of_source(&m, source.len() + 1), None);
+        assert_eq!(position_of_source_snapped(&m, source.len() + 1), None);
+
+        // EOF after a trailing newline rests at the end of the last line
+        // (there is no extra visual line for it).
+        let source = "hi\nbye";
+        let m = model(source, None, 40);
+        assert_eq!(
+            position_of_source(&m, source.len()),
+            Some(CellPosition {
+                line: m.lines.len() - 1,
+                column: 3
+            })
+        );
+    }
+
+    #[test]
+    fn position_of_source_inside_wide_grapheme() {
+        let source = "a\u{4e16}b";
+        let m = model(source, None, 40);
+        let wide_start = source.find('\u{4e16}').expect("wide char");
+        // Bytes strictly inside the multi-byte grapheme (not char
+        // boundaries) still resolve to that grapheme's cell.
+        for byte in wide_start..wide_start + 3 {
+            assert_eq!(
+                position_of_source(&m, byte),
+                Some(CellPosition { line: 0, column: 1 }),
+                "byte {byte} inside wide grapheme"
+            );
+        }
+        // The byte at the grapheme's end is the next grapheme's start.
+        assert_eq!(
+            position_of_source(&m, wide_start + 3),
+            Some(CellPosition { line: 0, column: 3 })
+        );
+    }
+
+    #[test]
+    fn synthetic_padding_graphemes_hit_test_to_their_point() {
+        use tide_render_model::{Line, Span};
+        use tide_types::SourceRange;
+        // Synthetic model mimicking selection-split/table padding: two
+        // display spaces carry zero-length sources at the insertion
+        // point (byte 2), like layout's padding spans.
+        let mut model = RenderModel::new(Revision::INITIAL, 40);
+        model.lines = vec![Line::with_spans(vec![
+            Span {
+                text: "ab".to_owned(),
+                style: "text".to_owned(),
+                grapheme_sources: vec![
+                    SourceRange { start: 0, end: 1 },
+                    SourceRange { start: 1, end: 2 },
+                ],
+            },
+            Span {
+                text: "  ".to_owned(),
+                style: "text".to_owned(),
+                grapheme_sources: vec![SourceRange::point(2), SourceRange::point(2)],
+            },
+        ])];
+
+        // Padding cells hit-test to the shared point source start.
+        assert_eq!(
+            source_at(&model, CellPosition { line: 0, column: 2 }),
+            Some(2)
+        );
+        assert_eq!(
+            source_at(&model, CellPosition { line: 0, column: 3 }),
+            Some(2)
+        );
+        assert_eq!(
+            source_range_at(&model, CellPosition { line: 0, column: 3 }),
+            Some(SourceRange::point(2))
+        );
+        // The point byte resolves to the first padding cell (the
+        // zero-length special case in position_of_source), not to the
+        // end-of-line past both padding cells.
+        assert_eq!(
+            position_of_source(&model, 2),
+            Some(CellPosition { line: 0, column: 2 })
+        );
+        assert_eq!(
+            position_of_source_snapped(&model, 2),
+            Some(CellPosition { line: 0, column: 2 })
+        );
+        // Real graphemes are unaffected by the trailing padding.
+        assert_eq!(
+            source_at(&model, CellPosition { line: 0, column: 1 }),
+            Some(1)
+        );
+        assert_eq!(
+            position_of_source(&model, 0),
+            Some(CellPosition { line: 0, column: 0 })
+        );
+    }
+
+    #[test]
+    fn clamped_and_exact_lookups_diverge_at_edges() {
+        let source = "hi\n\nbye";
+        let m = model(source, None, 40);
+        // Past-the-end column on a real line: exact source_at falls back
+        // to the last grapheme's end, while source_range_at finds no
+        // grapheme there.
+        assert_eq!(
+            source_at(
+                &m,
+                CellPosition {
+                    line: 0,
+                    column: 99
+                }
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            source_range_at(
+                &m,
+                CellPosition {
+                    line: 0,
+                    column: 99
+                }
+            ),
+            None
+        );
+        // Out-of-range line: exact lookups miss entirely, the clamped
+        // variant folds onto the last line's end.
+        assert_eq!(
+            source_at(
+                &m,
+                CellPosition {
+                    line: 99,
+                    column: 0
+                }
+            ),
+            None
+        );
+        assert_eq!(
+            source_range_at(
+                &m,
+                CellPosition {
+                    line: 99,
+                    column: 0
+                }
+            ),
+            None
+        );
+        assert_eq!(
+            source_at_clamped(
+                &m,
+                CellPosition {
+                    line: 99,
+                    column: 99
+                }
+            ),
+            Some(source.len())
+        );
+        // Empty visual line (the blank separator): exact misses,
+        // clamped resolves to the preceding grapheme's end.
+        assert_eq!(source_at(&m, CellPosition { line: 1, column: 0 }), None);
+        assert_eq!(
+            source_at_clamped(&m, CellPosition { line: 1, column: 0 }),
+            Some(2)
+        );
+        // The second newline byte (the blank separator) belongs to no
+        // grapheme: exact position misses, snapped rests at the next
+        // grapheme in reading order. (The first newline byte, at 2,
+        // instead resolves to the end of line 0 via its last grapheme.)
+        assert_eq!(
+            position_of_source(&m, 2),
+            Some(CellPosition { line: 0, column: 2 })
+        );
+        assert_eq!(position_of_source(&m, 3), None);
+        let snapped = position_of_source_snapped(&m, 3).expect("snapped over newline");
+        assert_eq!(source_at(&m, snapped), Some(source.find('b').expect("b")));
+    }
+
+    #[test]
+    fn empty_model_and_empty_line_lookups() {
+        let m = RenderModel::new(Revision::INITIAL, 80);
+        assert_eq!(source_at(&m, CellPosition { line: 0, column: 0 }), None);
+        assert_eq!(position_of_source(&m, 0), None);
+        assert_eq!(position_of_source_snapped(&m, 0), None);
+        assert_eq!(
+            source_range_at(&m, CellPosition { line: 0, column: 0 }),
+            None
+        );
+        assert_eq!(
+            source_at_clamped(&m, CellPosition { line: 0, column: 0 }),
+            None
+        );
+    }
 }

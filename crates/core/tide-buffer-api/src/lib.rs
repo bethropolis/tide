@@ -227,4 +227,75 @@ mod tests {
         assert!(noop.is_noop());
         assert_eq!(noop.inserted_range(), SourceRange::point(0));
     }
+
+    #[test]
+    fn validate_range_start_boundary_and_precedence() {
+        let s = "é!"; // é = bytes 0..2, ! = byte 2..3
+        let ok = |r: SourceRange| validate_range(s.len(), |i| s.is_char_boundary(i), r);
+        // A non-boundary start is reported even when the end is fine.
+        assert!(matches!(
+            ok(SourceRange { start: 1, end: 2 }),
+            Err(BufferError::NotCharBoundary { index: 1 })
+        ));
+        // Start is bounds-checked before the end.
+        assert!(matches!(
+            ok(SourceRange { start: 9, end: 10 }),
+            Err(BufferError::OutOfBounds { index: 9, len: 3 })
+        ));
+        // Inverted ranges are reported before any bounds/boundary checks,
+        // even when both offsets would also be out of bounds.
+        assert!(matches!(
+            ok(SourceRange { start: 99, end: 1 }),
+            Err(BufferError::InvalidRange { start: 99, end: 1 })
+        ));
+        // Empty ranges at both buffer ends are valid when on boundaries.
+        assert!(ok(SourceRange::point(0)).is_ok());
+        assert!(ok(SourceRange::point(3)).is_ok());
+        assert!(ok(SourceRange { start: 2, end: 3 }).is_ok());
+        // Error values carry the exact offending index/len for diagnostics.
+        assert_eq!(
+            ok(SourceRange { start: 0, end: 4 }),
+            Err(BufferError::OutOfBounds { index: 4, len: 3 })
+        );
+    }
+
+    #[test]
+    fn edit_outcome_delete_only_and_zero_delta() {
+        // A pure deletion inserts nothing, so its inserted range (what an
+        // undo must replace) is the empty point at the deletion start.
+        let deleted_only = EditOutcome {
+            revision: Revision(4),
+            range: SourceRange { start: 3, end: 8 },
+            deleted: "hello".to_owned(),
+            inserted_len: 0,
+        };
+        assert!(!deleted_only.is_noop());
+        assert_eq!(deleted_only.inserted_range(), SourceRange::point(3));
+        assert_eq!(deleted_only.len_delta(), -5);
+
+        // Equal-length replacement has zero delta but is not a noop.
+        let swapped = EditOutcome {
+            revision: Revision(5),
+            range: SourceRange { start: 0, end: 2 },
+            deleted: "ab".to_owned(),
+            inserted_len: 2,
+        };
+        assert_eq!(swapped.len_delta(), 0);
+        assert!(!swapped.is_noop());
+        assert_eq!(swapped.inserted_range(), SourceRange { start: 0, end: 2 });
+
+        // Inserted text that is empty while deleted text is not is a
+        // deletion; both empty is the only noop shape.
+        let replaced_with_empty = EditOutcome {
+            deleted: "x".to_owned(),
+            ..EditOutcome {
+                revision: Revision(6),
+                range: SourceRange::point(0),
+                deleted: String::new(),
+                inserted_len: 0,
+            }
+        };
+        assert!(!replaced_with_empty.is_noop());
+        assert_eq!(replaced_with_empty.len_delta(), -1);
+    }
 }
