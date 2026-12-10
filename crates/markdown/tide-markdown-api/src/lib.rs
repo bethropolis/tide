@@ -698,4 +698,129 @@ mod tests {
         assert_eq!(parser.inner().calls(), 2, "failures must be retried");
         assert_counters(&parser, 0, 2, 0);
     }
+
+    #[test]
+    fn heading_level_low_clamp_and_non_heading_kinds() {
+        assert_eq!(
+            heading_level(&block(BlockKind::Heading { level: 0 }, 0, 5)),
+            Some(1),
+            "level 0 clamps up to 1"
+        );
+        assert_eq!(
+            heading_level(&block(BlockKind::Heading { level: 6 }, 0, 5)),
+            Some(6)
+        );
+        assert_eq!(
+            heading_level(&block(BlockKind::BlockQuote { level: 1 }, 0, 5)),
+            None,
+            "a blockquote carrying a heading-like level is not a heading"
+        );
+        assert_eq!(
+            heading_level(&block(
+                BlockKind::CodeBlock {
+                    language: Some("rust".to_owned()),
+                    fenced: true,
+                },
+                0,
+                5,
+            )),
+            None
+        );
+        assert_eq!(heading_level(&block(BlockKind::ThematicBreak, 0, 5)), None);
+    }
+
+    #[test]
+    fn blocks_in_range_empty_doc_gap_and_boundary_points() {
+        let empty = Document::new(Revision::INITIAL);
+        assert!(blocks_in_range(&empty, SourceRange { start: 0, end: 10 }).is_empty());
+        assert!(blocks_in_range(&empty, SourceRange::point(0)).is_empty());
+        assert!(tasks(&empty).is_empty());
+        assert!(table_rows(&empty).is_empty());
+
+        let mut doc = Document::new(Revision::INITIAL);
+        doc.blocks.push(block(BlockKind::Paragraph, 0, 10));
+        doc.blocks.push(block(BlockKind::Paragraph, 20, 30));
+
+        // A range covering only the gap between blocks matches neither.
+        assert!(blocks_in_range(&doc, SourceRange { start: 10, end: 20 }).is_empty());
+        assert!(blocks_in_range(&doc, SourceRange { start: 12, end: 18 }).is_empty());
+        // Empty ranges at block boundaries strictly contain nothing:
+        // point 0 is the first block's start, point 10/20 are ends/starts.
+        assert!(blocks_in_range(&doc, SourceRange::point(0)).is_empty());
+        assert!(blocks_in_range(&doc, SourceRange::point(10)).is_empty());
+        assert!(blocks_in_range(&doc, SourceRange::point(20)).is_empty());
+        // Points strictly inside a block match exactly that block.
+        let inside = blocks_in_range(&doc, SourceRange::point(5));
+        assert_eq!(inside.len(), 1);
+        assert_eq!(inside[0].source, SourceRange { start: 0, end: 10 });
+        // A range spanning both blocks returns them in document order.
+        let both = blocks_in_range(&doc, SourceRange { start: 0, end: 30 });
+        assert_eq!(both.len(), 2);
+        assert_eq!(both[0].source.start, 0);
+        assert_eq!(both[1].source.start, 20);
+    }
+
+    #[test]
+    fn inlines_of_kind_on_code_block_and_preserves_order() {
+        // A code block carries no inline spans of any kind.
+        let code = block(
+            BlockKind::CodeBlock {
+                language: Some("rust".to_owned()),
+                fenced: true,
+            },
+            0,
+            20,
+        );
+        for kind in [
+            InlineKind::Code,
+            InlineKind::Emphasis,
+            InlineKind::Strong,
+            InlineKind::Strikethrough,
+            InlineKind::Link,
+            InlineKind::Image,
+            InlineKind::FootnoteReference,
+        ] {
+            assert!(
+                inlines_of_kind(&code, kind).is_empty(),
+                "code block must have no {kind:?} inlines"
+            );
+        }
+        assert!(links_in_block(&code).is_empty());
+
+        // Matching spans come back in document order.
+        let mut para = block(BlockKind::Paragraph, 0, 30);
+        para.inlines = vec![
+            span(InlineKind::Code, None),
+            span(InlineKind::Strong, None),
+            span(InlineKind::Code, None),
+        ];
+        // `span` uses identical text, so distinguish by source instead.
+        para.inlines[0].text = "a".to_owned();
+        para.inlines[2].text = "c".to_owned();
+        let codes = inlines_of_kind(&para, InlineKind::Code);
+        assert_eq!(codes.len(), 2);
+        assert_eq!(codes[0].text, "a");
+        assert_eq!(codes[1].text, "c");
+    }
+
+    #[test]
+    fn stub_parser_uses_default_capabilities_unless_overridden() {
+        // CountingParser does not override `capabilities`, so the
+        // trait default (plain CommonMark) applies.
+        let caps = CountingParser::default().capabilities();
+        assert_eq!(caps, ParserCapabilities::default());
+        assert!(!caps.gfm && !caps.tables && !caps.strikethrough && !caps.footnotes);
+
+        struct GfmStub;
+        impl MarkdownParser for GfmStub {
+            fn parse(&self, _source: &str, revision: Revision) -> Result<Document, ParseError> {
+                Ok(Document::new(revision))
+            }
+
+            fn capabilities(&self) -> ParserCapabilities {
+                ParserCapabilities::gfm_full()
+            }
+        }
+        assert_eq!(GfmStub.capabilities(), ParserCapabilities::gfm_full());
+    }
 }

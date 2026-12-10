@@ -408,4 +408,78 @@ mod tests {
             "trailing-slash duplicate collapses via Path equality"
         );
     }
+
+    #[test]
+    fn sibling_prefix_name_is_not_contained() {
+        let ws = Workspace::with_roots(["/work", "/work/nested"]);
+        // Component-wise matching: a sibling whose name merely
+        // shares a string prefix with a root is outside it.
+        assert!(!ws.contains_path(Path::new("/work2/file")));
+        assert!(!ws.contains_path(Path::new("/work-other/file")));
+        assert!(!ws.contains_path(Path::new("/wor")));
+        assert_eq!(ws.root_for_path(Path::new("/work2/file")), None);
+        assert_eq!(ws.relative_to_root(Path::new("/work2/file")), None);
+        assert_eq!(ws.relative_to_root(Path::new("/work-other")), None);
+        // The roots themselves (and their exact nested root) contain.
+        assert!(ws.contains_path(Path::new("/work")));
+        assert!(ws.contains_path(Path::new("/work/nested")));
+        assert_eq!(
+            ws.relative_to_root(Path::new("/work/nested")),
+            Some(PathBuf::new()),
+            "the longest matching root itself relativises to empty"
+        );
+    }
+
+    #[test]
+    fn root_for_path_longest_prefix_regardless_of_insertion_order() {
+        // Nested root inserted first must still win over its parent.
+        let ws = Workspace::with_roots(["/work/nested", "/work", "/other"]);
+        assert_eq!(
+            ws.root_for_path(Path::new("/work/nested/src/main.rs")),
+            Some(Path::new("/work/nested"))
+        );
+        assert_eq!(
+            ws.relative_to_root(Path::new("/work/nested/src/main.rs")),
+            Some(PathBuf::from("src/main.rs"))
+        );
+
+        // Three levels deep, shuffled: the deepest matching root wins.
+        let ws = Workspace::with_roots(["/a/b/c", "/a", "/a/b"]);
+        assert_eq!(
+            ws.root_for_path(Path::new("/a/b/c/d/e.md")),
+            Some(Path::new("/a/b/c"))
+        );
+        assert_eq!(
+            ws.relative_to_root(Path::new("/a/b/d.md")),
+            Some(PathBuf::from("d.md")),
+            "falls back to /a/b when /a/b/c does not match"
+        );
+    }
+
+    #[test]
+    fn empty_workspace_and_relative_roots_are_lexical() {
+        let empty = Workspace::new();
+        assert_eq!(empty.root_for_path(Path::new("/anything")), None);
+        assert!(!empty.contains_path(Path::new("/anything")));
+        assert_eq!(empty.relative_to_root(Path::new("/anything")), None);
+
+        // Relative roots match relatively only: no absolutising.
+        let ws = Workspace::with_roots(["work"]);
+        assert_eq!(
+            ws.relative_to_root(Path::new("work/a.md")),
+            Some(PathBuf::from("a.md"))
+        );
+        assert_eq!(ws.relative_to_root(Path::new("work")), Some(PathBuf::new()));
+        assert_eq!(ws.relative_to_root(Path::new("/work/a.md")), None);
+        assert_eq!(ws.relative_to_root(Path::new("other/a.md")), None);
+        assert!(!ws.contains_path(Path::new("/work/a.md")));
+
+        // The filesystem root contains every absolute path.
+        let rooted = Workspace::with_roots(["/"]);
+        assert!(rooted.contains_path(Path::new("/anything/x.md")));
+        assert_eq!(
+            rooted.relative_to_root(Path::new("/anything/x.md")),
+            Some(PathBuf::from("anything/x.md"))
+        );
+    }
 }

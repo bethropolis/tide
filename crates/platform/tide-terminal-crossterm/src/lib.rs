@@ -302,4 +302,130 @@ mod tests {
         });
         assert_eq!(map_event(event), None);
     }
+
+    fn key_event(
+        code: CrosstermKeyCode,
+        modifiers: KeyModifiers,
+        kind: KeyEventKind,
+    ) -> TerminalEvent {
+        let mut key = crossterm::event::KeyEvent::new(code, modifiers);
+        key.kind = kind;
+        map_event(CrosstermEvent::Key(key)).expect("key maps")
+    }
+
+    #[test]
+    fn resize_and_paste_are_preserved_verbatim() {
+        assert_eq!(
+            map_event(CrosstermEvent::Resize(120, 40)),
+            Some(TerminalEvent::Resize {
+                width: 120,
+                height: 40,
+            })
+        );
+        // Degenerate sizes are preserved, not clamped.
+        assert_eq!(
+            map_event(CrosstermEvent::Resize(0, 0)),
+            Some(TerminalEvent::Resize {
+                width: 0,
+                height: 0,
+            })
+        );
+        assert_eq!(
+            map_event(CrosstermEvent::Paste("multi\nline\ttext".to_owned())),
+            Some(TerminalEvent::Paste("multi\nline\ttext".to_owned()))
+        );
+        assert_eq!(
+            map_event(CrosstermEvent::Paste(String::new())),
+            Some(TerminalEvent::Paste(String::new()))
+        );
+    }
+
+    #[test]
+    fn key_press_and_repeat_map_but_release_is_ignored() {
+        // Only Release is dropped; Press and Repeat both surface.
+        let expected = TerminalEvent::Key(KeyEvent {
+            code: KeyCode::Char('a'),
+            modifiers: Modifiers::CONTROL.union(Modifiers::SHIFT),
+        });
+        assert_eq!(
+            key_event(
+                CrosstermKeyCode::Char('a'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+                KeyEventKind::Press,
+            ),
+            expected
+        );
+        assert_eq!(
+            key_event(
+                CrosstermKeyCode::Char('a'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+                KeyEventKind::Repeat,
+            ),
+            expected,
+            "repeat (held-key autorepeat) is not filtered"
+        );
+
+        let mut release =
+            crossterm::event::KeyEvent::new(CrosstermKeyCode::Char('a'), KeyModifiers::CONTROL);
+        release.kind = KeyEventKind::Release;
+        assert_eq!(
+            map_event(CrosstermEvent::Key(release)),
+            None,
+            "key releases are ignored"
+        );
+
+        // Release filtering applies to special keys too.
+        let mut enter_release =
+            crossterm::event::KeyEvent::new(CrosstermKeyCode::Enter, KeyModifiers::NONE);
+        enter_release.kind = KeyEventKind::Release;
+        assert_eq!(map_event(CrosstermEvent::Key(enter_release)), None);
+    }
+
+    #[test]
+    fn unknown_key_codes_map_to_unknown_and_function_keys_preserved() {
+        assert_eq!(
+            map_key_code(CrosstermKeyCode::Char('z')),
+            KeyCode::Char('z')
+        );
+        assert_eq!(map_key_code(CrosstermKeyCode::F(12)), KeyCode::F(12));
+        assert_eq!(map_key_code(CrosstermKeyCode::F(1)), KeyCode::F(1));
+        // Codes with no Tide equivalent fall through to Unknown
+        // rather than panicking.
+        assert_eq!(map_key_code(CrosstermKeyCode::Null), KeyCode::Unknown);
+        assert_eq!(map_key_code(CrosstermKeyCode::CapsLock), KeyCode::Unknown);
+    }
+
+    #[test]
+    fn focus_events_and_scroll_right_are_ignored() {
+        assert_eq!(map_event(CrosstermEvent::FocusGained), None);
+        assert_eq!(map_event(CrosstermEvent::FocusLost), None);
+
+        let right = CrosstermEvent::Mouse(CrosstermMouseEvent {
+            kind: CrosstermMouseKind::ScrollRight,
+            column: 1,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(map_event(right), None, "horizontal wheel ticks are dropped");
+    }
+
+    #[test]
+    fn modifiers_map_all_named_bits() {
+        assert!(map_modifiers(KeyModifiers::NONE).is_empty());
+        let all = map_modifiers(
+            KeyModifiers::SHIFT | KeyModifiers::ALT | KeyModifiers::CONTROL | KeyModifiers::SUPER,
+        );
+        assert!(all.shift());
+        assert!(all.alt());
+        assert!(all.control());
+        assert!(all.super_key());
+        // Each bit maps independently.
+        assert_eq!(
+            map_modifiers(KeyModifiers::ALT),
+            Modifiers::ALT,
+            "ALT alone"
+        );
+        assert!(map_modifiers(KeyModifiers::SHIFT).shift());
+        assert!(!map_modifiers(KeyModifiers::SHIFT).control());
+    }
 }

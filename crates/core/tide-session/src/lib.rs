@@ -774,4 +774,131 @@ mod tests {
         );
         assert_eq!(s.view_state(Path::new("/ghost")), None);
     }
+
+    #[test]
+    fn restore_empty_snapshot_and_missing_mru_or_active() {
+        // A wholly empty snapshot restores to a valid empty session.
+        let empty = Session::restore(SessionSnapshot::default());
+        assert!(empty.is_empty());
+        assert_eq!(empty.active_path(), None);
+        assert!(empty.mru_paths().is_empty());
+        assert!(empty.view_states().is_empty());
+
+        // No MRU and no active: remaining open paths are appended to
+        // the MRU in open order, and its front becomes active.
+        let s = Session::restore(SessionSnapshot {
+            open: vec![PathBuf::from("/a"), PathBuf::from("/b")],
+            mru: Vec::new(),
+            active: None,
+            views: Vec::new(),
+        });
+        assert_eq!(paths(s.mru_paths()), ["/a", "/b"]);
+        assert_eq!(s.active_path(), Some(Path::new("/a")));
+
+        // Missing active with a partial MRU: active is the MRU front,
+        // not the first open path.
+        let s = Session::restore(SessionSnapshot {
+            open: vec![PathBuf::from("/a"), PathBuf::from("/b")],
+            mru: vec![PathBuf::from("/b")],
+            active: None,
+            views: Vec::new(),
+        });
+        assert_eq!(paths(s.mru_paths()), ["/b", "/a"]);
+        assert_eq!(s.active_path(), Some(Path::new("/b")));
+    }
+
+    #[test]
+    fn restore_preserves_valid_active_and_drops_orphan_views() {
+        let mut ghost_view = DocumentViewState::new("/ghost");
+        ghost_view.cursor_byte = 9;
+        let mut first_a = DocumentViewState::new("/a");
+        first_a.cursor_byte = 1;
+        let mut duplicate_a = DocumentViewState::new("/a");
+        duplicate_a.cursor_byte = 2;
+        let s = Session::restore(SessionSnapshot {
+            open: vec![PathBuf::from("/a"), PathBuf::from("/b")],
+            mru: vec![
+                PathBuf::from("/ghost"),
+                PathBuf::from("/b"),
+                PathBuf::from("/b"),
+                PathBuf::from("/ghost"),
+            ],
+            // Valid but not the MRU front: preserved as-is.
+            active: Some(PathBuf::from("/a")),
+            views: vec![ghost_view, first_a, duplicate_a],
+        });
+        assert_eq!(paths(s.open_paths()), ["/a", "/b"]);
+        assert_eq!(paths(s.mru_paths()), ["/b", "/a"]);
+        assert_eq!(s.active_path(), Some(Path::new("/a")));
+        assert_eq!(s.view_states().len(), 1);
+        assert_eq!(
+            s.view_state(Path::new("/a")).expect("view").cursor_byte,
+            1,
+            "first view state per path wins"
+        );
+        assert_eq!(s.view_state(Path::new("/ghost")), None);
+    }
+
+    #[test]
+    fn cycle_active_single_path_and_empty_backward() {
+        let mut s = Session::new();
+        assert_eq!(s.cycle_active(false), None);
+        assert!(s.open("/only"));
+        assert_eq!(s.cycle_active(true), Some(PathBuf::from("/only")));
+        assert_eq!(s.cycle_active(false), Some(PathBuf::from("/only")));
+        assert_eq!(s.active_path(), Some(Path::new("/only")));
+        assert_eq!(s.len(), 1);
+        assert_eq!(paths(s.mru_paths()), ["/only"]);
+    }
+
+    #[test]
+    fn clear_view_state_success_keeps_document_open() {
+        let mut s = Session::new();
+        s.open("/a.md");
+        s.open("/b.md");
+        assert!(s.set_view_state(DocumentViewState::new("/a.md")));
+        assert!(s.set_view_state(DocumentViewState::new("/b.md")));
+
+        assert!(s.clear_view_state(Path::new("/a.md")));
+        assert_eq!(s.view_state(Path::new("/a.md")), None);
+        assert!(
+            s.is_open(Path::new("/a.md")),
+            "clearing a view keeps the path open"
+        );
+        assert!(
+            s.view_state(Path::new("/b.md")).is_some(),
+            "other views untouched"
+        );
+        assert!(!s.clear_view_state(Path::new("/a.md")), "already cleared");
+        assert!(!s.clear_view_state(Path::new("/missing")), "never recorded");
+    }
+
+    #[test]
+    fn set_view_state_unopened_path_is_dropped() {
+        let mut s = Session::new();
+        s.open("/a.md");
+        assert!(!s.set_view_state(DocumentViewState::new("/ghost.md")));
+        assert_eq!(s.view_state(Path::new("/ghost.md")), None);
+        assert!(s.view_states().is_empty());
+        assert!(!s.is_open(Path::new("/ghost.md")));
+    }
+
+    #[test]
+    fn view_state_selection_range_ordering_cases() {
+        let fresh = DocumentViewState::new("/a");
+        assert_eq!(fresh.cursor_byte, 0);
+        assert_eq!(fresh.anchor_byte, None);
+        assert_eq!(fresh.scroll_line, 0);
+        assert_eq!(fresh.selection_range(), None);
+
+        let mut reversed = DocumentViewState::new("/a");
+        reversed.cursor_byte = 4;
+        reversed.anchor_byte = Some(9);
+        assert_eq!(reversed.selection_range(), Some((4, 9)));
+
+        let mut collapsed = DocumentViewState::new("/a");
+        collapsed.cursor_byte = 5;
+        collapsed.anchor_byte = Some(5);
+        assert_eq!(collapsed.selection_range(), Some((5, 5)));
+    }
 }

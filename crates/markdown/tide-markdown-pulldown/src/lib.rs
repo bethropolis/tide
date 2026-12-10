@@ -1035,4 +1035,189 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn heading_inside_blockquote_loses_quote_context() {
+        // Pinned current behaviour: the Heading tag handling does not
+        // consult blockquote ancestry, so a quoted heading is emitted
+        // as a plain Heading block (no BlockQuote block at any depth).
+        let doc = parse("> # Quoted\n\n> > # Deep\n");
+        assert_eq!(doc.blocks.len(), 2, "blocks: {:?}", doc.blocks);
+        for (heading, want_text) in doc.blocks.iter().zip(["Quoted", "Deep"]) {
+            assert_eq!(heading.kind, BlockKind::Heading { level: 1 });
+            assert_eq!(heading.text, want_text);
+        }
+        assert!(
+            doc.blocks
+                .iter()
+                .all(|b| !matches!(b.kind, BlockKind::BlockQuote { .. })),
+            "no blockquote blocks: {:?}",
+            doc.blocks
+        );
+    }
+
+    #[test]
+    fn setext_headings_level_one_and_two() {
+        let doc = parse("Title\n=====\n\nSub\n-----\n\nbody\n");
+        let headings: Vec<_> = doc
+            .blocks
+            .iter()
+            .filter_map(|b| match b.kind {
+                BlockKind::Heading { level } => Some((level, b.text.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            headings,
+            [(1, "Title"), (2, "Sub")],
+            "blocks: {:?}",
+            doc.blocks
+        );
+        assert_eq!(doc.blocks.len(), 3, "blocks: {:?}", doc.blocks);
+        assert_eq!(doc.blocks[2].kind, BlockKind::Paragraph);
+        assert_eq!(doc.blocks[2].text, "body");
+    }
+
+    #[test]
+    fn link_reference_definitions_do_not_leak_as_blocks() {
+        let doc = parse("[hello][world]\n\n[world]: https://example.com\n");
+        assert_eq!(doc.blocks.len(), 1, "blocks: {:?}", doc.blocks);
+        assert_eq!(doc.blocks[0].kind, BlockKind::Paragraph);
+        assert!(
+            doc.blocks
+                .iter()
+                .all(|b| !b.text.contains("https://example.com")),
+            "the definition URL must not appear as block text: {:?}",
+            doc.blocks
+        );
+        assert!(
+            doc.blocks.iter().all(|b| !b.text.contains("[world]:")),
+            "the definition label must not leak: {:?}",
+            doc.blocks
+        );
+    }
+
+    #[test]
+    fn autolink_becomes_link_span_with_url_text_and_destination() {
+        let doc = parse("Visit <https://example.com> now\n");
+        let block = &doc.blocks[0];
+        assert_eq!(block.text, "Visit https://example.com now");
+        let span = block
+            .inlines
+            .iter()
+            .find(|span| span.kind == InlineKind::Link)
+            .unwrap_or_else(|| panic!("spans: {:?}", block.inlines));
+        assert_eq!(span.text, "https://example.com");
+        assert_eq!(span.destination.as_deref(), Some("https://example.com"));
+        assert_eq!(span.label, None);
+    }
+
+    #[test]
+    fn escaped_pipe_in_table_cell_stays_one_cell() {
+        let doc = parse("| A | B |\n|---|---|\n| a \\| b | c |\n");
+        let cells: Vec<_> = doc
+            .blocks
+            .iter()
+            .filter(|b| b.kind == BlockKind::TableCell)
+            .map(|b| b.text.as_str())
+            .collect();
+        assert_eq!(
+            cells,
+            ["A", "B", "a | b", "c"],
+            "an escaped pipe must not split the cell: {:?}",
+            doc.blocks
+        );
+    }
+
+    #[test]
+    fn nested_emphasis_source_mapping_sanity() {
+        let source = "**bold *italic* bold**\n";
+        let doc = parse(source);
+        let block = &doc.blocks[0];
+        assert_eq!(block.text, "bold italic bold");
+        let strong = block
+            .inlines
+            .iter()
+            .find(|span| span.kind == InlineKind::Strong)
+            .unwrap_or_else(|| panic!("spans: {:?}", block.inlines));
+        let emphasis = block
+            .inlines
+            .iter()
+            .find(|span| span.kind == InlineKind::Emphasis)
+            .unwrap_or_else(|| panic!("spans: {:?}", block.inlines));
+        assert_eq!(strong.text, "bold italic bold");
+        assert_eq!(emphasis.text, "italic");
+        // The strong span's source covers the outer `**` markers and
+        // strictly contains the emphasis span's source.
+        assert_eq!(
+            &source[strong.source.start..strong.source.end],
+            "**bold *italic* bold**"
+        );
+        assert!(strong.source.start < emphasis.source.start);
+        assert!(emphasis.source.end < strong.source.end);
+        assert_eq!(
+            &source[emphasis.source.start..emphasis.source.end],
+            "*italic*"
+        );
+    }
+
+    #[test]
+    fn grapheme_source_invariant_battery() {
+        // Property-style invariant over a fixture battery: for every
+        // parsed block, `grapheme_sources` has exactly one entry per
+        // grapheme of the plain text, every range lies inside the
+        // source at char boundaries, and starts never go backwards.
+        let samples = [
+            "",
+            "# Title\n\nHello **world** and `code`.\n",
+            "café **bold *italic* end** plain\n",
+            "> quoted *em* [x](https://e.example) end\n",
+            "- [x] done ~~gone~~\n- [ ] todo\n",
+            "| A | B |\n|---|---|\n| **1** | `x` |\n",
+            "```rust\nlet café = 1;\n```\n",
+            "Text[^n] and <https://example.com>.\n\n[^n]: note text\n",
+            "Setext\n======\n\npara *[link](https://x.example)* end\n",
+            "a  \nhard break and soft\nbreak *em*\n",
+            "e\u{301} 😀 **bold** and plain\n",
+            "# H1\n\n- a\n  - b\n- c\n\n> quote\n\n---\n",
+        ];
+        assert!(
+            parse("").blocks.is_empty(),
+            "empty source parses to no blocks"
+        );
+        for source in samples {
+            let doc = parse(source);
+            assert!(
+                doc.grapheme_sources_consistent(),
+                "inconsistent grapheme sources for {source:?}: {:?}",
+                doc.blocks
+            );
+            for block in &doc.blocks {
+                assert_eq!(
+                    block.grapheme_sources.len(),
+                    block.grapheme_count(),
+                    "block {:?} in {source:?}",
+                    block.text
+                );
+                let mut previous_start = 0usize;
+                for range in &block.grapheme_sources {
+                    assert!(
+                        range.start <= range.end && range.end <= source.len(),
+                        "range {range:?} out of bounds in {source:?}"
+                    );
+                    assert!(
+                        source.is_char_boundary(range.start) && source.is_char_boundary(range.end),
+                        "range {range:?} not char-boundary-aligned in {source:?}"
+                    );
+                    assert!(
+                        range.start >= previous_start,
+                        "grapheme source starts must be monotonic non-decreasing: \
+                         {range:?} after {previous_start} in {source:?} block {:?}",
+                        block.text
+                    );
+                    previous_start = range.start;
+                }
+            }
+        }
+    }
 }

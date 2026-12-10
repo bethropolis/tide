@@ -240,4 +240,170 @@ mod tests {
             MouseEventKind::Down(MouseButton::Right)
         );
     }
+
+    #[test]
+    fn modifiers_bits_union_and_predicates() {
+        let none = Modifiers::default();
+        assert!(none.is_empty());
+        assert!(!none.shift() && !none.alt() && !none.control() && !none.super_key());
+        assert_eq!(Modifiers::from_bits(0), none);
+
+        let shift_ctrl = Modifiers::SHIFT.union(Modifiers::CONTROL);
+        assert!(shift_ctrl.shift());
+        assert!(shift_ctrl.control());
+        assert!(!shift_ctrl.alt());
+        assert!(!shift_ctrl.super_key());
+        assert!(!shift_ctrl.is_empty());
+        // Union is idempotent and accumulates rather than replacing.
+        assert_eq!(shift_ctrl.union(Modifiers::SHIFT), shift_ctrl);
+        let all = shift_ctrl.union(Modifiers::ALT).union(Modifiers::SUPER);
+        assert!(all.shift() && all.alt() && all.control() && all.super_key());
+        assert_ne!(all, shift_ctrl);
+
+        // The named constants occupy distinct bits.
+        let constants = [
+            Modifiers::SHIFT,
+            Modifiers::ALT,
+            Modifiers::CONTROL,
+            Modifiers::SUPER,
+        ];
+        for (i, a) in constants.iter().enumerate() {
+            for b in &constants[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+        assert_eq!(
+            constants
+                .iter()
+                .fold(Modifiers::default(), |acc, m| acc.union(*m)),
+            all
+        );
+
+        // Unknown bits survive `from_bits` (they are not stripped)
+        // but do not alias any named predicate.
+        let unknown = Modifiers::from_bits(0xF0);
+        assert!(!unknown.is_empty());
+        assert!(!unknown.shift() && !unknown.alt() && !unknown.control() && !unknown.super_key());
+    }
+
+    #[test]
+    fn key_and_terminal_event_construction_preserves_fields() {
+        let key = KeyEvent {
+            code: KeyCode::Char('A'),
+            modifiers: Modifiers::SHIFT,
+        };
+        assert_eq!(key.code, KeyCode::Char('A'), "case is preserved verbatim");
+        assert_ne!(
+            key,
+            KeyEvent {
+                code: KeyCode::Char('a'),
+                modifiers: Modifiers::SHIFT,
+            }
+        );
+        assert_eq!(TerminalEvent::Key(key.clone()), TerminalEvent::Key(key));
+        assert_eq!(
+            TerminalEvent::Key(KeyEvent {
+                code: KeyCode::F(12),
+                modifiers: Modifiers::default(),
+            }),
+            TerminalEvent::Key(KeyEvent {
+                code: KeyCode::F(12),
+                modifiers: Modifiers::default(),
+            })
+        );
+        assert_ne!(KeyCode::F(1), KeyCode::F(12));
+        assert_ne!(KeyCode::Unknown, KeyCode::Esc);
+        assert_ne!(KeyCode::BackTab, KeyCode::Tab);
+        assert_eq!(
+            TerminalEvent::Resize {
+                width: 0,
+                height: 0
+            },
+            TerminalEvent::Resize {
+                width: 0,
+                height: 0
+            }
+        );
+        assert_ne!(
+            TerminalEvent::Paste("x".to_owned()),
+            TerminalEvent::Paste("y".to_owned())
+        );
+    }
+
+    #[test]
+    fn mouse_event_with_default_modifiers_and_zero_position() {
+        // There is no MouseEvent constructor/default; the neutral
+        // construction is Move at (0, 0) with empty modifiers.
+        let event = MouseEvent {
+            kind: MouseEventKind::Move,
+            column: 0,
+            row: 0,
+            modifiers: Modifiers::default(),
+        };
+        assert_eq!(event.kind, MouseEventKind::Move);
+        assert_eq!((event.column, event.row), (0, 0));
+        assert!(event.modifiers.is_empty());
+        // MouseEvent is Copy: a copy compares equal field-for-field.
+        let copied = event;
+        assert_eq!(copied, event);
+    }
+
+    #[test]
+    fn terminal_default_next_event_timeout_delegates_to_next_event() {
+        struct StubTerminal {
+            fail: bool,
+            calls: usize,
+        }
+
+        impl Terminal for StubTerminal {
+            fn start(&mut self) -> Result<(), TerminalError> {
+                Ok(())
+            }
+
+            fn stop(&mut self) -> Result<(), TerminalError> {
+                Ok(())
+            }
+
+            fn size(&self) -> Result<(u16, u16), TerminalError> {
+                Ok((80, 24))
+            }
+
+            fn next_event(&mut self) -> Result<TerminalEvent, TerminalError> {
+                self.calls += 1;
+                if self.fail {
+                    return Err(TerminalError::Failed("boom".to_owned()));
+                }
+                Ok(TerminalEvent::Key(KeyEvent {
+                    code: KeyCode::Enter,
+                    modifiers: Modifiers::default(),
+                }))
+            }
+        }
+
+        // Even a zero timeout is ignored by the default impl: it
+        // delegates to the blocking `next_event`.
+        let mut stub = StubTerminal {
+            fail: false,
+            calls: 0,
+        };
+        assert_eq!(
+            stub.next_event_timeout(std::time::Duration::ZERO),
+            Ok(Some(TerminalEvent::Key(KeyEvent {
+                code: KeyCode::Enter,
+                modifiers: Modifiers::default(),
+            })))
+        );
+        assert_eq!(stub.calls, 1);
+
+        // Errors from `next_event` propagate unchanged.
+        let mut failing = StubTerminal {
+            fail: true,
+            calls: 0,
+        };
+        match failing.next_event_timeout(std::time::Duration::from_millis(1)) {
+            Err(TerminalError::Failed(message)) => assert_eq!(message, "boom"),
+            other => panic!("expected typed failure, got {other:?}"),
+        }
+        assert_eq!(failing.calls, 1);
+    }
 }
