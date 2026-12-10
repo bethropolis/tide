@@ -78,13 +78,54 @@ pub fn prev_grapheme_boundary(text: &str, byte: usize) -> usize {
     prev
 }
 
+/// Index of the grapheme containing `byte`.
+///
+/// `byte` is clamped and snapped down to a char boundary first, so a
+/// byte inside a grapheme (or past the end) yields the last grapheme
+/// that starts at or before it. Empty text has no grapheme at any
+/// byte; the index is then `0` by convention (the only valid cursor
+/// index for empty text).
+#[must_use]
+pub fn grapheme_at_byte(text: &str, byte: usize) -> usize {
+    let graphemes = grapheme_count(text);
+    if graphemes == 0 {
+        return 0;
+    }
+    byte_to_grapheme(text, byte).min(graphemes - 1)
+}
+
+/// Half-open byte range covering graphemes `[start, end)`.
+///
+/// Both indexes clamp through [`grapheme_to_byte`] (past-the-end maps
+/// to `text.len()`); an inverted selection yields an empty range at
+/// the clamped start rather than panicking.
+#[must_use]
+pub fn byte_range_of_graphemes(text: &str, start: usize, end: usize) -> (usize, usize) {
+    let start_byte = grapheme_to_byte(text, start);
+    let end_byte = grapheme_to_byte(text, end.max(start));
+    (start_byte, end_byte.max(start_byte))
+}
+
+/// Display width of one grapheme cluster in terminal cells.
+///
+/// The cluster's width is the maximum width of its scalars: combining
+/// marks and ZWJ sequences add no width beyond their base character,
+/// so a family emoji measures as one wide grapheme (2 cells), not as
+/// the sum of its members.
+#[must_use]
+pub fn grapheme_display_width(grapheme: &str) -> usize {
+    grapheme.chars().map(char_display_width).max().unwrap_or(0)
+}
+
 /// Display width of `text` in terminal cells.
 ///
-/// Control characters (other than tab, which callers expand themselves)
-/// measure as zero width.
+/// Width is summed per grapheme cluster (see
+/// [`grapheme_display_width`]). Control characters (other than tab,
+/// which callers expand themselves) measure as zero width, as does
+/// tab itself here.
 #[must_use]
 pub fn display_width(text: &str) -> usize {
-    text.chars().map(char_display_width).sum()
+    text.graphemes(true).map(grapheme_display_width).sum()
 }
 
 /// Display width of a single character in terminal cells.
@@ -115,6 +156,34 @@ pub fn byte_to_display_col(line: &str, byte: usize, tab_width: usize) -> usize {
         }
     }
     col
+}
+
+/// Byte offset of the grapheme at display column `col` (terminal
+/// cells) within a single line of text.
+///
+/// Inverse of [`byte_to_display_col`]: walks graphemes accumulating
+/// [`grapheme_display_width`] (tab counts as a flat `tab_width` cells,
+/// matching `byte_to_display_col`, not tab-stop arithmetic) and
+/// returns the byte offset where the grapheme that reaches or passes
+/// `col` starts. A column at or past the end of the line maps to
+/// `line.len()`. Zero-width graphemes at the target column are
+/// skipped over together with their base grapheme because width is
+/// accumulated per cluster.
+#[must_use]
+pub fn display_col_to_byte(line: &str, col: usize, tab_width: usize) -> usize {
+    let mut current = 0_usize;
+    for (byte, cluster) in line.grapheme_indices(true) {
+        if current >= col {
+            return byte;
+        }
+        let width = if cluster == "\t" {
+            tab_width
+        } else {
+            grapheme_display_width(cluster)
+        };
+        current += width;
+    }
+    line.len()
 }
 
 /// Snaps `byte` down to the nearest UTF-8 char boundary of `text`.
@@ -187,5 +256,62 @@ mod tests {
         assert_eq!(byte_to_grapheme(s, 1), 0);
         assert_eq!(byte_to_grapheme(s, 2), 1);
         assert_eq!(byte_to_display_col(s, 1, 4), 0);
+    }
+
+    #[test]
+    fn grapheme_at_byte_and_byte_range() {
+        let s = "e\u{301}x€"; // graphemes: [0..3, 3..4, 4..7]
+        assert_eq!(grapheme_at_byte(s, 0), 0);
+        assert_eq!(grapheme_at_byte(s, 2), 0, "mid-grapheme byte");
+        assert_eq!(grapheme_at_byte(s, 3), 1);
+        assert_eq!(grapheme_at_byte(s, 6), 2);
+        assert_eq!(grapheme_at_byte(s, 99), 2, "past end clamps to last");
+        assert_eq!(grapheme_at_byte("", 5), 0);
+        assert_eq!(byte_range_of_graphemes(s, 0, 2), (0, 4));
+        assert_eq!(byte_range_of_graphemes(s, 1, 99), (3, 7));
+        assert_eq!(
+            byte_range_of_graphemes(s, 2, 1),
+            (4, 4),
+            "inverted is empty"
+        );
+    }
+
+    #[test]
+    fn grapheme_width_is_cluster_width() {
+        assert_eq!(grapheme_display_width("e\u{301}"), 1);
+        assert_eq!(grapheme_display_width(""), 0);
+        assert_eq!(display_width("e\u{301}x"), 2);
+        // Not asserted here: ZWJ family emoji width depends on the
+        // scalar widths reported by unicode-width; cluster counting
+        // (1 grapheme) is covered by emoji_zwnj_sequence.
+        assert_eq!(grapheme_count("👨‍👩‍👧"), 1);
+    }
+
+    #[test]
+    fn display_col_round_trips_with_byte_col() {
+        let s = "a\tb你c"; // a(1) tab(4) b(1) 你(2) c(1) by byte_to_display_col rules
+        for byte in [0_usize, 1, 2, 3, 6, 7] {
+            let col = byte_to_display_col(s, byte, 4);
+            assert_eq!(
+                display_col_to_byte(s, col, 4),
+                byte,
+                "byte {byte} -> col {col} -> byte"
+            );
+        }
+        assert_eq!(display_col_to_byte(s, 999, 4), s.len());
+        assert_eq!(display_col_to_byte("", 3, 4), 0);
+        // Combining cluster: col 1 lands after the whole cluster.
+        assert_eq!(display_col_to_byte("e\u{301}x", 1, 4), 3);
+    }
+
+    #[test]
+    fn next_prev_boundary_at_cluster_edges() {
+        let s = "é!";
+        assert_eq!(next_grapheme_boundary(s, 2), 3);
+        assert_eq!(next_grapheme_boundary(s, 1), 2);
+        assert_eq!(prev_grapheme_boundary(s, 2), 0);
+        assert_eq!(prev_grapheme_boundary(s, 3), 2);
+        assert_eq!(next_grapheme_boundary("", 0), 0);
+        assert_eq!(prev_grapheme_boundary("", 9), 0);
     }
 }

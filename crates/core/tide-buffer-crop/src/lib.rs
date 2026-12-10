@@ -44,6 +44,61 @@ impl CropBuffer {
     fn check_point(&self, at: usize) -> Result<(), BufferError> {
         self.check(SourceRange::point(at))
     }
+
+    /// Number of lines, as counted by the rope (a trailing newline
+    /// does not start an extra line; an empty buffer has zero lines).
+    #[must_use]
+    pub fn line_len(&self) -> usize {
+        self.rope.line_len()
+    }
+
+    /// Zero-based line index containing byte offset `byte`.
+    ///
+    /// Returns `None` instead of panicking (as the rope would) when
+    /// `byte` is past the end or not a char boundary.
+    #[must_use]
+    pub fn line_of_byte(&self, byte: usize) -> Option<usize> {
+        self.check_point(byte).ok()?;
+        Some(self.rope.line_of_byte(byte))
+    }
+
+    /// Byte offset where line `line` starts.
+    ///
+    /// `line == line_len()` maps to the buffer length (the position
+    /// after the last line, mirroring the rope); larger indexes
+    /// return `None` instead of panicking.
+    #[must_use]
+    pub fn byte_of_line(&self, line: usize) -> Option<usize> {
+        if line > self.rope.line_len() {
+            return None;
+        }
+        Some(self.rope.byte_of_line(line))
+    }
+
+    /// Byte range of line `line`, including its trailing line break
+    /// (`\n` or `\r\n`) when present.
+    ///
+    /// `line == line_len()` yields the empty range at the buffer
+    /// end; larger indexes return `None`.
+    #[must_use]
+    pub fn line_range(&self, line: usize) -> Option<SourceRange> {
+        let start = self.byte_of_line(line)?;
+        let end = match self.byte_of_line(line + 1) {
+            Some(next) => next,
+            None => self.byte_len(),
+        };
+        Some(SourceRange { start, end })
+    }
+
+    /// Text of line `line` including any trailing line break.
+    ///
+    /// Returns `None` for an out-of-range line (see
+    /// [`line_range`](Self::line_range)).
+    #[must_use]
+    pub fn line_text(&self, line: usize) -> Option<String> {
+        let range = self.line_range(line)?;
+        self.slice(range).ok()
+    }
 }
 
 impl Default for CropBuffer {
@@ -165,5 +220,53 @@ mod tests {
         assert!(buf.insert(99, "x").is_err());
         assert_eq!(buf.revision(), Revision::INITIAL);
         assert_eq!(buf.text(), "abc");
+    }
+
+    #[test]
+    fn line_helpers_validate_instead_of_panicking() {
+        let buf = CropBuffer::from_text("foo\nbär\r\nbaz");
+        assert_eq!(buf.line_len(), 3);
+        assert_eq!(buf.line_of_byte(0), Some(0));
+        assert_eq!(
+            buf.line_of_byte(3),
+            Some(0),
+            "byte of '\\n' is still line 0"
+        );
+        assert_eq!(buf.line_of_byte(4), Some(1));
+        assert_eq!(buf.line_of_byte(buf.byte_len()), Some(2));
+        assert_eq!(buf.line_of_byte(buf.byte_len() + 1), None);
+        // Byte 6 is inside 'ä' (2 bytes at 5..7): not a char boundary.
+        assert_eq!(buf.line_of_byte(6), None);
+
+        assert_eq!(buf.byte_of_line(0), Some(0));
+        assert_eq!(buf.byte_of_line(1), Some(4));
+        assert_eq!(buf.byte_of_line(2), Some(10));
+        assert_eq!(buf.byte_of_line(3), Some(buf.byte_len()));
+        assert_eq!(buf.byte_of_line(4), None);
+
+        assert_eq!(buf.line_range(1), Some(utf8_range(4, 10)));
+        assert_eq!(buf.line_text(0).as_deref(), Some("foo\n"));
+        assert_eq!(buf.line_text(1).as_deref(), Some("bär\r\n"));
+        assert_eq!(buf.line_text(2).as_deref(), Some("baz"));
+        assert_eq!(buf.line_text(99), None);
+    }
+
+    #[test]
+    fn trailing_newline_line_range() {
+        let buf = CropBuffer::from_text("a\nb\n");
+        assert_eq!(buf.line_len(), 2);
+        assert_eq!(buf.line_text(1).as_deref(), Some("b\n"));
+        assert_eq!(buf.line_range(2), Some(utf8_range(4, 4)));
+        assert_eq!(buf.line_range(3), None);
+    }
+
+    #[test]
+    fn trait_defaults() {
+        use tide_buffer_api::TextBuffer as _;
+        let buf = CropBuffer::from_text("héllo");
+        assert!(!buf.is_empty());
+        assert_eq!(buf.full_range(), utf8_range(0, buf.byte_len()));
+        assert_eq!(buf.text_via_slice().expect("slice"), "héllo");
+        assert!(CropBuffer::new().is_empty());
     }
 }

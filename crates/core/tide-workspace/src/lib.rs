@@ -9,6 +9,13 @@
 
 use std::path::{Path, PathBuf};
 
+/// A serialisation-ready snapshot of a [`Workspace`]'s roots.
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct WorkspaceSnapshot {
+    /// Roots in insertion order.
+    pub roots: Vec<PathBuf>,
+}
+
 /// A multi-root workspace: an ordered set of root paths.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Workspace {
@@ -87,6 +94,75 @@ impl Workspace {
     pub fn clear(&mut self) {
         self.roots.clear();
     }
+
+    /// Index of `path` in insertion order, if it is a root.
+    #[must_use]
+    pub fn index_of(&self, path: &Path) -> Option<usize> {
+        self.roots.iter().position(|root| root == path)
+    }
+
+    /// Moves an existing root to the front (making it primary), or
+    /// inserts a new root at the front. Returns `true` if the root
+    /// was newly added.
+    pub fn move_to_front(&mut self, path: impl Into<PathBuf>) -> bool {
+        let path = path.into();
+        match self.index_of(&path) {
+            Some(0) => false,
+            Some(index) => {
+                let root = self.roots.remove(index);
+                self.roots.insert(0, root);
+                false
+            }
+            None => {
+                self.roots.insert(0, path);
+                true
+            }
+        }
+    }
+
+    /// The longest root that lexically contains `path` (component-wise
+    /// prefix match via [`Path::starts_with`]), if any.
+    ///
+    /// With nested roots (`/a` and `/a/b`), a path under `/a/b`
+    /// resolves to `/a/b`. No filesystem access: symlinks and `..`
+    /// segments are not resolved.
+    #[must_use]
+    pub fn root_for_path(&self, path: &Path) -> Option<&Path> {
+        self.roots
+            .iter()
+            .filter(|root| path.starts_with(root))
+            .max_by_key(|root| root.components().count())
+            .map(PathBuf::as_path)
+    }
+
+    /// Whether `path` lies under (or equals) any root.
+    #[must_use]
+    pub fn contains_path(&self, path: &Path) -> bool {
+        self.root_for_path(path).is_some()
+    }
+
+    /// `path` relative to its longest matching root, if it lies
+    /// under one. An empty result means `path` is the root itself.
+    #[must_use]
+    pub fn relative_to_root(&self, path: &Path) -> Option<PathBuf> {
+        let root = self.root_for_path(path)?;
+        path.strip_prefix(root).ok().map(Path::to_path_buf)
+    }
+
+    /// Captures a serialisation-ready snapshot of this workspace.
+    #[must_use]
+    pub fn snapshot(&self) -> WorkspaceSnapshot {
+        WorkspaceSnapshot {
+            roots: self.roots.clone(),
+        }
+    }
+
+    /// Rebuilds a workspace from `snapshot`, de-duplicated in
+    /// first-seen order (see [`with_roots`](Self::with_roots)).
+    #[must_use]
+    pub fn restore(snapshot: WorkspaceSnapshot) -> Self {
+        Self::with_roots(snapshot.roots)
+    }
 }
 
 impl FromIterator<PathBuf> for Workspace {
@@ -164,5 +240,83 @@ mod tests {
         let mut ws = Workspace::with_roots(["/a"]);
         ws.extend([PathBuf::from("/a"), PathBuf::from("/b")]);
         assert_eq!(ws.len(), 2);
+    }
+
+    #[test]
+    fn root_for_path_picks_longest_prefix() {
+        let ws = Workspace::with_roots(["/work", "/work/nested", "/other"]);
+        assert_eq!(
+            ws.root_for_path(Path::new("/work/nested/src/main.rs")),
+            Some(Path::new("/work/nested"))
+        );
+        assert_eq!(
+            ws.root_for_path(Path::new("/work/README.md")),
+            Some(Path::new("/work"))
+        );
+        assert_eq!(
+            ws.root_for_path(Path::new("/work")),
+            Some(Path::new("/work"))
+        );
+        assert_eq!(
+            ws.root_for_path(Path::new("/work2/file")),
+            None,
+            "prefix matching is component-wise, not string-wise"
+        );
+        assert!(ws.contains_path(Path::new("/other/x.md")));
+        assert!(!ws.contains_path(Path::new("/elsewhere/x.md")));
+    }
+
+    #[test]
+    fn relative_to_root() {
+        let ws = Workspace::with_roots(["/work", "/work/nested"]);
+        assert_eq!(
+            ws.relative_to_root(Path::new("/work/nested/a/b.md")),
+            Some(PathBuf::from("a/b.md"))
+        );
+        assert_eq!(
+            ws.relative_to_root(Path::new("/work/top.md")),
+            Some(PathBuf::from("top.md"))
+        );
+        assert_eq!(
+            ws.relative_to_root(Path::new("/work")),
+            Some(PathBuf::new()),
+            "the root itself relativises to an empty path"
+        );
+        assert_eq!(ws.relative_to_root(Path::new("/nope/x")), None);
+    }
+
+    #[test]
+    fn move_to_front_and_index() {
+        let mut ws = Workspace::with_roots(["/a", "/b", "/c"]);
+        assert_eq!(ws.index_of(Path::new("/b")), Some(1));
+        assert!(!ws.move_to_front("/b"), "existing root is not newly added");
+        assert_eq!(ws.primary_root(), Some(Path::new("/b")));
+        assert_eq!(ws.index_of(Path::new("/a")), Some(1));
+        assert!(!ws.move_to_front("/b"), "already primary");
+        assert!(ws.move_to_front("/new"), "new root inserted at front");
+        assert_eq!(ws.roots()[0], PathBuf::from("/new"));
+        assert_eq!(ws.len(), 4);
+        assert_eq!(ws.index_of(Path::new("/missing")), None);
+    }
+
+    #[test]
+    fn snapshot_restore_dedupes() {
+        let ws = Workspace::with_roots(["/a", "/b"]);
+        let snapshot = ws.snapshot();
+        assert_eq!(snapshot.roots, ws.roots());
+        assert_eq!(Workspace::restore(snapshot), ws);
+
+        let restored = Workspace::restore(WorkspaceSnapshot {
+            roots: vec![
+                PathBuf::from("/x"),
+                PathBuf::from("/x"),
+                PathBuf::from("/y/"),
+            ],
+        });
+        assert_eq!(
+            restored.roots(),
+            [PathBuf::from("/x"), PathBuf::from("/y")].as_slice(),
+            "trailing-slash duplicate collapses via Path equality"
+        );
     }
 }

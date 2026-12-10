@@ -48,6 +48,34 @@ pub struct EditOutcome {
     pub inserted_len: usize,
 }
 
+impl EditOutcome {
+    /// The range the inserted text now occupies (post-edit coordinates):
+    /// `[range.start, range.start + inserted_len)`.
+    ///
+    /// This is the range an undo must replace with [`Self::deleted`].
+    #[must_use]
+    pub fn inserted_range(&self) -> SourceRange {
+        SourceRange {
+            start: self.range.start,
+            end: self.range.start + self.inserted_len,
+        }
+    }
+
+    /// Whether the edit changed nothing (no bytes removed or inserted).
+    #[must_use]
+    pub fn is_noop(&self) -> bool {
+        self.deleted.is_empty() && self.inserted_len == 0
+    }
+
+    /// Net change in buffer length caused by the edit, in bytes
+    /// (negative when more was deleted than inserted).
+    #[must_use]
+    pub fn len_delta(&self) -> isize {
+        isize::try_from(self.inserted_len).unwrap_or(isize::MAX)
+            - isize::try_from(self.deleted.len()).unwrap_or(isize::MAX)
+    }
+}
+
 /// Validates `range` against a buffer snapshot of `len` bytes whose char
 /// boundaries are given by `is_boundary` (usually `str::is_char_boundary`).
 ///
@@ -75,6 +103,16 @@ pub fn validate_range(
     Ok(())
 }
 
+/// Validates a single insertion point `at` against a buffer snapshot:
+/// the point form of [`validate_range`].
+pub fn validate_point(
+    len: usize,
+    is_boundary: impl Fn(usize) -> bool,
+    at: usize,
+) -> Result<(), BufferError> {
+    validate_range(len, is_boundary, SourceRange::point(at))
+}
+
 /// The Tide-owned text buffer contract.
 pub trait TextBuffer: Send {
     /// Current buffer revision; increments on every successful edit.
@@ -97,6 +135,28 @@ pub trait TextBuffer: Send {
 
     /// Replaces the text in `range` with `text` as a single edit.
     fn replace(&mut self, range: SourceRange, text: &str) -> Result<EditOutcome, BufferError>;
+
+    /// Whether the buffer holds no bytes.
+    #[must_use]
+    fn is_empty(&self) -> bool {
+        self.byte_len() == 0
+    }
+
+    /// The range covering the whole buffer, `[0, byte_len)`.
+    #[must_use]
+    fn full_range(&self) -> SourceRange {
+        SourceRange {
+            start: 0,
+            end: self.byte_len(),
+        }
+    }
+
+    /// Reads the whole buffer through [`slice`](Self::slice) over
+    /// [`full_range`](Self::full_range); equivalent to
+    /// [`text`](Self::text) but exercises range validation.
+    fn text_via_slice(&self) -> Result<String, BufferError> {
+        self.slice(self.full_range())
+    }
 }
 
 #[cfg(test)]
@@ -120,5 +180,51 @@ mod tests {
             ok(SourceRange { start: 3, end: 1 }),
             Err(BufferError::InvalidRange { .. })
         ));
+    }
+
+    #[test]
+    fn validate_point_checks() {
+        let s = "é!";
+        let ok = |at: usize| validate_point(s.len(), |i| s.is_char_boundary(i), at);
+        assert!(ok(0).is_ok());
+        assert!(ok(3).is_ok(), "EOF is a valid insertion point");
+        assert!(matches!(
+            ok(1),
+            Err(BufferError::NotCharBoundary { index: 1 })
+        ));
+        assert!(matches!(
+            ok(9),
+            Err(BufferError::OutOfBounds { index: 9, len: 3 })
+        ));
+    }
+
+    #[test]
+    fn edit_outcome_helpers() {
+        let grown = EditOutcome {
+            revision: Revision(1),
+            range: SourceRange { start: 2, end: 5 },
+            deleted: "abc".to_owned(),
+            inserted_len: 4,
+        };
+        assert_eq!(grown.inserted_range(), SourceRange { start: 2, end: 6 });
+        assert!(!grown.is_noop());
+        assert_eq!(grown.len_delta(), 1);
+
+        let shrunk = EditOutcome {
+            revision: Revision(2),
+            range: SourceRange { start: 0, end: 3 },
+            deleted: "xyz".to_owned(),
+            inserted_len: 1,
+        };
+        assert_eq!(shrunk.len_delta(), -2);
+
+        let noop = EditOutcome {
+            revision: Revision(3),
+            range: SourceRange::point(0),
+            deleted: String::new(),
+            inserted_len: 0,
+        };
+        assert!(noop.is_noop());
+        assert_eq!(noop.inserted_range(), SourceRange::point(0));
     }
 }

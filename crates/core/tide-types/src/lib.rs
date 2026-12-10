@@ -16,9 +16,38 @@ impl Revision {
     pub const INITIAL: Self = Self(0);
 
     /// Returns the next revision after this one.
+    ///
+    /// Saturates at `u64::MAX` instead of overflowing, so a buffer can
+    /// never wrap back to a previously-seen revision.
     #[must_use]
     pub fn next(self) -> Self {
-        Self(self.0 + 1)
+        self.saturating_next()
+    }
+
+    /// The revision after this one, or `None` at `u64::MAX`.
+    #[must_use]
+    pub fn checked_next(self) -> Option<Self> {
+        self.0.checked_add(1).map(Self)
+    }
+
+    /// The revision after this one, saturating at `u64::MAX`.
+    #[must_use]
+    pub fn saturating_next(self) -> Self {
+        Self(self.0.saturating_add(1))
+    }
+
+    /// Whether this revision was computed from strictly newer content.
+    #[must_use]
+    pub fn is_after(self, other: Self) -> bool {
+        self > other
+    }
+
+    /// Number of edits between this revision and `other` (`other` first).
+    ///
+    /// Returns `None` if `other` is after this revision.
+    #[must_use]
+    pub fn distance_from(self, other: Self) -> Option<u64> {
+        self.0.checked_sub(other.0)
     }
 }
 
@@ -28,6 +57,108 @@ impl Revision {
 /// source revision) so results can be matched to the work that produced them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct RequestId(pub u64);
+
+impl RequestId {
+    /// The first request id.
+    pub const INITIAL: Self = Self(0);
+
+    /// Returns the next request id, saturating at `u64::MAX`.
+    #[must_use]
+    pub fn next(self) -> Self {
+        Self(self.0.saturating_add(1))
+    }
+}
+
+/// A UTF-8 byte offset into a buffer.
+///
+/// Distinct from [`GraphemeIndex`] and [`CellColumn`] so the three
+/// coordinate systems (bytes, graphemes, terminal cells) cannot be
+/// conflated at compile time. Convert explicitly via the owning crate's
+/// helpers (`tide-text`), never by reinterpreting the value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct ByteOffset(pub usize);
+
+impl ByteOffset {
+    /// The offset at the start of a buffer.
+    pub const ZERO: Self = Self(0);
+
+    /// The raw byte offset.
+    #[must_use]
+    pub fn get(self) -> usize {
+        self.0
+    }
+}
+
+impl From<usize> for ByteOffset {
+    fn from(value: usize) -> Self {
+        Self(value)
+    }
+}
+
+impl From<ByteOffset> for usize {
+    fn from(value: ByteOffset) -> usize {
+        value.0
+    }
+}
+
+/// A grapheme-cluster index: a logical cursor position.
+///
+/// A grapheme may span several bytes and zero, one, or two terminal
+/// cells; this index says nothing about either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct GraphemeIndex(pub usize);
+
+impl GraphemeIndex {
+    /// The index of the first grapheme.
+    pub const ZERO: Self = Self(0);
+
+    /// The raw grapheme index.
+    #[must_use]
+    pub fn get(self) -> usize {
+        self.0
+    }
+}
+
+impl From<usize> for GraphemeIndex {
+    fn from(value: usize) -> Self {
+        Self(value)
+    }
+}
+
+impl From<GraphemeIndex> for usize {
+    fn from(value: GraphemeIndex) -> usize {
+        value.0
+    }
+}
+
+/// A terminal-cell column: a screen position.
+///
+/// Rendering only; never a source or cursor coordinate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct CellColumn(pub usize);
+
+impl CellColumn {
+    /// The leftmost terminal cell.
+    pub const ZERO: Self = Self(0);
+
+    /// The raw cell column.
+    #[must_use]
+    pub fn get(self) -> usize {
+        self.0
+    }
+}
+
+impl From<usize> for CellColumn {
+    fn from(value: usize) -> Self {
+        Self(value)
+    }
+}
+
+impl From<CellColumn> for usize {
+    fn from(value: CellColumn) -> usize {
+        value.0
+    }
+}
 
 /// A half-open range of UTF-8 byte offsets into a buffer: `[start, end)`.
 ///
@@ -80,6 +211,58 @@ impl SourceRange {
     pub fn contains(&self, byte: usize) -> bool {
         byte >= self.start && byte <= self.end
     }
+
+    /// Whether this range covers bytes that also lie in `other`
+    /// (half-open semantics; an empty range overlaps nothing).
+    #[must_use]
+    pub fn overlaps(&self, other: Self) -> bool {
+        !self.is_empty() && !other.is_empty() && self.start < other.end && other.start < self.end
+    }
+
+    /// Whether this range lies entirely before `other` (no shared bytes).
+    ///
+    /// Ranges that merely touch (`self.end == other.start`) count as
+    /// before, matching half-open `[start, end)` semantics.
+    #[must_use]
+    pub fn is_before(&self, other: Self) -> bool {
+        self.end <= other.start
+    }
+
+    /// Whether every byte of `other` (including a cursor at its end)
+    /// lies within this range.
+    #[must_use]
+    pub fn contains_range(&self, other: Self) -> bool {
+        other.start >= self.start && other.end <= self.end
+    }
+
+    /// The intersection of the two ranges, or `None` if they do not
+    /// overlap in any byte.
+    #[must_use]
+    pub fn intersection(&self, other: Self) -> Option<Self> {
+        let start = self.start.max(other.start);
+        let end = self.end.min(other.end);
+        Self::try_new(start, end).filter(|range| !range.is_empty())
+    }
+
+    /// This range clamped to a buffer of `len` bytes.
+    ///
+    /// An inverted range clamps to an empty range at the clamped start,
+    /// so the result always satisfies `start <= end <= len`.
+    #[must_use]
+    pub fn clamped_to_len(&self, len: usize) -> Self {
+        let start = self.start.min(len);
+        let end = self.end.min(len).max(start);
+        Self { start, end }
+    }
+
+    /// The smallest range covering both ranges.
+    #[must_use]
+    pub fn union(&self, other: Self) -> Self {
+        Self {
+            start: self.start.min(other.start),
+            end: self.end.max(other.end),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -102,5 +285,71 @@ mod tests {
         assert!(!r.contains(8));
         assert!(SourceRange::try_new(7, 3).is_none());
         assert!(SourceRange::point(5).is_empty());
+    }
+
+    #[test]
+    fn revision_saturates_and_measures_distance() {
+        assert_eq!(Revision(u64::MAX).next(), Revision(u64::MAX));
+        assert_eq!(Revision(u64::MAX).checked_next(), None);
+        assert_eq!(Revision(9).distance_from(Revision(4)), Some(5));
+        assert_eq!(Revision(4).distance_from(Revision(9)), None);
+        assert!(Revision(9).is_after(Revision(4)));
+        assert_eq!(RequestId::INITIAL.next(), RequestId(1));
+        assert_eq!(
+            RequestId(u64::MAX).next(),
+            RequestId(u64::MAX),
+            "request ids saturate rather than wrap onto a live id"
+        );
+    }
+
+    #[test]
+    fn range_algebra() {
+        let a = SourceRange::try_new(2, 6).expect("valid");
+        let b = SourceRange::try_new(5, 9).expect("valid");
+        let c = SourceRange::try_new(6, 9).expect("valid");
+        assert!(a.overlaps(b));
+        assert!(!a.overlaps(c), "touching ranges share no byte");
+        assert!(
+            !a.overlaps(SourceRange::point(4)),
+            "empty ranges overlap nothing"
+        );
+        assert!(a.is_before(c));
+        assert!(!b.is_before(a));
+        assert!(
+            SourceRange::try_new(0, 10)
+                .expect("valid")
+                .contains_range(a)
+        );
+        assert_eq!(a.intersection(b), SourceRange::try_new(5, 6));
+        assert_eq!(a.intersection(c), None);
+        assert_eq!(a.union(b), SourceRange::try_new(2, 9).expect("valid"));
+        assert_eq!(
+            SourceRange::try_new(8, 99)
+                .expect("valid")
+                .clamped_to_len(10),
+            SourceRange::try_new(8, 10).expect("valid")
+        );
+        assert_eq!(
+            SourceRange::try_new(99, 100)
+                .expect("valid")
+                .clamped_to_len(10),
+            SourceRange::point(10)
+        );
+    }
+
+    #[test]
+    fn coordinate_newtypes_are_distinct_values() {
+        let byte: ByteOffset = 12_usize.into();
+        let grapheme: GraphemeIndex = 3_usize.into();
+        let cell: CellColumn = 7_usize.into();
+        assert_eq!(byte.get(), 12);
+        assert_eq!(grapheme.get(), 3);
+        assert_eq!(cell.get(), 7);
+        assert_eq!(usize::from(byte), 12);
+        assert_eq!(ByteOffset::ZERO, ByteOffset(0));
+        // Ordering is within each coordinate system only.
+        assert!(ByteOffset(2) < ByteOffset(10));
+        assert!(GraphemeIndex(0) < GraphemeIndex(1));
+        assert!(CellColumn(0) < CellColumn(2));
     }
 }
