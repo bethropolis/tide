@@ -8,7 +8,7 @@ Tide intends runtime-independent plugin contracts (identity, manifests, permissi
 
 ## Decision
 
-Define and test the contracts first, defer the runtime. `tide-plugin-api` defines types only: `PluginId`/`PluginVersion`/`PluginIdentity`, `PluginManifest` (requested capabilities), the 8-variant `Capability` vocabulary, `CommandContribution`/`KeymapContribution`/`EventKind`/`EventSubscription`, and `PluginContributions`. `tide-plugin-host` enforces requested ∧ granted against a host-owned grant table (deny-all by default) and keeps an in-process registry (`register`/`unregister`, `dispatch_command` re-checking capabilities at dispatch, `subscribers`). There is no plugin execution, loading, discovery, or I/O, and no Lua/Luau/WASM (or other) runtime is selected; `tide-bootstrap::plugin_host()` constructs a deny-all host that nothing in the app calls. See [`plugin-contract.md`](../plugin-contract.md) for the full contract.
+Define and test the contracts first, defer the runtime. `tide-plugin-api` defines types only: `PluginId`/`PluginVersion`/`PluginIdentity`, `PluginManifest` (requested capabilities), the 8-variant `Capability` vocabulary, `CommandContribution`/`KeymapContribution`/`EventKind`/`EventSubscription`, and `PluginContributions`. `tide-plugin-host` enforces requested ∧ granted against a host-owned grant table (deny-all by default) and keeps an in-process registry (`register`/`unregister`, `resolve_command` re-checking capabilities at resolution, `subscribers`). There is no plugin execution, loading, discovery, or I/O, and no Lua/Luau/WASM (or other) runtime is selected; nothing in the app constructs a host. See [`plugin-contract.md`](../plugin-contract.md) for the full contract.
 
 ## Consequences
 

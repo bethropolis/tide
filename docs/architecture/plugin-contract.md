@@ -12,7 +12,7 @@ host-side registry that resolves and capability-checks them. There is **no
 plugin execution, loading, discovery, or I/O** — no scripting runtime
 (Lua/Luau/WASM or another), no code runs when a plugin is registered or a
 command is dispatched, and no Rust-internal or Ratatui widget types appear
-in the API. `dispatch_command` returns the stored `CommandContribution`;
+in the API. `resolve_command` returns the stored `CommandContribution`;
 it does not invoke plugin code. Event names and key chords are contract
 strings: there is no event runtime and no host keymap layer yet.
 
@@ -69,8 +69,7 @@ granted `C` to `P`.
   unrequested capability is never granted silently. When neither holds,
   the denial reported is `CapabilityNotRequested` (checked first).
 - `PluginHost::new()`/`Default` is deny-all: no grants, so every plugin
-  starts denied. `tide-bootstrap::plugin_host()` returns such a host;
-  nothing in `tide-app` or `tide-cli` calls it.
+  starts denied. Nothing in `tide-app` or `tide-cli` constructs a host.
 - Grants are host-side only (`grant`, `grant_many`, `revoke`, `revoke_all`,
   `is_granted`, `granted_capabilities`); plugins cannot mutate the table.
   `authorize(manifest)` validates the manifest and requires every requested
@@ -122,15 +121,15 @@ whitespace-sensitive).
   stored on failure.
 - `unregister(plugin_id) -> bool` — removes the registration only; grants
   are untouched (`revoke_all` handles those). `is_registered`,
-  `registered_ids` (sorted), and `registered_plugin` query the registry.
-- `dispatch_command(plugin_id, command_id) -> &CommandContribution` —
+  `plugin_ids` (sorted), and `plugin` query the registry.
+- `resolve_command(plugin_id, command_id) -> &CommandContribution` —
   resolves the contributed command and **re-checks its required capability
-  at dispatch time** via `check_command`, so a grant revoked after
+  at resolution time** via `check_command`, so a grant revoked after
   registration takes effect immediately; capability-free commands still
-  dispatch. Errors: `PluginNotRegistered`, `CommandNotFound`, or a
+  resolve. Errors: `PluginNotRegistered`, `CommandNotFound`, or a
   capability denial. No plugin code runs.
 - `subscribers(event) -> Vec<PluginId>` (sorted by id) and
-  `check_event_subscription(plugin_id, event)` (`PluginNotRegistered` /
+  `ensure_subscribed(plugin_id, event)` (`PluginNotRegistered` /
   `EventNotSubscribed`). Event subscription checks are unaffected by
   grants.
 

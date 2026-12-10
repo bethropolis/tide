@@ -421,7 +421,7 @@ update it when wiring changes, and keep claims greppable in source.
 | Explorer sidebar (open by default at startup, `Ctrl+E` toggles, Left/Right/Enter collapse/expand/toggle) | `tide-app` (`with_explorer` + `with_explorer_open`) + `tide-explorer` `ExpansionState`; tree built in `tide-bootstrap::build_explorer_and_files` and rebuilt on watcher events |
 | Fuzzy palette (`Ctrl+P`, scrolling window) | `tide-app` (`PaletteState`, `ensure_palette_selection_visible`) + `tide-search-nucleo`; file list from the same startup walk |
 | Mouse click/drag/wheel | `tide-terminal-crossterm` (`EnableMouseCapture`, event mapping) → `tide-app::handle_mouse` |
-| System clipboard with internal-yank fallback | `tide-clipboard-arboard` via `tide-bootstrap::build_app_with_config` (`ArboardClipboard::probe` + `choose_clipboard`); `tide-app::{copy_or_cut, paste_source}` |
+| System clipboard with internal-yank fallback | `tide-clipboard-arboard` via `tide-bootstrap::build_app_with_config` (`ArboardClipboard::new()` as the probe + `choose_clipboard`, in-memory fallback); `tide-app::{copy_or_cut, paste_source}` |
 | Syntax highlighting (code blocks) | `tide-syntax-syntect` → `tide-layout::layout_with_syntax` in `App::refresh` |
 | Config load (`--config`, else XDG/`~/.config` path if present) | `tide-cli::resolve_config`; `editor.tab_width` reaches `LayoutOptions` |
 | Watch reload + list refresh (non-recursive parent dir, re-aimed on file change, bursts coalesced) | `tide-watch-notify` via `tide-bootstrap::watcher()`; loop in `tide-cli::run` rebuilds explorer/palette lists on any burst and reloads via `App::handle_external_change` on a current-file match (never clobbers a modified buffer) |
@@ -437,7 +437,7 @@ update it when wiring changes, and keep claims greppable in source.
 |---|---|
 | Workspace persistence (`tide-workspace`, `workspace.toml`, same path rules) | Ordered root model + atomic TOML store exist; the app has no multi-root concept and does not load or save it. |
 | Config overlay/merge (`ConfigOverlay::apply_to`, `load_merged_over`) | Implemented and tested in `tide-config-model`/`tide-config-toml`. The CLI loads one file over defaults; no layered startup merge. |
-| Plugins (`tide-plugin-api`, `tide-plugin-host`) | Manifest/contribution types and a capability grant-checking in-process registry (`register`, `dispatch_command`, `check_event_subscription`). **No plugin code is executed** — there is no runtime, loader, or I/O. `tide-bootstrap::plugin_host()` constructs a deny-all host; nothing in the app calls it. |
+| Plugins (`tide-plugin-api`, `tide-plugin-host`) | Manifest/contribution types and a capability grant-checking in-process registry (`register`, `resolve_command`, `ensure_subscribed`). **No plugin code is executed** — there is no runtime, loader, or I/O, and the app does not construct a host. |
 | `tide-vfs-std` beyond startup | Used by `tide-bootstrap` for the walker fallback listing; the app itself does not hold a `VirtualFileSystem`. |
 
 ### Rich metadata: model/parse level vs rendering level
