@@ -485,7 +485,7 @@ mod tests {
             Err(WatchError::NotWatching(missing.clone()))
         );
 
-        // A successfully watched path can be stop_watching'd exactly once.
+        // A successfully watched path can be unwatched exactly once.
         watcher.watch(dir.path(), false).expect("watch temp dir");
         assert_eq!(watcher.watched_paths(), vec![dir.path().to_path_buf()]);
         watcher.unwatch(dir.path()).expect("stop watching");
