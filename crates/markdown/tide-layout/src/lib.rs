@@ -13,7 +13,7 @@
 
 use std::hash::{Hash, Hasher};
 
-use tide_document::{Block, BlockKind, Document};
+use tide_document::{Block, BlockKind, Document, InlineKind, TableAlign};
 use tide_render_model::{Line, RenderModel, Span};
 use tide_syntax_api::{HighlightedSpan, SyntaxHighlighter};
 use tide_text::char_display_width;
@@ -87,11 +87,12 @@ pub fn layout_with_syntax(
 ) -> RenderModel {
     let width = opts.width.max(1);
     let mut model = RenderModel::new(document.revision, width);
+    let table_widths = table_column_widths(document);
     for (i, block) in document.blocks.iter().enumerate() {
         if i > 0 {
             model.lines.push(Line::new());
         }
-        let mut lines = block_lines(block, source, cursor, opts, highlighter);
+        let mut lines = block_lines(block, source, cursor, opts, highlighter, table_widths[i]);
         if let Some(selection) = opts.selection {
             for line in &mut lines {
                 apply_selection(line, selection);
@@ -175,6 +176,25 @@ impl LayoutCacheKey {
             block.source.end.hash(&mut document_hasher);
             format!("{:?}", block.kind).hash(&mut document_hasher);
             block.text.hash(&mut document_hasher);
+            // Layout also reads the rich metadata (inline spans drive
+            // link/footnote styles, task/table fields drive marker and
+            // padding styles, list_depth drives continuation indent), so
+            // the fingerprint must cover them or a same-text restyle
+            // would be served stale from the cache.
+            block.list_depth.hash(&mut document_hasher);
+            block.task.hash(&mut document_hasher);
+            block.table_cell.hash(&mut document_hasher);
+            block.footnote_label.hash(&mut document_hasher);
+            block.inlines.len().hash(&mut document_hasher);
+            for span in &block.inlines {
+                format!("{:?}", span.kind).hash(&mut document_hasher);
+                span.source.start.hash(&mut document_hasher);
+                span.source.end.hash(&mut document_hasher);
+                span.text.hash(&mut document_hasher);
+                span.destination.hash(&mut document_hasher);
+                span.title.hash(&mut document_hasher);
+                span.label.hash(&mut document_hasher);
+            }
             block.grapheme_sources.len().hash(&mut document_hasher);
             for range in &block.grapheme_sources {
                 range.start.hash(&mut document_hasher);
@@ -417,6 +437,7 @@ fn block_lines(
     cursor: Option<usize>,
     opts: LayoutOptions,
     highlighter: Option<&dyn SyntaxHighlighter>,
+    table_column_width: Option<usize>,
 ) -> Vec<Line> {
     let inside = cursor.is_some_and(|c| block.source.contains(c));
     match &block.kind {
@@ -450,8 +471,71 @@ fn block_lines(
         }
         BlockKind::HtmlBlock => source_lines(block, source, "source", opts.tab_width),
         _ if inside => source_lines(block, source, &style_name(&block.kind), opts.tab_width),
-        _ => rendered_lines(block, opts),
+        _ => rendered_lines(block, opts, table_column_width),
     }
+}
+
+/// Whether `block` participates in a table group (a table cell by kind or
+/// by carrying cell metadata).
+fn is_table_cell(block: &Block) -> bool {
+    matches!(block.kind, BlockKind::TableCell) || block.table_cell.is_some()
+}
+
+/// Display width of a block's rendered (whitespace-collapsed) text: words
+/// joined by single spaces, as [`rendered_lines`] emits them.
+fn rendered_text_width(block: &Block) -> usize {
+    let mut width = 0usize;
+    let mut in_word = false;
+    for grapheme in block.text.graphemes(true) {
+        if matches!(grapheme, " " | "\n" | "\r\n" | "\r" | "\t") {
+            in_word = false;
+            continue;
+        }
+        if !in_word {
+            if width > 0 {
+                width += 1; // the single joining space
+            }
+            in_word = true;
+        }
+        width += grapheme_width(grapheme);
+    }
+    width
+}
+
+/// Per-block table column widths, parallel to `document.blocks` (`None`
+/// for non-cells).
+///
+/// Consecutive table-cell blocks form one group; within a group each
+/// column's width is the maximum rendered display width over its cells.
+/// The existing block-per-cell line model is kept: each cell still gets
+/// its own visual line(s), padded to its column width in
+/// [`rendered_lines`].
+fn table_column_widths(document: &Document) -> Vec<Option<usize>> {
+    let mut widths: Vec<Option<usize>> = vec![None; document.blocks.len()];
+    let mut index = 0usize;
+    while index < document.blocks.len() {
+        if !is_table_cell(&document.blocks[index]) {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < document.blocks.len() && is_table_cell(&document.blocks[index]) {
+            index += 1;
+        }
+        // Group is blocks[start..index].
+        let mut by_column: std::collections::BTreeMap<usize, usize> =
+            std::collections::BTreeMap::new();
+        for block in &document.blocks[start..index] {
+            let column = block.table_cell.map_or(0, |info| info.column);
+            let entry = by_column.entry(column).or_insert(0);
+            *entry = (*entry).max(rendered_text_width(block));
+        }
+        for (i, block) in document.blocks[start..index].iter().enumerate() {
+            let column = block.table_cell.map_or(0, |info| info.column);
+            widths[start + i] = by_column.get(&column).copied();
+        }
+    }
+    widths
 }
 
 /// Style name for a block kind in rendered (syntax-hidden) mode.
@@ -716,9 +800,131 @@ struct Word {
     text: String,
     width: usize,
     sources: Vec<SourceRange>,
+    /// Render style per grapheme, parallel to `sources`.
+    styles: Vec<String>,
+    /// Style of the single joining space emitted before this word (the
+    /// style of the source whitespace grapheme preceding it), if any.
+    leading_space_style: Option<String>,
 }
 
-fn rendered_lines(block: &Block, opts: LayoutOptions) -> Vec<Line> {
+/// Task-marker style for `block`, if it is a task item whose text still
+/// carries the rendered `[x] ` / `[ ] ` marker.
+fn task_marker_style(block: &Block) -> Option<&'static str> {
+    if !(block.text.starts_with("[x]") || block.text.starts_with("[ ]")) {
+        return None;
+    }
+    match block.task {
+        Some(tide_document::TaskState::Checked) => Some("task_checked"),
+        Some(tide_document::TaskState::Unchecked) => Some("task_unchecked"),
+        None => None,
+    }
+}
+
+/// Whether grapheme `index` (text `grapheme`) of `block` is part of its
+/// leading task marker (`[x]` / `[ ]` plus a trailing space).
+fn is_task_marker_grapheme(
+    block: &Block,
+    index: usize,
+    grapheme: &str,
+    task_style: Option<&str>,
+) -> bool {
+    task_style.is_some()
+        && (index < 3 || (index == 3 && grapheme == " " && block.text.starts_with("[x] ")))
+        || (task_style.is_some() && index == 3 && grapheme == " " && block.text.starts_with("[ ] "))
+}
+
+/// Render style for one grapheme of a rendered block: task markers,
+/// footnote references and destined links/images override the block's
+/// body style; header table cells use `"table_header"`.
+fn grapheme_render_style(
+    block: &Block,
+    index: usize,
+    grapheme: &str,
+    source: Option<SourceRange>,
+    body_style: &str,
+    task_style: Option<&str>,
+) -> String {
+    if is_task_marker_grapheme(block, index, grapheme, task_style) {
+        return task_style
+            .expect("checked by is_task_marker_grapheme")
+            .to_owned();
+    }
+    if let Some(source) = source {
+        for span in &block.inlines {
+            if span.source.start <= source.start && source.end <= span.source.end {
+                match span.kind {
+                    InlineKind::FootnoteReference => return "footnote".to_owned(),
+                    InlineKind::Link | InlineKind::Image if span.destination.is_some() => {
+                        return "link".to_owned();
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if block.table_cell.is_some_and(|info| info.header) {
+        return "table_header".to_owned();
+    }
+    body_style.to_owned()
+}
+
+/// Padding applied to a rendered table-cell line to reach its column width.
+#[derive(Debug, Clone, Copy)]
+struct TablePad {
+    width: usize,
+    align: TableAlign,
+}
+
+/// Pads a single-line rendered table cell to its column width.
+///
+/// Synthetic padding spaces get zero-length sources at the cell's source
+/// start, following the prefix/synthetic-space convention elsewhere in
+/// layout. Multi-line (wrapped) cells and columns wider than the
+/// terminal keep their unpadded lines.
+fn pad_table_lines(
+    mut lines: Vec<Line>,
+    block: &Block,
+    pad: TablePad,
+    body_style: &str,
+    terminal_width: usize,
+) -> Vec<Line> {
+    if lines.len() != 1 || pad.width > terminal_width {
+        return lines;
+    }
+    let display_width: usize = lines[0].text().graphemes(true).map(grapheme_width).sum();
+    let Some(amount) = pad.width.checked_sub(display_width) else {
+        return lines;
+    };
+    if amount == 0 {
+        return lines;
+    }
+    let (left, right) = match pad.align {
+        TableAlign::Right => (amount, 0),
+        TableAlign::Center => (amount / 2, amount - amount / 2),
+        TableAlign::Left | TableAlign::None => (0, amount),
+    };
+    let line = &mut lines[0];
+    if right > 0 {
+        line.spans.push(point_span(
+            &" ".repeat(right),
+            body_style,
+            block.source.start,
+        ));
+    }
+    if left > 0 {
+        line.spans.insert(
+            0,
+            point_span(&" ".repeat(left), body_style, block.source.start),
+        );
+    }
+    lines
+}
+
+fn rendered_lines(
+    block: &Block,
+    opts: LayoutOptions,
+    table_column_width: Option<usize>,
+) -> Vec<Line> {
     let width = opts.width.max(1);
     let (prefix, style) = match &block.kind {
         BlockKind::Heading { level } => (
@@ -729,21 +935,56 @@ fn rendered_lines(block: &Block, opts: LayoutOptions) -> Vec<Line> {
         BlockKind::ListItem { prefix } => (prefix.clone(), "list_marker".to_owned()),
         kind => (String::new(), style_name(kind)),
     };
-    let body_style = if matches!(block.kind, BlockKind::ListItem { .. }) {
+    // Header table cells render with "table_header" (revealed source
+    // lines keep the plain "table" style via `style_name`).
+    let header_style;
+    let body_style = if block.table_cell.is_some_and(|info| info.header) {
+        header_style = "table_header".to_owned();
+        &header_style
+    } else if matches!(block.kind, BlockKind::ListItem { .. }) {
         "text"
     } else {
         &style
     };
+    let task_style = task_marker_style(block);
+    let table_pad = table_column_width.map(|width| TablePad {
+        width,
+        align: block.table_cell.map(|info| info.align).unwrap_or_default(),
+    });
     let prefix_width: usize = prefix.graphemes(true).map(grapheme_width).sum();
+    // Continuation-line indent: derived from `list_depth` (two cells per
+    // nesting level beyond the first, plus the marker width) rather than
+    // by measuring the prefix string's indentation. For pulldown-built
+    // prefixes (`"  ".repeat(depth-1)` + marker) this is exactly the
+    // old `prefix_width`, so existing outputs are unchanged; blocks
+    // without a recorded depth (headings, hand-built items) keep the
+    // measured prefix width.
+    let continuation_width =
+        if matches!(block.kind, BlockKind::ListItem { .. }) && block.list_depth >= 1 {
+            let marker_width: usize = prefix
+                .trim_start_matches(' ')
+                .graphemes(true)
+                .map(grapheme_width)
+                .sum();
+            2 * usize::from(block.list_depth - 1) + marker_width
+        } else {
+            prefix_width
+        };
 
-    // Tokenize into words with their per-grapheme sources.
+    // Tokenize into words with their per-grapheme sources and styles.
+    // Whitespace graphemes are dropped (words are rejoined with single
+    // spaces exactly as before), but the style of the first whitespace
+    // grapheme after a word is kept as the joining space's style so a
+    // styled run crossing a space (link text, the `[ ]` task marker)
+    // stays styled across the rejoined space.
     let mut words: Vec<Word> = Vec::new();
-    let mut current = Word {
-        text: String::new(),
-        width: 0,
-        sources: Vec::new(),
-    };
+    let mut current = Word::default();
+    let mut pending_sep_style: Option<String> = None;
+    let mut current_leading: Option<String> = None;
     for (i, grapheme) in block.text.graphemes(true).enumerate() {
+        let source = block.grapheme_sources.get(i).copied();
+        let grapheme_style =
+            grapheme_render_style(block, i, grapheme, source, body_style, task_style);
         if grapheme == " "
             || grapheme == "\n"
             || grapheme == "\r\n"
@@ -751,26 +992,37 @@ fn rendered_lines(block: &Block, opts: LayoutOptions) -> Vec<Line> {
             || grapheme == "\t"
         {
             if !current.text.is_empty() {
+                current.leading_space_style = current_leading.take();
                 words.push(std::mem::take(&mut current));
+                pending_sep_style = Some(grapheme_style);
             }
             continue;
         }
+        if current.text.is_empty() {
+            current_leading = pending_sep_style.take();
+        }
         current.width += grapheme_width(grapheme);
         current.text.push_str(grapheme);
-        if let Some(source) = block.grapheme_sources.get(i) {
-            current.sources.push(*source);
+        current.styles.push(grapheme_style);
+        if let Some(source) = source {
+            current.sources.push(source);
         }
     }
     if !current.text.is_empty() {
+        current.leading_space_style = current_leading.take();
         words.push(current);
     }
 
     if words.is_empty() {
-        return vec![Line::with_spans(vec![point_span(
+        let lines = vec![Line::with_spans(vec![point_span(
             &prefix,
             &style,
             block.source.start,
         )])];
+        return match table_pad {
+            Some(pad) => pad_table_lines(lines, block, pad, body_style, width),
+            None => lines,
+        };
     }
 
     let mut lines: Vec<Line> = Vec::new();
@@ -785,33 +1037,62 @@ fn rendered_lines(block: &Block, opts: LayoutOptions) -> Vec<Line> {
                  prefix: &str,
                  style: &str,
                  body_style: &str,
-                 prefix_width: usize| {
+                 continuation_width: usize,
+                 tab_width: usize| {
         let mut spans = Vec::new();
         if first {
             if !prefix.is_empty() {
                 spans.push(point_span(prefix, style, block_start));
             }
-        } else if prefix_width > 0 {
-            spans.push(point_span(&" ".repeat(prefix_width), style, block_start));
+        } else if continuation_width > 0 {
+            spans.push(point_span(
+                &" ".repeat(continuation_width),
+                style,
+                block_start,
+            ));
         }
-        let mut text = String::new();
-        let mut sources: Vec<SourceRange> = Vec::new();
+        // Group consecutive graphemes of equal style; for unstyled body
+        // text this reproduces the previous single body span exactly
+        // (same text, same per-grapheme sources, same synthetic joining
+        // spaces pointing at the following word's first source).
+        let mut styled: Vec<StyledGrapheme> = Vec::new();
         for (i, word) in line_words.iter().enumerate() {
             if i > 0 {
-                text.push(' ');
                 let at = word.sources.first().map_or(block_start, |s| s.start);
-                sources.push(SourceRange::point(at));
+                styled.push(StyledGrapheme {
+                    text: " ".to_owned(),
+                    style: word
+                        .leading_space_style
+                        .clone()
+                        .unwrap_or_else(|| body_style.to_owned()),
+                    source: SourceRange::point(at),
+                });
             }
-            text.push_str(&word.text);
-            sources.extend(word.sources.iter().copied());
+            for (gi, grapheme) in word.text.graphemes(true).enumerate() {
+                styled.push(StyledGrapheme {
+                    text: grapheme.to_owned(),
+                    style: word
+                        .styles
+                        .get(gi)
+                        .cloned()
+                        .unwrap_or_else(|| body_style.to_owned()),
+                    source: word
+                        .sources
+                        .get(gi)
+                        .copied()
+                        .unwrap_or(SourceRange::point(block_start)),
+                });
+            }
         }
-        spans.push(make_span(text, body_style, sources));
+        spans.extend(spans_from_styled(styled, tab_width, body_style));
         lines.push(Line::with_spans(spans));
     };
 
     // Pre-split words wider than a full line into grapheme chunks so the
     // greedy pass below never needs hard-wrapping mid-line.
-    let avail_full = width.saturating_sub(prefix_width).max(1);
+    let avail_full = width
+        .saturating_sub(prefix_width.max(continuation_width))
+        .max(1);
     let mut chunks: Vec<Word> = Vec::new();
     for word in words {
         if word.width <= avail_full {
@@ -819,18 +1100,20 @@ fn rendered_lines(block: &Block, opts: LayoutOptions) -> Vec<Line> {
             continue;
         }
         let graphemes: Vec<&str> = word.text.graphemes(true).collect();
-        let mut chunk = Word {
-            text: String::new(),
-            width: 0,
-            sources: Vec::new(),
-        };
+        let mut chunk = Word::default();
+        // Only the first chunk carries the word's joining-space style.
+        chunk.leading_space_style = word.leading_space_style.clone();
         for (i, grapheme) in graphemes.iter().enumerate() {
             let gw = grapheme_width(grapheme);
             if chunk.width + gw > avail_full && !chunk.text.is_empty() {
+                chunk.leading_space_style = None;
                 chunks.push(std::mem::take(&mut chunk));
             }
             chunk.width += gw;
             chunk.text.push_str(grapheme);
+            if let Some(style) = word.styles.get(i) {
+                chunk.styles.push(style.clone());
+            }
             if let Some(source) = word.sources.get(i) {
                 chunk.sources.push(*source);
             }
@@ -855,11 +1138,12 @@ fn rendered_lines(block: &Block, opts: LayoutOptions) -> Vec<Line> {
                 &prefix,
                 &style,
                 body_style,
-                prefix_width,
+                continuation_width,
+                opts.tab_width,
             );
             first_line = false;
             line_words.clear();
-            line_width = prefix_width;
+            line_width = continuation_width;
         }
         line_width += needed;
         line_words.push(word);
@@ -872,9 +1156,13 @@ fn rendered_lines(block: &Block, opts: LayoutOptions) -> Vec<Line> {
         &prefix,
         &style,
         body_style,
-        prefix_width,
+        continuation_width,
+        opts.tab_width,
     );
-    lines
+    match table_pad {
+        Some(pad) => pad_table_lines(lines, block, pad, body_style, width),
+        None => lines,
+    }
 }
 
 /// Lays out `document` for `width` columns with no cursor reveal.
@@ -1366,5 +1654,222 @@ mod tests {
     fn revision_is_tagged() {
         let model = lay("# T", None, 10);
         assert_eq!(model.revision, Revision::INITIAL);
+    }
+
+    #[test]
+    fn link_and_image_spans_use_link_style() {
+        let source = "See [example](https://example.com) and ![alt](img.png) end";
+        let model = lay(source, None, 80);
+        let texts: Vec<String> = model.lines.iter().map(|l| l.text()).collect();
+        assert_eq!(texts, vec!["See example and alt end".to_owned()]);
+
+        let links = spans_with_style(&model, "link");
+        let link_texts: Vec<&str> = links.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(link_texts, ["example", "alt"]);
+        let example = source.find("example").expect("example offset");
+        assert_eq!(links[0].grapheme_sources, byte_ranges(example, "example"));
+
+        // Unrelated body text keeps the paragraph style.
+        assert!(!spans_with_style(&model, "text").is_empty());
+    }
+
+    #[test]
+    fn footnote_reference_kind_style_and_definition_label() {
+        let source = "Text[^n].\n\n[^n]: note\n";
+        let doc = parse_doc(source, Revision::INITIAL);
+        let span = doc.blocks[0]
+            .inlines
+            .iter()
+            .find(|span| span.kind == InlineKind::FootnoteReference)
+            .unwrap_or_else(|| panic!("spans: {:?}", doc.blocks[0].inlines));
+        assert_eq!(span.text, "n");
+        assert_eq!(span.label.as_deref(), Some("n"));
+        assert_eq!(span.destination, None);
+        let ref_start = source.find("[^n]").expect("reference offset");
+        assert_eq!(
+            span.source,
+            SourceRange {
+                start: ref_start,
+                end: ref_start + "[^n]".len(),
+            }
+        );
+        let definition = doc
+            .blocks
+            .iter()
+            .find(|block| block.text.contains("note"))
+            .unwrap_or_else(|| panic!("blocks: {:?}", doc.blocks));
+        assert_eq!(definition.footnote_label.as_deref(), Some("n"));
+        assert_eq!(doc.blocks[0].footnote_label, None);
+
+        let model = layout(&doc, source, None, LayoutOptions::new(80));
+        let texts: Vec<String> = model.lines.iter().map(|l| l.text()).collect();
+        assert_eq!(texts[0], "Textn.");
+        let footnotes = spans_with_style(&model, "footnote");
+        assert_eq!(footnotes.len(), 1, "model: {model:?}");
+        assert_eq!(footnotes[0].text, "n");
+        // The label grapheme keeps the whole `[^n]` source range.
+        assert_eq!(
+            footnotes[0].grapheme_sources,
+            vec![SourceRange {
+                start: ref_start,
+                end: ref_start + "[^n]".len(),
+            }]
+        );
+    }
+
+    #[test]
+    fn task_marker_styles_checked_and_unchecked() {
+        let source = "- [x] done\n- [ ] todo\n- plain\n";
+        let model = lay(source, None, 80);
+        let texts: Vec<String> = model.lines.iter().map(|l| l.text()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "- [x] done".to_owned(),
+                String::new(),
+                "- [ ] todo".to_owned(),
+                String::new(),
+                "- plain".to_owned(),
+            ]
+        );
+
+        let checked = spans_with_style(&model, "task_checked");
+        assert_eq!(checked.len(), 1, "model: {model:?}");
+        assert_eq!(checked[0].text, "[x] ");
+        assert_eq!(checked[0].grapheme_sources.len(), 4);
+        // Marker graphemes keep their per-grapheme checkbox sources.
+        let x_range = checked[0].grapheme_sources[1];
+        assert_eq!(&source[x_range.start..x_range.end], "x");
+        let bracket_range = checked[0].grapheme_sources[0];
+        assert_eq!(&source[bracket_range.start..bracket_range.end], "[");
+
+        let unchecked = spans_with_style(&model, "task_unchecked");
+        assert_eq!(unchecked.len(), 1, "model: {model:?}");
+        assert_eq!(unchecked[0].text, "[ ] ");
+        assert_eq!(unchecked[0].grapheme_sources.len(), 4);
+    }
+
+    #[test]
+    fn table_header_style_and_alignment_padding_preserve_sources() {
+        let source = "| Name | Age |\n|:-----|----:|\n| Bo | 7 |\n| Alexander | 123 |\n";
+        let doc = parse_doc(source, Revision::INITIAL);
+        let model = layout(&doc, source, None, LayoutOptions::new(80));
+        let texts: Vec<String> = model.lines.iter().map(|l| l.text()).collect();
+        // Column 0 width 9 ("Alexander"), column 1 width 3 ("Age"/"123");
+        // blocks keep the existing blank separator lines.
+        assert_eq!(
+            texts,
+            vec![
+                "Name     ".to_owned(),
+                String::new(),
+                "Age".to_owned(),
+                String::new(),
+                "Bo       ".to_owned(),
+                String::new(),
+                "  7".to_owned(),
+                String::new(),
+                "Alexander".to_owned(),
+                String::new(),
+                "123".to_owned(),
+            ]
+        );
+
+        // Header cells (only) carry the table_header style.
+        let header_texts: Vec<String> = spans_with_style(&model, "table_header")
+            .iter()
+            .map(|span| span.text.clone())
+            .collect();
+        assert!(
+            header_texts.iter().any(|t| t.trim() == "Name"),
+            "{header_texts:?}"
+        );
+        assert!(
+            header_texts.iter().any(|t| t.trim() == "Age"),
+            "{header_texts:?}"
+        );
+        assert!(
+            header_texts
+                .iter()
+                .all(|t| !t.contains("Bo") && !t.contains("123")),
+            "{header_texts:?}"
+        );
+
+        // Right-aligned "7": synthetic left padding points (zero-length)
+        // at the cell's source start; the digit keeps its exact source.
+        let seven_block = doc
+            .blocks
+            .iter()
+            .find(|block| {
+                block.text == "7"
+                    && block
+                        .table_cell
+                        .is_some_and(|info| info.column == 1 && !info.header)
+            })
+            .expect("seven cell");
+        let seven_line = model
+            .lines
+            .iter()
+            .find(|line| line.text() == "  7")
+            .expect("seven line");
+        assert_eq!(seven_line.spans.len(), 2, "{seven_line:?}");
+        assert_eq!(seven_line.spans[0].text, "  ");
+        assert_eq!(
+            seven_line.spans[0].grapheme_sources,
+            vec![
+                SourceRange::point(seven_block.source.start),
+                SourceRange::point(seven_block.source.start),
+            ]
+        );
+        assert_eq!(seven_line.spans[1].text, "7");
+        let seven_pos = source.find('7').expect("seven offset");
+        assert_eq!(
+            seven_line.spans[1].grapheme_sources,
+            byte_ranges(seven_pos, "7")
+        );
+    }
+
+    #[test]
+    fn table_center_alignment_splits_padding() {
+        let source = "| H |\n|:-:|\n| a |\n| abcd |\n";
+        let model = lay(source, None, 80);
+        let texts: Vec<String> = model.lines.iter().map(|l| l.text()).collect();
+        // Column width 4 ("abcd"); centering splits padding
+        // left = amount / 2, right = the remainder.
+        assert_eq!(
+            texts,
+            vec![
+                " H  ".to_owned(),
+                String::new(),
+                " a  ".to_owned(),
+                String::new(),
+                "abcd".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn list_depth_continuation_indent_matches_nested_fixture() {
+        let source = "- aaaa bbbb cccc\n  - dddd eeee ffff\n";
+        let doc = parse_doc(source, Revision::INITIAL);
+        let depths: Vec<u8> = doc.blocks.iter().map(|b| b.list_depth).collect();
+        assert_eq!(depths, [1, 2]);
+
+        let model = layout(&doc, source, None, LayoutOptions::new(10));
+        let texts: Vec<String> = model.lines.iter().map(|l| l.text()).collect();
+        // Depth-1 continuation is the marker width (2), depth-2 is the
+        // marker plus one nesting level (4) — exactly the pre-existing
+        // prefix-measured indents for this fixture.
+        assert_eq!(
+            texts,
+            vec![
+                "- aaaa".to_owned(),
+                "  bbbb".to_owned(),
+                "  cccc".to_owned(),
+                String::new(),
+                "  - dddd".to_owned(),
+                "    eeee".to_owned(),
+                "    ffff".to_owned(),
+            ]
+        );
     }
 }
