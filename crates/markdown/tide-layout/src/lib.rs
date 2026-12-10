@@ -1100,9 +1100,11 @@ fn rendered_lines(
             continue;
         }
         let graphemes: Vec<&str> = word.text.graphemes(true).collect();
-        let mut chunk = Word::default();
         // Only the first chunk carries the word's joining-space style.
-        chunk.leading_space_style = word.leading_space_style.clone();
+        let mut chunk = Word {
+            leading_space_style: word.leading_space_style.clone(),
+            ..Default::default()
+        };
         for (i, grapheme) in graphemes.iter().enumerate() {
             let gw = grapheme_width(grapheme);
             if chunk.width + gw > avail_full && !chunk.text.is_empty() {

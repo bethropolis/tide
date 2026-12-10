@@ -215,20 +215,23 @@ clipboard, config loading (`--config` / XDG path), and watch-reload are all
 wired into the interactive app on this base.
 
 Rich Markdown metadata is parsed into the document model (link/image
-destinations and titles, task-list state, table cell info, list depth) with
-query helpers in `tide-markdown-api`; rendering today uses the list prefix,
-the plain `[ ] ` / `[x] ` task text, and a `table` style name for cells —
-see the architecture doc for the model-vs-rendering split.
+destinations and titles, task-list state, table cell info, list depth,
+footnote references and definition labels) with query helpers in
+`tide-markdown-api`, and rendered by layout: links, task markers, table
+headers/alignment padding, footnote references, and list-depth indents
+all carry dedicated styles.
+
+Session persistence is wired (restore-on-start without a file argument,
+save-on-exit; see above). `LayoutCache` is wired into `refresh` — parsing
+is still full-document per edit, with layout results cached by
+revision/source/cursor/selection/options/syntax-epoch.
 
 Not yet wired into the app (library implementations exist):
 
-- Session/workspace persistence (`session.toml` / `workspace.toml`) — no
-  restore-on-start or save-on-exit.
-- `LayoutCache` — layout results are **not** cached in the app; every edit
-  triggers a full reparse and relayout (`refresh` in `tide-app`).
+- Workspace persistence (`workspace.toml`) — no multi-root app concept.
 - Plugin execution — registry and capability checks only.
 - Theme selection from config — always the built-in dark theme.
-- `scroll_off` / `log_level` configuration values.
+- `scroll_off` / `log_level` configuration values (parsed, unconsumed).
 
 ## Limitations
 

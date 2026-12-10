@@ -174,13 +174,10 @@ fn main() -> anyhow::Result<()> {
     // Clean exit (the run loop returned the app via Ctrl+Q/Esc): after
     // the terminal is restored, persist the session. A failed save is
     // a warning on stderr only — it must never fail the exit code.
-    match result? {
-        Some(mut app) => {
-            if let Err(err) = app.save_session_to(&tide_bootstrap::default_session_path()) {
-                eprintln!("warning: failed to save session: {err}");
-            }
-        }
-        None => {}
+    if let Some(mut app) = result?
+        && let Err(err) = app.save_session_to(&tide_bootstrap::default_session_path())
+    {
+        eprintln!("warning: failed to save session: {err}");
     }
     Ok(())
 }

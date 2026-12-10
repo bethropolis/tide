@@ -446,23 +446,20 @@ Wave 2 added machine-readable metadata to the document model
 
 | Metadata | Model / parse | Rendering in `tide-layout` today |
 |---|---|---|
-| Link/image `destination`, `title`, `label` on `InlineSpan` | Populated by `tide-markdown-pulldown` (incl. reference links; footnote refs are `Link` spans with `destination: None`, `label: Some(..)`). Query helper: `tide-markdown-api::links_in_block`. | Not rendered differently: a link's destination/title never reaches the screen; inline styles come from span kind only. |
-| Task state (`Block::task: Option<TaskState>`) | Populated from GFM task-list markers; the `[ ] ` / `[x] ` text also remains at the start of `Block::text`. Helper: `tasks()`. | Renders as ordinary text (the marker is part of `text`). No checkbox widget, no toggle-task command in the app. |
-| Table info (`Block::table_cell: Option<TableCellInfo>` — header flag, column alignment, column index) | Populated per cell by the pulldown adapter. Helper: `table_rows()` groups cells into rows. | Cells render as plain wrapped text lines with the `table` style name (`style_name`). Alignment and column structure are not used to lay out a grid. |
-| List depth (`Block::list_depth: u8`, 1-based; 0 for non-list blocks) | Populated by the pulldown adapter, mirroring the rendered prefix indentation. | Not consumed by layout: indentation comes from the `ListItem { prefix }` string, which the parser still builds as before. |
+| Link/image `destination`, `title`, `label` on `InlineSpan` | Populated by `tide-markdown-pulldown` (incl. reference links). Footnote references are dedicated `InlineKind::FootnoteReference` spans (`destination: None`, `label: Some(..)`); definition blocks carry `Block.footnote_label`. Query helper: `tide-markdown-api::links_in_block`. | Destined links/images render in the `link` style; footnote references in `footnote`. Destination/title text is not displayed; there is no link-following command. |
+| Task state (`Block::task: Option<TaskState>`) | Populated from GFM task-list markers; the `[ ] ` / `[x] ` text also remains at the start of `Block::text`. Helper: `tasks()`. | The marker graphemes render in `task_checked` / `task_unchecked` styles. There is no toggle-task command in the app. |
+| Table info (`Block::table_cell: Option<TableCellInfo>` — header flag, column alignment, column index) | Populated per cell by the pulldown adapter. Helper: `table_rows()` groups cells into rows. | Header cells render in `table_header`; single-line cells are padded to their column width per alignment (synthetic padding spaces carry zero-length sources). The model stays block-per-cell lines — no grid layout, and no padding in revealed-source mode. |
+| List depth (`Block::list_depth: u8`, 1-based; 0 for non-list blocks) | Populated by the pulldown adapter, mirroring the rendered prefix indentation. | Continuation indent is computed from `list_depth` (identical to the old prefix-derived value for parser-built documents); the marker prefix itself still renders from the `ListItem { prefix }` string. |
 
-The fields are therefore safe to build features on (link following,
-task toggling, table layout) but none of those features exist yet.
+### Layout cache contract
 
-### Layout cache contract (library)
-
-`LayoutCache` (`tide-layout`) keys entries on document identity (source
-hash + revision), cursor, selection, width, tab width, syntax presence,
-and a caller-supplied syntax epoch. Its documented limits: a highlighter
-is an opaque `&dyn`, so changing highlighter *behaviour* without bumping
-the epoch can return stale models — bumping the epoch is the caller's
-obligation. Until the app adopts it, this contract is exercised only by
-`tide-layout`'s own tests.
+`LayoutCache` is wired into `App::refresh` (see the status table above).
+Its documented limits: a highlighter is an opaque `&dyn`, so changing
+highlighter *behaviour* without bumping the syntax epoch can return stale
+models — bumping the epoch (the app does so in its highlighter setter) is
+the caller's obligation. The cache keys on revision, source hash/length,
+a document fingerprint, cursor, selection, width/tab width, syntax
+presence, and epoch; parsing remains full-document per edit.
 
 ### Known gaps
 
