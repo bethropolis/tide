@@ -207,6 +207,185 @@ impl Theme {
     pub fn default_style(&self) -> Style {
         self.default_style
     }
+
+    /// Style for a semantic style name, if this theme defines one.
+    ///
+    /// Unlike [`Theme::style`] this does not fall back, so callers can
+    /// distinguish "not themed" from "themed as the default".
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<Style> {
+        self.styles.get(name).copied()
+    }
+
+    /// All semantic style names defined by this theme, sorted.
+    #[must_use]
+    pub fn style_names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self.styles.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        names
+    }
+
+    /// Whether this theme defines a style for `name`.
+    #[must_use]
+    pub fn has_style(&self, name: &str) -> bool {
+        self.styles.contains_key(name)
+    }
+
+    /// Returns this theme with `name` mapped to `style` (builder style;
+    /// the receiver is consumed and overwritten, not shared).
+    #[must_use]
+    pub fn with_style(mut self, name: impl Into<String>, style: Style) -> Self {
+        self.styles.insert(name.into(), style);
+        self
+    }
+
+    /// Style for a heading of `level` (clamped to 1–6), e.g. `1 -> "heading1"`.
+    #[must_use]
+    pub fn heading_style(&self, level: u8) -> Style {
+        self.style(&format!("heading{}", level.clamp(1, 6)))
+    }
+
+    /// The `"selection"` style.
+    #[must_use]
+    pub fn selection_style(&self) -> Style {
+        self.style("selection")
+    }
+
+    /// The built-in light theme: the dark theme's semantic/syntax names
+    /// with darker foregrounds suited to a light terminal background.
+    /// The `"selection"` style is inherited unchanged from [`Theme::dark`],
+    /// matching how renderers already combine it with a reversed style.
+    #[must_use]
+    pub fn light() -> Self {
+        let text = (64, 64, 64);
+        let mut theme = Self::dark();
+        theme.name = "light".to_owned();
+        theme.default_style = Style::fg(text);
+        let mut put = |name: &str, style: Style| {
+            theme.styles.insert(name.to_owned(), style);
+        };
+        put("text", Style::fg(text));
+        put(
+            "heading1",
+            Style {
+                foreground: Some((32, 80, 180)),
+                bold: true,
+                ..Style::default()
+            },
+        );
+        put(
+            "heading2",
+            Style {
+                foreground: Some((32, 80, 180)),
+                bold: true,
+                ..Style::default()
+            },
+        );
+        put(
+            "heading3",
+            Style {
+                foreground: Some((30, 120, 70)),
+                bold: true,
+                ..Style::default()
+            },
+        );
+        put(
+            "heading4",
+            Style {
+                foreground: Some((30, 120, 70)),
+                ..Style::default()
+            },
+        );
+        put(
+            "heading5",
+            Style {
+                foreground: Some((160, 110, 20)),
+                ..Style::default()
+            },
+        );
+        put(
+            "heading6",
+            Style {
+                foreground: Some((160, 110, 20)),
+                ..Style::default()
+            },
+        );
+        put("code", Style::fg((30, 120, 70)));
+        put(
+            "source",
+            Style {
+                foreground: Some(text),
+                dim: true,
+                ..Style::default()
+            },
+        );
+        put(
+            "blockquote",
+            Style {
+                foreground: Some((110, 110, 110)),
+                italic: true,
+                ..Style::default()
+            },
+        );
+        put("list_marker", Style::fg((32, 80, 180)));
+        put("table", Style::fg(text));
+        put(
+            "link",
+            Style {
+                foreground: Some((32, 80, 180)),
+                underline: true,
+                ..Style::default()
+            },
+        );
+        put(
+            "rule",
+            Style {
+                foreground: Some((140, 140, 140)),
+                ..Style::default()
+            },
+        );
+        put(
+            "statusbar",
+            Style {
+                foreground: Some(text),
+                ..Style::default()
+            },
+        );
+        put(
+            "keyword",
+            Style {
+                foreground: Some((130, 60, 190)),
+                bold: true,
+                ..Style::default()
+            },
+        );
+        put("string", Style::fg((30, 130, 60)));
+        put(
+            "comment",
+            Style {
+                foreground: Some((110, 110, 110)),
+                italic: true,
+                dim: true,
+                ..Style::default()
+            },
+        );
+        put("number", Style::fg((190, 70, 140)));
+        put("function", Style::fg((40, 90, 200)));
+        put("type", Style::fg((170, 110, 20)));
+        put("variable", Style::fg(text));
+        put("operator", Style::fg((20, 140, 130)));
+        put(
+            "punctuation",
+            Style {
+                foreground: Some(text),
+                dim: true,
+                ..Style::default()
+            },
+        );
+        put("constant", Style::fg((200, 110, 40)));
+        put("plain", Style::fg(text));
+        theme
+    }
 }
 
 impl Default for Theme {
@@ -285,5 +464,51 @@ mod tests {
             assert!(!theme.style(name).reversed, "{name}");
         }
         assert!(!Style::default().reversed);
+    }
+
+    #[test]
+    fn accessors_distinguish_missing_styles() {
+        let theme = Theme::dark();
+        assert_eq!(theme.get("code"), Some(theme.style("code")));
+        assert_eq!(theme.get("no_such_style"), None);
+        assert!(theme.has_style("selection"));
+        assert!(!theme.has_style("no_such_style"));
+
+        let names = theme.style_names();
+        assert!(names.windows(2).all(|w| w[0] < w[1]), "sorted: {names:?}");
+        assert!(names.contains(&"heading1") && names.contains(&"keyword"));
+
+        assert_eq!(theme.selection_style(), theme.style("selection"));
+        assert_eq!(theme.heading_style(1), theme.style("heading1"));
+        assert_eq!(theme.heading_style(0), theme.style("heading1"));
+        assert_eq!(theme.heading_style(9), theme.style("heading6"));
+    }
+
+    #[test]
+    fn with_style_overrides_without_touching_the_original() {
+        let custom = Style {
+            foreground: Some((1, 2, 3)),
+            underline: true,
+            ..Style::default()
+        };
+        let theme = Theme::dark().with_style("text", custom);
+        assert_eq!(theme.style("text"), custom);
+        assert_eq!(
+            Theme::dark().style("text").foreground,
+            Some((205, 214, 244))
+        );
+    }
+
+    #[test]
+    fn light_theme_covers_dark_names_with_dark_foregrounds_for_text() {
+        let light = Theme::light();
+        let dark = Theme::dark();
+        assert_eq!(light.name(), "light");
+        for name in dark.style_names() {
+            assert!(light.has_style(name), "light theme missing {name}");
+        }
+        assert_eq!(light.style("text").foreground, Some((64, 64, 64)));
+        assert!(light.heading_style(1).bold);
+        assert_eq!(light.selection_style(), dark.selection_style());
     }
 }

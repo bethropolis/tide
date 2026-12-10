@@ -91,6 +91,112 @@ pub fn position_of_source(model: &RenderModel, byte: usize) -> Option<CellPositi
     None
 }
 
+/// Full source range of the grapheme under `position`, if any.
+///
+/// Like [`source_at`], columns inside a wide grapheme resolve to that
+/// grapheme; unlike it, columns past the end of a line return `None`
+/// instead of the last grapheme's end, and the returned range is the
+/// grapheme's own range rather than just its start byte.
+#[must_use]
+pub fn source_range_at(
+    model: &RenderModel,
+    position: CellPosition,
+) -> Option<tide_types::SourceRange> {
+    let line = model.lines.get(position.line)?;
+    let mut column = 0usize;
+    for span in &line.spans {
+        for (i, grapheme) in span.text.graphemes(true).enumerate() {
+            let source = span.grapheme_sources.get(i).copied()?;
+            let width = grapheme_width(grapheme).max(1);
+            if position.column >= column && position.column < column + width {
+                return Some(source);
+            }
+            column += width;
+        }
+    }
+    None
+}
+
+/// Source byte offset at `position`, clamping out-of-range coordinates.
+///
+/// The clamped counterpart of [`source_at`] for pointer input: a line past
+/// the end resolves against the last visual line, a column past the end
+/// of a line resolves to the end of its last grapheme, and a hit on an
+/// empty visual line (e.g. the blank separator between blocks) resolves
+/// to the end of the nearest preceding line with graphemes, or the first
+/// following grapheme if there is none. `None` only for an empty model.
+#[must_use]
+pub fn source_at_clamped(model: &RenderModel, position: CellPosition) -> Option<usize> {
+    let last_line = model.lines.len().checked_sub(1)?;
+    let line_index = position.line.min(last_line);
+    if let Some(byte) = source_at(
+        model,
+        CellPosition {
+            line: line_index,
+            column: position.column,
+        },
+    ) {
+        return Some(byte);
+    }
+    // Empty visual line: nearest preceding grapheme end, else the next
+    // grapheme's start.
+    for line in model.lines[..=line_index].iter().rev() {
+        if let Some(last) = line
+            .spans
+            .iter()
+            .flat_map(|s| s.grapheme_sources.iter())
+            .last()
+        {
+            return Some(last.end);
+        }
+    }
+    for line in &model.lines[line_index + 1..] {
+        if let Some(first) = line
+            .spans
+            .iter()
+            .flat_map(|s| s.grapheme_sources.iter())
+            .next()
+        {
+            return Some(first.start);
+        }
+    }
+    None
+}
+
+/// Visual position for source byte `byte`, snapping forward over gaps.
+///
+/// [`position_of_source`] returns `None` for bytes that belong to no
+/// grapheme — markup delimiters in rendered mode (the `**` around bold),
+/// or the newline bytes between blocks. This variant instead returns the
+/// position of the first grapheme starting *after* `byte` (the cursor's
+/// resting place when it sits on such a byte), or `None` only when no
+/// grapheme follows (past the end of the document / empty model).
+/// Bytes inside a grapheme resolve exactly as in [`position_of_source`].
+#[must_use]
+pub fn position_of_source_snapped(model: &RenderModel, byte: usize) -> Option<CellPosition> {
+    if let Some(pos) = position_of_source(model, byte) {
+        return Some(pos);
+    }
+    for (line_index, line) in model.lines.iter().enumerate() {
+        let mut column = 0usize;
+        for span in &line.spans {
+            for (i, grapheme) in span.text.graphemes(true).enumerate() {
+                let Some(source) = span.grapheme_sources.get(i).copied() else {
+                    continue;
+                };
+                if source.start > byte {
+                    return Some(CellPosition {
+                        line: line_index,
+                        column,
+                    });
+                }
+                column += grapheme_width(grapheme).max(1);
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,5 +252,95 @@ mod tests {
             None
         );
         assert_eq!(position_of_source(&m, 999), None);
+    }
+
+    #[test]
+    fn wide_grapheme_cells_resolve_to_its_start() {
+        let source = "a\u{4e16}b"; // a | wide CJK char (2 cells) | b
+        let m = model(source, None, 40);
+        let wide_start = source.find('\u{4e16}').expect("wide char");
+        let pos = position_of_source(&m, wide_start).expect("wide position");
+        assert_eq!(pos, CellPosition { line: 0, column: 1 });
+        // Both cells of the wide grapheme hit-test to its start byte.
+        assert_eq!(source_at(&m, pos), Some(wide_start));
+        assert_eq!(
+            source_at(
+                &m,
+                CellPosition {
+                    line: 0,
+                    column: pos.column + 1
+                }
+            ),
+            Some(wide_start)
+        );
+        let range = source_range_at(&m, pos).expect("wide range");
+        assert_eq!(&source[range.start..range.end], "\u{4e16}");
+        // Past-the-end columns have no grapheme range.
+        assert_eq!(
+            source_range_at(
+                &m,
+                CellPosition {
+                    line: 0,
+                    column: 99
+                }
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn snapped_position_covers_markup_gap_bytes() {
+        let source = "a **b** c";
+        let m = model(source, None, 40);
+        let star = source.find('*').expect("markup star");
+        // Exact lookup misses delimiter bytes in rendered mode...
+        assert_eq!(position_of_source(&m, star), None);
+        // ...while the snapped variant rests before the next grapheme
+        // (the synthetic space / 'b' at rendered column 1..=2), and the
+        // exact variant still resolves real grapheme bytes.
+        let snapped = position_of_source_snapped(&m, star).expect("snapped");
+        assert_eq!(snapped.line, 0);
+        assert!(snapped.column <= 2, "snapped: {snapped:?}");
+        let b = source.find('b').expect("b");
+        assert_eq!(
+            source_at(&m, position_of_source_snapped(&m, b).expect("b pos")),
+            Some(b)
+        );
+        assert_eq!(position_of_source_snapped(&m, 999), None);
+    }
+
+    #[test]
+    fn clamped_lookup_tolerates_pointer_overshoot() {
+        let source = "hi\n\nbye";
+        let m = model(source, None, 40);
+        // Line past the end clamps to the last line, column past its end
+        // to that line's last grapheme end.
+        let clamped = source_at_clamped(
+            &m,
+            CellPosition {
+                line: 99,
+                column: 99,
+            },
+        )
+        .expect("clamped");
+        assert_eq!(&source[clamped - 1..clamped], "e");
+        // The blank separator line (index 1) resolves to the end of 'hi'.
+        let blank =
+            source_at_clamped(&m, CellPosition { line: 1, column: 0 }).expect("blank line clamped");
+        assert_eq!(blank, source.find('i').expect("i") + 1);
+    }
+
+    #[test]
+    fn empty_model_has_no_positions() {
+        let m = RenderModel::new(Revision::INITIAL, 80);
+        assert_eq!(
+            source_at_clamped(&m, CellPosition { line: 0, column: 0 }),
+            None
+        );
+        assert_eq!(position_of_source_snapped(&m, 0), None);
+        assert_eq!(
+            source_range_at(&m, CellPosition { line: 0, column: 0 }),
+            None
+        );
     }
 }
