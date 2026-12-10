@@ -19,7 +19,7 @@ use tide_explorer::{ExpansionState, ExplorerFlatEntry, ExplorerTree};
 use tide_history::History;
 use tide_hit_test::{CellPosition, position_of_source, source_at, source_at_clamped};
 use tide_layout::{CacheStats, LayoutCache, LayoutOptions};
-use tide_markdown_api::{MarkdownParser, ParseError};
+use tide_markdown_api::{CachingParser, MarkdownParser, ParseCacheStats, ParseError};
 use tide_render_model::{OverlayData, PaletteData, RenderModel};
 use tide_search_api::FuzzyMatcher;
 use tide_session::{DocumentViewState, Session, SessionStoreError};
@@ -139,7 +139,7 @@ fn action_for(key: &KeyEvent) -> EditorAction {
 /// and terminal size, and coordinates edits.
 pub struct App<B: TextBuffer, P: MarkdownParser> {
     buffer: B,
-    parser: P,
+    parser: CachingParser<P>,
     history: History,
     path: Option<PathBuf>,
     cursor: usize,
@@ -218,7 +218,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         }
         let mut app = Self {
             buffer,
-            parser,
+            parser: CachingParser::new(parser),
             history: History::new(),
             path,
             cursor: 0,
@@ -314,6 +314,12 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         self.layout_cache.stats()
     }
 
+    /// Cumulative parse-cache hit/miss evidence (for tests/diagnostics).
+    #[must_use]
+    pub fn parse_cache_stats(&self) -> ParseCacheStats {
+        self.parser.stats()
+    }
+
     /// Current open-document session state (open/active paths and
     /// stored per-document view states).
     #[must_use]
@@ -352,7 +358,11 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// Captures fresh view state for the currently bound document
     /// (cursor byte, selection anchor, scroll line) into the session
     /// and saves the session snapshot to `path` via
-    /// `tide_session::save_session`.
+    /// `tide_session::save_session`. The persisted snapshot is pruned
+    /// of paths that no longer exist on disk (`SessionSnapshot::pruned`
+    /// with `Path::exists`), so deleted or moved files — and their
+    /// view states — are not carried forward; the live session is
+    /// left untouched.
     ///
     /// The error type is [`SessionStoreError`] directly (not wrapped
     /// in [`AppError`]): session persistence is a composition-root
@@ -365,7 +375,12 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// Returns [`SessionStoreError`] if serialisation or I/O fails.
     pub fn save_session_to(&mut self, path: &Path) -> Result<(), SessionStoreError> {
         self.capture_current_view_state();
-        tide_session::save_session(path, &self.session.snapshot())
+        // Persist a snapshot pruned of paths that no longer exist
+        // (deleted/moved since they were opened); the live session is
+        // left untouched. A bound document whose file was deleted
+        // therefore loses its persisted view state.
+        let (snapshot, _pruned) = self.session.snapshot().pruned(|p| p.exists());
+        tide_session::save_session(path, &snapshot)
     }
 
     /// Records the live view state of the currently bound document in
@@ -1418,7 +1433,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             .selection_anchor
             .filter(|anchor| *anchor <= source.len())
             .map(|anchor| snap_to_boundary(&source, anchor));
-        self.document = self.parser.parse(&source, self.buffer.revision())?;
+        self.document = self.parser.parse_cached(&source, self.buffer.revision())?;
         let mut options = LayoutOptions::new(usize::from(self.width.max(1)));
         options.tab_width = self.config.editor.tab_width;
         options.selection = self.selection();
@@ -2445,6 +2460,63 @@ mod tests {
         let after_edit = app.layout_cache_stats();
         assert_eq!(after_edit.misses, after_hit.misses + 1, "{after_edit:?}");
         assert_eq!(after_edit.hits, after_hit.hits, "{after_edit:?}");
+    }
+
+    #[test]
+    fn parse_cache_hits_on_unchanged_refresh_and_misses_after_edit() {
+        let mut app = make_app("hello world");
+        let after_new = app.parse_cache_stats();
+        assert_eq!(after_new.misses, 1, "initial parse in new(): {after_new:?}");
+        assert_eq!(after_new.hits, 0);
+
+        app.refresh().expect("unchanged refresh");
+        let after_hit = app.parse_cache_stats();
+        assert_eq!(after_hit.hits, after_new.hits + 1, "{after_hit:?}");
+        assert_eq!(after_hit.misses, after_new.misses, "{after_hit:?}");
+
+        app.handle_event(key(KC::Char('!'))).expect("type");
+        let after_edit = app.parse_cache_stats();
+        assert_eq!(after_edit.misses, after_hit.misses + 1, "{after_edit:?}");
+        assert_eq!(after_edit.hits, after_hit.hits, "{after_edit:?}");
+    }
+
+    #[test]
+    fn session_save_prunes_paths_that_no_longer_exist() {
+        let dir = unique_temp_dir("session-prune");
+        let real = dir.join("real.md");
+        let ghost = dir.join("ghost.md");
+        std::fs::write(&real, "abcd").expect("write real");
+        let session_path = dir.join("session.toml");
+
+        let mut session = Session::new();
+        session.open(ghost.clone());
+        session.open(real.clone());
+        let _ = session.set_active(&real);
+        session.set_view_state(DocumentViewState::new(ghost.clone()));
+
+        let mut app = App::new(
+            CropBuffer::from_text("abcd"),
+            PulldownParser::new(),
+            Some(real.clone()),
+            40,
+            10,
+        )
+        .expect("app")
+        .with_restored_session(session);
+
+        app.save_session_to(&session_path).expect("save session");
+        let loaded = tide_session::load_session(&session_path)
+            .expect("load session")
+            .expect("session present");
+        assert_eq!(loaded.open, vec![real.clone()], "{loaded:?}");
+        assert!(!loaded.mru.contains(&ghost), "{loaded:?}");
+        assert_eq!(loaded.active, Some(real.clone()), "{loaded:?}");
+        assert!(
+            loaded.views.iter().all(|view| view.path == real),
+            "ghost view state must be pruned: {loaded:?}"
+        );
+        // The live session is untouched by persisting a pruned snapshot.
+        assert!(app.session().is_open(&ghost), "{:?}", app.session());
     }
 
     #[test]

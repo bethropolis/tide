@@ -425,8 +425,10 @@ update it when wiring changes, and keep claims greppable in source.
 | Config load (`--config`, else XDG/`~/.config` path if present) | `tide-cli::resolve_config`; `editor.tab_width` reaches `LayoutOptions` |
 | Watch reload (non-recursive parent dir, re-aimed on file change, bursts coalesced) | `tide-watch-notify` via `tide-bootstrap::watcher()`; loop in `tide-cli::run`, reload in `App::handle_external_change` (never clobbers a modified buffer) |
 | Session restore/save (`tide-session`, `session.toml` under the config dir, `./.tide/session.toml` fallback) | `tide-bootstrap` restores the active existing document (explicit CLI path wins, deleted files filtered, view state snapped/clamped); `tide-cli` saves on clean exit after terminal restore; save errors warn without affecting exit code |
-| `LayoutCache` (`tide-layout`) | Wired into `App::refresh` with a caller-supplied syntax epoch (bumped when the highlighter setter runs); `App::layout_cache_stats()` exposes hit/miss counters. Parsing is still full-document per edit — the cache amortises layout only |
+| `LayoutCache` (`tide-layout`) | Wired into `App::refresh` with a caller-supplied syntax epoch (bumped when the highlighter setter runs); `App::layout_cache_stats()` exposes hit/miss counters |
+| Parse cache (`tide-markdown-api::CachingParser`) | Wired into `App::refresh`, keyed by (revision, source hash, length), capacity 2; `App::parse_cache_stats()` exposes hit/miss counters. Any source change still reparses the full document — there is no incremental parse |
 | Clipboard fallback | `tide-bootstrap` probes arboard and falls back to in-memory `MemoryClipboard` when headless |
+| Theme selection, `scroll_off`, `log_level` | `theme_for_config` maps `light` (case-insensitive) to `Theme::light()`, else dark; `scroll_off` is honored by cursor scrolling (clamped to half the body height); `log_level` initializes a stderr `tracing` subscriber (`init_logging`, called before terminal start; no log call sites yet) |
 
 ### Library-level only — not wired into the app
 
@@ -434,8 +436,6 @@ update it when wiring changes, and keep claims greppable in source.
 |---|---|
 | Workspace persistence (`tide-workspace`, `workspace.toml`, same path rules) | Ordered root model + atomic TOML store exist; the app has no multi-root concept and does not load or save it. |
 | Config overlay/merge (`ConfigOverlay::apply_to`, `load_merged_over`) | Implemented and tested in `tide-config-model`/`tide-config-toml`. The CLI loads one file over defaults; no layered startup merge. |
-| Themes | `Theme::dark()` and `Theme::light()` exist in `tide-theme`. `tide-bootstrap::theme_for_config` ignores its argument and always returns dark (documented in source as deliberate), so `light` — and any other `theme` name — is unreachable from config/app. |
-| `editor.scroll_off`, `log_level` | Parsed and validated by `tide-config-toml`; no consumer in the app. Only `tab_width` is consumed. |
 | Plugins (`tide-plugin-api`, `tide-plugin-host`) | Manifest/contribution types and a capability grant-checking in-process registry (`register`, `dispatch_command`, `check_event_subscription`). **No plugin code is executed** — there is no runtime, loader, or I/O. `tide-bootstrap::plugin_host()` constructs a deny-all host; nothing in the app calls it. |
 | `tide-vfs-std` beyond startup | Used by `tide-bootstrap` for the walker fallback listing; the app itself does not hold a `VirtualFileSystem`. |
 
@@ -459,14 +459,12 @@ highlighter *behaviour* without bumping the syntax epoch can return stale
 models — bumping the epoch (the app does so in its highlighter setter) is
 the caller's obligation. The cache keys on revision, source hash/length,
 a document fingerprint, cursor, selection, width/tab width, syntax
-presence, and epoch; parsing remains full-document per edit.
+presence, and epoch. Parsing is likewise cached (`CachingParser`, same
+key discipline), so an unchanged refresh skips both parse and layout;
+any source change still reparses the full document.
 
 ### Known gaps
 
-- `tide-bootstrap::builtin_theme`'s doc comment says "until configuration
-  loading lands (Phase 4)" — stale wording; config loading has landed, but
-  `theme_for_config` still always returns dark. Flagged; the function
-  behaviour above is the verified part.
 - The explorer/palette file lists are snapshots taken once in
   `build_app_with_config`. There is no filesystem-change refresh of those
   lists (the watcher only reloads the current buffer and re-aims its

@@ -57,13 +57,13 @@ scroll_off = 3
 What the running app actually consumes today:
 
 - `editor.tab_width` reaches layout (`LayoutOptions.tab_width`).
-- `theme` is parsed and validated but does **not** select a theme yet:
-  `theme_for_config` in `tide-bootstrap` always returns the built-in dark
-  theme, whatever the name (including unknown names). A light theme exists
-  in the `tide-theme` library (`Theme::light()`) but is not reachable from
-  the app or config.
-- `editor.scroll_off` and `log_level` are parsed/validated but have no
-  consumer in the app yet.
+- `theme` selects a built-in theme in `tide-bootstrap::theme_for_config`:
+  `light` (case-insensitive) → `Theme::light()`; `dark`, `default`, and
+  unknown names fall back to `Theme::dark()`.
+- `editor.scroll_off` is honored by cursor scrolling (context lines kept
+  around the cursor, clamped to half the body height). `log_level`
+  initializes a stderr `tracing` subscriber at startup (invalid values
+  fall back to `warn`); the codebase has no log call sites yet.
 - Overlay/merge (`ConfigOverlay::apply_to`, `load_merged_over`) exists in
   `tide-config-model` / `tide-config-toml` as a library API; the CLI loads a
   single config file over defaults and does not layer overlays at startup.
@@ -230,8 +230,6 @@ Not yet wired into the app (library implementations exist):
 
 - Workspace persistence (`workspace.toml`) — no multi-root app concept.
 - Plugin execution — registry and capability checks only.
-- Theme selection from config — always the built-in dark theme.
-- `scroll_off` / `log_level` configuration values (parsed, unconsumed).
 
 ## Limitations
 
