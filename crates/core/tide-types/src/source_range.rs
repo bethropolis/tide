@@ -29,6 +29,27 @@ impl SourceRange {
         }
     }
 
+    /// Creates an empty range at a raw byte offset.
+    #[must_use]
+    pub fn point_usize(offset: usize) -> Self {
+        Self::point(ByteOffset(offset))
+    }
+
+    /// Creates a range from raw byte positions, or returns `None` if
+    /// `start > end`.
+    #[must_use]
+    pub fn try_new_usize(start: usize, end: usize) -> Option<Self> {
+        Self::try_new(ByteOffset(start), ByteOffset(end))
+    }
+
+    /// Creates a range from a std `Range<usize>` of raw byte offsets
+    /// (e.g. a parser's span), saturating an inverted range to empty
+    /// at its start — see [`from_usize_pair`](Self::from_usize_pair).
+    #[must_use]
+    pub fn from_std_range(range: Range<usize>) -> Self {
+        Self::from_usize_pair(range.start, range.end)
+    }
+
     /// Creates a range, or returns `None` if `start > end`.
     #[must_use]
     pub fn try_new(start: ByteOffset, end: ByteOffset) -> Option<Self> {
@@ -124,6 +145,20 @@ impl SourceRange {
             start: self.start.min(other.start),
             end: self.end.max(other.end),
         }
+    }
+}
+
+impl From<ByteOffset> for SourceRange {
+    /// An empty range at `offset` (see [`SourceRange::point`]).
+    fn from(offset: ByteOffset) -> Self {
+        Self::point(offset)
+    }
+}
+
+impl From<Range<usize>> for SourceRange {
+    /// See [`SourceRange::from_std_range`].
+    fn from(range: Range<usize>) -> Self {
+        Self::from_std_range(range)
     }
 }
 
@@ -288,6 +323,35 @@ mod tests {
             inverted_past.clamped_to_len(10),
             SourceRange::point(ByteOffset(10))
         );
+    }
+    #[test]
+    fn usize_and_std_range_constructors() {
+        assert_eq!(
+            SourceRange::point_usize(4),
+            SourceRange::point(ByteOffset(4))
+        );
+        assert_eq!(
+            SourceRange::try_new_usize(2, 6),
+            SourceRange::try_new(ByteOffset(2), ByteOffset(6))
+        );
+        assert_eq!(SourceRange::try_new_usize(6, 2), None);
+        assert_eq!(
+            SourceRange::from_std_range(2..6),
+            SourceRange::try_new(ByteOffset(2), ByteOffset(6)).expect("valid")
+        );
+        assert_eq!(SourceRange::from(2..6), SourceRange::from_std_range(2..6));
+        // Inverted std ranges saturate to empty at the start, never panic.
+        assert_eq!(
+            SourceRange::from_std_range(6..2),
+            SourceRange::point_usize(6)
+        );
+        assert_eq!(
+            SourceRange::from(ByteOffset(3)),
+            SourceRange::point_usize(3)
+        );
+        // Round-trip through to_std_range for slicing.
+        let r = SourceRange::point_usize(1).union(SourceRange::from_std_range(1..4));
+        assert_eq!(&"abcd"[r.to_std_range()], "bcd");
     }
     #[test]
     fn contains_range_edges() {
