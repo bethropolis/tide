@@ -23,11 +23,14 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     ///   (extending the selection to the click point) instead.
     /// - Left drag while pressed moves the cursor (anchor fixed);
     ///   release ends the drag, keeping the extended selection.
-    /// - Clicks in the explorer sidebar (while shown) select that row;
-    ///   clicking the already-selected row again activates it, exactly
-    ///   like Enter (toggles a directory, or opens a file and closes
-    ///   the sidebar). Clicks on the status row or on blank sidebar
-    ///   rows below the last entry are ignored (no entry is drawn
+    /// - Clicks in the explorer sidebar (while shown) select the entry
+    ///   drawn on that row (mapped through the same `visible_window`
+    ///   slice the renderer drew, so windowed trees taller than the
+    ///   terminal click the entry actually shown); clicking the
+    ///   already-selected row again activates it, exactly like Enter
+    ///   (toggles a directory, or opens a file and closes the
+    ///   sidebar). Clicks on the status row or on blank sidebar rows
+    ///   below the last drawn entry are ignored (no entry is drawn
     ///   there, so they must not clamp-activate the last entry).
     /// - The wheel scrolls the document by 3 lines (cursor unmoved);
     ///   over the sidebar it moves the explorer selection, and while
@@ -81,18 +84,25 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             if row >= self.body_rows() {
                 return Ok(Action::None);
             }
-            // Sidebar click: select the clicked row. A click on the
-            // already-selected row activates it, like Enter (toggle a
-            // directory / open a file). Blank rows below the last
-            // drawn entry have no entry to select: ignore them rather
-            // than clamping onto (and potentially activating) the
-            // last entry.
+            // Sidebar click: select the entry drawn on the clicked
+            // row. The renderer windows the sidebar to keep the
+            // selection visible (shared `visible_window` with offset
+            // 0), so the screen row is not a raw entry index once the
+            // tree is taller than the terminal: map it through that
+            // same window, exactly as palette clicks do. A click on
+            // the already-selected drawn row activates it, like Enter
+            // (toggle a directory / open a file). Rows below the last
+            // drawn entry (the window's `end`, which is the entry
+            // count when the list fits the body) have no entry to
+            // select: ignore them rather than clamping onto (and
+            // potentially activating) the last entry.
             let len = self.visible_explorer_entries().len();
-            if row >= len {
+            let (start, end) = self.explorer_sidebar_window(len);
+            let Some(index) = start.checked_add(row).filter(|index| *index < end) else {
                 return Ok(Action::None);
-            }
-            let was_selected = row == self.explorer_selected.min(len - 1);
-            self.explorer_selected = row;
+            };
+            let was_selected = index == self.explorer_selected.min(len - 1);
+            self.explorer_selected = index;
             if was_selected {
                 return self.activate_explorer_selected();
             }

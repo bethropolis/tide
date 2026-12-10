@@ -1630,6 +1630,57 @@ fn explorer_click_on_blank_or_status_row_is_noop() {
 }
 
 #[test]
+fn explorer_click_maps_through_windowed_sidebar() {
+    // Bug fix: the renderer windows the sidebar (shared
+    // `visible_window` with offset 0) so a selection below the fold
+    // slides the drawn window down, but sidebar clicks used the
+    // screen row directly as the entry index. Clicking the first
+    // drawn row therefore selected entry 0 instead of the entry
+    // actually drawn there, and clicking the drawn selected row did
+    // not activate it. Clicks must map through the same window the
+    // renderer drew (like palette clicks already did).
+    //
+    // `make_app` is 40x10 (body height 9). Twenty empty directories
+    // sort d00..d19 (directories first, then name); empty dirs make
+    // activation observable as a collapse toggle with no disk access.
+    let root = PathBuf::from("/root");
+    let entries: Vec<(PathBuf, bool)> = (0..20)
+        .map(|i| (root.join(format!("d{i:02}")), true))
+        .collect();
+    let tree = tide_explorer::ExplorerTree::build(root.clone(), entries);
+    let mut app = make_app("orig").with_explorer(tree);
+    app.handle_event(ctrl_key('e')).expect("open explorer");
+    assert_eq!(app.view().overlay.sidebar.len(), 20);
+    // Page to entry 18: the drawn window is entries 10..19
+    // (`visible_window(20, 18, 0, 9)`), so screen row 0 draws d10.
+    app.handle_event(key(KC::PageDown)).expect("page down");
+    app.handle_event(key(KC::PageDown)).expect("page down");
+    assert_eq!(app.view().overlay.sidebar_selected, 18);
+    app.handle_event(mouse_down(0, 0))
+        .expect("click first drawn row");
+    assert_eq!(
+        app.view().overlay.sidebar_selected,
+        10,
+        "row 0 draws d10 in the windowed sidebar, not entry 0"
+    );
+    assert!(app.is_explorer_open(), "first click must only select");
+    assert_eq!(app.buffer_text(), "orig");
+    // Selection 10 re-windows to entries 2..11, so the selected d10
+    // is drawn on the last body row (8). Clicking that drawn row is
+    // a second click on the selected entry: it activates (collapses
+    // d10) instead of merely selecting entry 8.
+    app.handle_event(mouse_down(0, 8))
+        .expect("click drawn selected row");
+    assert_eq!(app.view().overlay.sidebar_selected, 10);
+    assert!(
+        !app.explorer_expansion().is_expanded(&root.join("d10")),
+        "clicking the drawn selected row must activate it (collapse d10)"
+    );
+    assert!(app.is_explorer_open());
+    assert_eq!(app.buffer_text(), "orig", "toggling must not edit");
+}
+
+#[test]
 fn explorer_reopen_preserves_selection() {
     // Bug fix: Ctrl+E reopening used to reset the selection to row 0.
     let root = PathBuf::from("/root");

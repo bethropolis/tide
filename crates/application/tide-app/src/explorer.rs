@@ -54,6 +54,19 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         }
     }
 
+    /// The `(start, end)` slice of the visible explorer entries the
+    /// renderer actually draws. This is the exact call the Ratatui
+    /// sidebar makes (`visible_window(len, selected, 0, body_height)`,
+    /// with `body_rows()` as the app-side spelling of the body
+    /// height), so mouse hit-testing maps a screen row through the
+    /// same window the pixels came from — screen row 0 is entry
+    /// `start`, not entry 0, once the selection has moved the window
+    /// below the fold. Shared via `tide_render_model::visible_window`
+    /// for the same reason the palette's box/window are shared.
+    pub(crate) fn explorer_sidebar_window(&self, item_count: usize) -> (usize, usize) {
+        tide_render_model::visible_window(item_count, self.explorer_selected, 0, self.body_rows())
+    }
+
     /// Width in cells of the explorer sidebar column as drawn by the
     /// renderer; 0 when no sidebar is shown. Mouse columns left of
     /// this belong to the sidebar; body columns are offset by it.
