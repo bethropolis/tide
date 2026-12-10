@@ -138,12 +138,16 @@ Conventional, non-modal editing, except while the fuzzy palette is open
 
 ### Explorer sidebar — Ctrl+E toggles
 
-Open by default at startup (toggle anytime with `Ctrl+E`). Built from the
-opened file's parent directory (or the current directory), via the
-`ignore`-backed walker with a single-level filesystem fallback, and rebuilt
-whenever the file watcher reports a change in that directory
+Open by default at startup (toggle anytime with `Ctrl+E`). Its root is
+decided once at startup: a directory argument (`tide some/dir`) roots it
+there and opens an empty buffer; a file argument roots it at the file's
+parent; with no argument it is always the current directory (a restored
+session document may still open, but does not move the root). Built via
+the `ignore`-backed walker with a single-level filesystem fallback, and
+rebuilt whenever the file watcher reports a change in that directory
 (collapsed/expanded state and selection are preserved; new directories
-start expanded). Directories start expanded.
+start expanded). Directories start expanded. Opening a file from the
+sidebar leaves it open.
 
 | Key | Action (while sidebar open) |
 |---|---|
@@ -151,7 +155,7 @@ start expanded). Directories start expanded.
 | PageUp / PageDown | Move selection by one visible page (clamped at both ends) |
 | Left | Collapse selected directory (on a file, falls through to cursor movement) |
 | Right | Expand selected directory (on a file, falls through) |
-| Enter | Toggle directory, or open file and close the sidebar |
+| Enter | Toggle directory, or open file (sidebar stays open) |
 | Esc | Close the sidebar (does not quit) |
 | Ctrl+E | Toggle the sidebar |
 
@@ -269,10 +273,10 @@ Not yet wired into the app (library implementations exist):
 ## Limitations
 
 - Palette and explorer file lists are rebuilt on watcher events in the
-  opened file's parent directory (non-recursive: changes in subdirectories
-  do not trigger a rebuild), and opening a file elsewhere does not rebuild
-  the lists (the explorer only expands to reveal the opened path if it is
-  already in the tree).
+  explorer's startup root directory (non-recursive: changes in
+  subdirectories do not trigger a rebuild), and opening a file elsewhere
+  does not rebuild the lists (the explorer only expands to reveal the
+  opened path if it is already in the tree).
 - Palette navigation is Up/Down/PageUp/PageDown/Enter/Esc only (plus
   mouse wheel and click-to-open on a drawn item).
 - Explorer sidebar clicks select a row, and a second click on the
