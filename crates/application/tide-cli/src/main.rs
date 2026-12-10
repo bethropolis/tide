@@ -62,17 +62,15 @@ fn report_cli_error(err: &usage_rs::Error<'_, '_>, argv: &[&std::ffi::OsStr]) ->
 /// (`$XDG_CONFIG_HOME/tide/config.toml`, or `~/.config/tide/config.toml`),
 /// else defaults.
 fn resolve_config(flag: Option<PathBuf>) -> anyhow::Result<tide_config_toml::Config> {
-    if let Some(path) = flag {
-        return tide_config_toml::load(&path)
-            .with_context(|| format!("failed to load config {}", path.display()));
+    // An explicit `--config` path always loads (missing = defaults via
+    // `tide_config_toml::load`); otherwise the per-user config loads
+    // only when it exists.
+    let path = flag.or_else(|| default_config_path().filter(|p| p.exists()));
+    match path {
+        Some(path) => tide_config_toml::load(&path)
+            .with_context(|| format!("failed to load config {}", path.display())),
+        None => Ok(tide_config_toml::Config::default()),
     }
-    if let Some(path) = default_config_path()
-        && path.exists()
-    {
-        return tide_config_toml::load(&path)
-            .with_context(|| format!("failed to load config {}", path.display()));
-    }
-    Ok(tide_config_toml::Config::default())
 }
 
 /// `$XDG_CONFIG_HOME/tide/config.toml` when `XDG_CONFIG_HOME` is set and
@@ -173,23 +171,45 @@ fn main() -> anyhow::Result<()> {
     terminal.start().context("failed to start terminal")?;
 
     let result = run(&mut terminal, path, config);
+    let stop_result = terminal.stop().context("failed to restore terminal");
 
-    terminal.stop().context("failed to restore terminal")?;
-    // Clean exit (the run loop returned the app via Ctrl+Q/Esc): after
-    // the terminal is restored, persist the session. A failed save is
-    // a warning on stderr only — it must never fail the exit code.
-    if let Some(mut app) = result?
-        && let Err(err) = app.save_session_to(&tide_bootstrap::default_session_path())
-    {
-        eprintln!("warning: failed to save session: {err}");
+    // Clean exit (the run loop returned the app via Ctrl+Q/Esc):
+    // persist the session once the terminal stop has been attempted.
+    // A failed save is a warning on stderr only — it must never fail
+    // the exit code — and a failed stop must not lose the session
+    // either: `finish_after_stop` saves first, then propagates the
+    // stop error. An editor error from `run` itself still propagates
+    // first (no session save on failure, as before).
+    let app = result?;
+    finish_after_stop(stop_result, app, |app| {
+        if let Err(err) = app.save_session_to(&tide_bootstrap::default_session_path()) {
+            eprintln!("warning: failed to save session: {err}");
+        }
+    })
+}
+
+/// Saves the session (via `save`) when the run loop exited cleanly,
+/// then propagates the terminal-stop result: a stop failure is
+/// reported to the caller but never prevents the session save that
+/// precedes it.
+fn finish_after_stop<F>(
+    stop_result: anyhow::Result<()>,
+    app: Option<tide_bootstrap::EditorApp>,
+    save: F,
+) -> anyhow::Result<()>
+where
+    F: FnOnce(&mut tide_bootstrap::EditorApp),
+{
+    if let Some(mut app) = app {
+        save(&mut app);
     }
-    Ok(())
+    stop_result
 }
 
 /// Runs the editor loop. Returns the app on a clean exit (Ctrl+Q/Esc)
-/// so the caller can persist the session after terminal restore;
-/// errors (including editor errors) propagate with `None` semantics
-/// via `?`, i.e. no session save is attempted on failure.
+/// so the caller can persist the session after the terminal stop;
+/// editor errors propagate via `?` and no session save is attempted
+/// on failure.
 fn run(
     terminal: &mut tide_bootstrap::CrosstermTerminal,
     path: Option<PathBuf>,
@@ -383,5 +403,31 @@ mod tests {
         watcher.fail_watch = false;
         reaim_watcher(&mut watcher, &mut watched, Some(Path::new("/a/note.md")));
         assert_eq!(watched, Some(PathBuf::from("/a")));
+    }
+
+    #[test]
+    fn stop_failure_still_persists_session_and_propagates_error() {
+        // Bug fix: a failed terminal stop used to abort `main` before
+        // the session save, losing the session on an otherwise clean
+        // exit. The save now happens first; the stop error propagates.
+        let dir = std::env::temp_dir().join(format!(
+            "tide-cli-test-stop-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let app = tide_bootstrap::build_app(Some(dir.join("note.md")), 40, 10).expect("build app");
+        let session_path = dir.join("session.toml");
+        let result = finish_after_stop(Err(anyhow::anyhow!("stop boom")), Some(app), |app| {
+            app.save_session_to(&session_path).expect("save session");
+        });
+        assert!(result.is_err(), "stop error must propagate: {result:?}");
+        assert!(
+            session_path.exists(),
+            "session must be persisted despite the stop failure"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

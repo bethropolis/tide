@@ -3,20 +3,19 @@
 //! Domain crates depend only on Tide-owned contracts; this crate is where
 //! `crop`, `pulldown-cmark`, `crossterm`, and `ratatui` implementations are
 //! chosen. Feature providers (search, syntax, vfs/walker, config, watch,
-//! clipboard, session) are likewise selected and wired here; the plugin
-//! host is constructed deny-all (contracts only, no plugin execution).
+//! clipboard, session) are likewise selected and wired here.
+//!
+//! Only the types callers need to name are re-exported: the concrete
+//! terminal and theme (named in `build_terminal` / `draw_frame`
+//! signatures), the app error/action types, and the session path
+//! helper the CLI persists through. Other concrete providers
+//! (clipboard, search, syntax, vfs, walker, watcher) stay private
+//! wiring details selected inside `build_app_with_config`.
 
-pub use tide_app::{Action, App, AppError};
-pub use tide_clipboard_arboard::ArboardClipboard;
-pub use tide_config_toml::Config as LoadedConfig;
-pub use tide_search_nucleo::NucleoFuzzyMatcher;
+pub use tide_app::{Action, AppError};
 pub use tide_session::{Session, default_session_path};
-pub use tide_syntax_syntect::SyntectHighlighter;
 pub use tide_terminal_crossterm::CrosstermTerminal;
 pub use tide_theme::Theme;
-pub use tide_vfs_std::StdFileSystem;
-pub use tide_walker_ignore::IgnoreWalker;
-pub use tide_watch_notify::NotifyWatcher;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -24,9 +23,15 @@ use std::sync::Arc;
 use tide_app::App as TideApp;
 use tide_buffer_crop::CropBuffer;
 use tide_clipboard_api::MemoryClipboard;
+use tide_clipboard_arboard::ArboardClipboard;
 use tide_markdown_pulldown::PulldownParser;
+use tide_search_nucleo::NucleoFuzzyMatcher;
+use tide_syntax_syntect::SyntectHighlighter;
 use tide_vfs_api::VirtualFileSystem;
+use tide_vfs_std::StdFileSystem;
 use tide_walker_api::{WalkOptions, Walker};
+use tide_walker_ignore::IgnoreWalker;
+use tide_watch_notify::NotifyWatcher;
 
 /// The concrete editor application type produced by bootstrap.
 pub type EditorApp = TideApp<CropBuffer, PulldownParser>;
@@ -152,7 +157,7 @@ fn choose_initial_path(
 /// Which clipboard backend the composition root wires, decided by
 /// probing the system backend (see [`choose_clipboard`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ClipboardChoice {
+pub(crate) enum ClipboardChoice {
     /// The system clipboard via arboard (`ArboardClipboard::probe` ok).
     Arboard,
     /// The in-process fallback (`MemoryClipboard`); used headless.
@@ -162,7 +167,7 @@ pub enum ClipboardChoice {
 /// Pure selection rule for [`ClipboardChoice`]: a successful probe
 /// picks arboard, any probe failure picks the memory clipboard.
 #[must_use]
-pub fn choose_clipboard(probe_ok: bool) -> ClipboardChoice {
+pub(crate) fn choose_clipboard(probe_ok: bool) -> ClipboardChoice {
     if probe_ok {
         ClipboardChoice::Arboard
     } else {
@@ -282,7 +287,7 @@ pub fn theme_for_config(config: &tide_config_model::Config) -> Theme {
 /// including an empty string, should an unvalidated [`tide_config_model::Config`]
 /// reach here — falls back to [`tracing::Level::WARN`].
 #[must_use]
-pub fn tracing_level_for(log_level: &str) -> tracing::Level {
+pub(crate) fn tracing_level_for(log_level: &str) -> tracing::Level {
     let level = log_level.trim();
     if level.eq_ignore_ascii_case("error") {
         tracing::Level::ERROR
@@ -324,25 +329,25 @@ pub fn init_logging(config: &tide_config_model::Config) {
 
 /// Fuzzy search provider (nucleo behind `tide-search-api`).
 #[must_use]
-pub fn fuzzy_matcher() -> NucleoFuzzyMatcher {
+fn fuzzy_matcher() -> NucleoFuzzyMatcher {
     NucleoFuzzyMatcher::new()
 }
 
 /// Syntax highlighting provider (syntect behind `tide-syntax-api`).
 #[must_use]
-pub fn syntax_highlighter() -> SyntectHighlighter {
+fn syntax_highlighter() -> SyntectHighlighter {
     SyntectHighlighter::new()
 }
 
 /// Filesystem provider (std behind `tide-vfs-api`).
 #[must_use]
-pub fn file_system() -> StdFileSystem {
+fn file_system() -> StdFileSystem {
     StdFileSystem::new()
 }
 
 /// File walker provider (`ignore` behind `tide-walker-api`).
 #[must_use]
-pub fn walker() -> IgnoreWalker {
+fn walker() -> IgnoreWalker {
     IgnoreWalker::new()
 }
 
@@ -351,24 +356,6 @@ pub fn walker() -> IgnoreWalker {
 pub fn watcher()
 -> Result<(NotifyWatcher, tide_watch_api::WatchReceiver), tide_watch_api::WatchError> {
     NotifyWatcher::with_channel()
-}
-
-/// Clipboard provider (arboard behind `tide-clipboard-api`).
-pub fn clipboard() -> Result<ArboardClipboard, tide_clipboard_api::ClipboardError> {
-    ArboardClipboard::new()
-}
-
-/// loads typed configuration from a TOML path (missing file = defaults).
-pub fn load_config(
-    path: &std::path::Path,
-) -> Result<LoadedConfig, tide_config_toml::ConfigTomlError> {
-    tide_config_toml::load(path)
-}
-
-/// A deny-all plugin host (no plugins granted until the app grants them).
-#[must_use]
-pub fn plugin_host() -> tide_plugin_host::PluginHost {
-    tide_plugin_host::PluginHost::new()
 }
 
 /// Draws one frame through the Ratatui adapter.

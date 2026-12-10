@@ -1,0 +1,1664 @@
+use std::path::PathBuf;
+
+use tide_buffer_api::SourceRange;
+use tide_session::{DocumentViewState, Session};
+use tide_terminal_api::TerminalEvent;
+
+use crate::{Action, App};
+use tide_buffer_crop::CropBuffer;
+use tide_markdown_pulldown::PulldownParser;
+use tide_terminal_api::{KeyCode as KC, KeyEvent as KE};
+
+fn make_app(source: &str) -> App<CropBuffer, PulldownParser> {
+    App::new(
+        CropBuffer::from_text(source),
+        PulldownParser::new(),
+        None,
+        40,
+        10,
+    )
+    .expect("app")
+}
+
+fn key(code: KC) -> TerminalEvent {
+    TerminalEvent::Key(KE {
+        code,
+        modifiers: tide_terminal_api::Modifiers::from_bits(0),
+    })
+}
+
+fn ctrl_key(c: char) -> TerminalEvent {
+    TerminalEvent::Key(KE {
+        code: KC::Char(c),
+        modifiers: tide_terminal_api::Modifiers::from_bits(0)
+            .union(tide_terminal_api::Modifiers::CONTROL),
+    })
+}
+
+fn alt_enter() -> TerminalEvent {
+    TerminalEvent::Key(KE {
+        code: KC::Enter,
+        modifiers: tide_terminal_api::Modifiers::ALT,
+    })
+}
+
+fn shift_key(code: KC) -> TerminalEvent {
+    TerminalEvent::Key(KE {
+        code,
+        modifiers: tide_terminal_api::Modifiers::from_bits(0)
+            .union(tide_terminal_api::Modifiers::SHIFT),
+    })
+}
+
+fn mouse(kind: tide_terminal_api::MouseEventKind, column: u16, row: u16) -> TerminalEvent {
+    TerminalEvent::Mouse(tide_terminal_api::MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: tide_terminal_api::Modifiers::from_bits(0),
+    })
+}
+
+fn mouse_down(column: u16, row: u16) -> TerminalEvent {
+    mouse(
+        tide_terminal_api::MouseEventKind::Down(tide_terminal_api::MouseButton::Left),
+        column,
+        row,
+    )
+}
+
+fn mouse_drag(column: u16, row: u16) -> TerminalEvent {
+    mouse(
+        tide_terminal_api::MouseEventKind::Drag(tide_terminal_api::MouseButton::Left),
+        column,
+        row,
+    )
+}
+
+fn mouse_up(column: u16, row: u16) -> TerminalEvent {
+    mouse(
+        tide_terminal_api::MouseEventKind::Up(tide_terminal_api::MouseButton::Left),
+        column,
+        row,
+    )
+}
+
+#[test]
+fn typing_inserts_and_backspace_deletes_grapheme() {
+    let mut app = make_app("héllo");
+    // cursor at 0; move right twice (h, é), insert X between é and l.
+    app.handle_event(key(KC::Right)).expect("right");
+    app.handle_event(key(KC::Right)).expect("right");
+    app.handle_event(key(KC::Char('X'))).expect("type");
+    assert_eq!(app.buffer_text(), "héXllo");
+    app.handle_event(key(KC::Backspace)).expect("backspace");
+    assert_eq!(app.buffer_text(), "héllo");
+    assert_eq!(app.cursor_byte(), "hé".len());
+}
+
+#[test]
+fn undo_redo_via_keys() {
+    let mut app = make_app("ab");
+    app.handle_event(ctrl_key('z')).expect("undo noop");
+    app.handle_event(key(KC::End)).expect("end");
+    app.handle_event(key(KC::Char('c'))).expect("type");
+    assert_eq!(app.buffer_text(), "abc");
+    app.handle_event(ctrl_key('z')).expect("undo");
+    assert_eq!(app.buffer_text(), "ab");
+    app.handle_event(ctrl_key('y')).expect("redo");
+    assert_eq!(app.buffer_text(), "abc");
+}
+
+#[test]
+fn ctrl_q_quits_and_ctrl_s_saves() {
+    let dir = std::env::temp_dir().join(format!("tide-app-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let path = dir.join("note.md");
+    let mut app = App::new(
+        CropBuffer::from_text("# Hi\n"),
+        PulldownParser::new(),
+        Some(path.clone()),
+        40,
+        10,
+    )
+    .expect("app");
+    app.handle_event(key(KC::End)).expect("end");
+    app.handle_event(key(KC::Right)).expect("past newline");
+    app.handle_event(key(KC::Char('!'))).expect("type");
+    assert!(app.is_modified());
+    app.handle_event(ctrl_key('s')).expect("save");
+    assert!(!app.is_modified());
+    assert_eq!(std::fs::read_to_string(&path).expect("saved"), "# Hi\n!");
+    assert_eq!(app.handle_event(ctrl_key('q')).expect("quit"), Action::Quit);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn shift_arrows_extend_and_shrink_selection() {
+    let mut app = make_app("héllo");
+    assert_eq!(app.selection(), None);
+    // Extend over "h" then "é" (one grapheme, two bytes).
+    app.handle_event(shift_key(KC::Right)).expect("extend");
+    assert_eq!(app.selected_text(), "h");
+    app.handle_event(shift_key(KC::Right)).expect("extend");
+    assert_eq!(
+        app.selection(),
+        Some(SourceRange {
+            start: 0,
+            end: "hé".len()
+        })
+    );
+    assert_eq!(app.selected_text(), "hé");
+    // Shrinking back onto the anchor empties the selection.
+    app.handle_event(shift_key(KC::Left)).expect("shrink");
+    app.handle_event(shift_key(KC::Left)).expect("shrink");
+    assert_eq!(app.selection(), None);
+    assert_eq!(app.cursor_byte(), 0);
+}
+
+#[test]
+fn typing_replaces_selection_and_undoes_atomically() {
+    let mut app = make_app("hello");
+    app.handle_event(key(KC::Right)).expect("right");
+    app.handle_event(shift_key(KC::Right)).expect("extend");
+    app.handle_event(shift_key(KC::Right)).expect("extend");
+    assert_eq!(app.selected_text(), "el");
+    app.handle_event(key(KC::Char('X'))).expect("type over");
+    assert_eq!(app.buffer_text(), "hXlo");
+    assert_eq!(app.selection(), None);
+    assert_eq!(app.cursor_byte(), "hX".len());
+    app.handle_event(ctrl_key('z')).expect("undo");
+    assert_eq!(app.buffer_text(), "hello");
+    app.handle_event(ctrl_key('y')).expect("redo");
+    assert_eq!(app.buffer_text(), "hXlo");
+}
+
+#[test]
+fn backspace_and_delete_remove_selection() {
+    let mut app = make_app("abcdef");
+    app.handle_event(ctrl_key('a')).expect("select all");
+    assert_eq!(app.selected_text(), "abcdef");
+    app.handle_event(key(KC::Backspace)).expect("backspace");
+    assert_eq!(app.buffer_text(), "");
+    assert_eq!(app.selection(), None);
+
+    let mut app = make_app("abcdef");
+    app.handle_event(key(KC::Right)).expect("right");
+    app.handle_event(shift_key(KC::Right)).expect("extend");
+    app.handle_event(key(KC::Delete)).expect("delete");
+    assert_eq!(app.buffer_text(), "acdef");
+    assert_eq!(app.cursor_byte(), 1);
+}
+
+#[test]
+fn plain_left_right_collapse_selection_to_edge() {
+    let mut app = make_app("hello");
+    app.handle_event(key(KC::Right)).expect("right");
+    app.handle_event(shift_key(KC::Right)).expect("extend");
+    app.handle_event(shift_key(KC::Right)).expect("extend");
+    // Selection is "el" (bytes 1..3); Left collapses, does not delete.
+    app.handle_event(key(KC::Left)).expect("left");
+    assert_eq!(app.buffer_text(), "hello");
+    assert_eq!(app.selection(), None);
+    assert_eq!(app.cursor_byte(), 1);
+    // Re-select, then Right collapses to the end.
+    app.handle_event(shift_key(KC::Right)).expect("extend");
+    app.handle_event(shift_key(KC::Right)).expect("extend");
+    app.handle_event(key(KC::Right)).expect("right");
+    assert_eq!(app.cursor_byte(), 3);
+    assert_eq!(app.selection(), None);
+}
+
+#[test]
+fn shift_end_and_ctrl_a_extend_selection() {
+    let mut app = make_app("ab\ncdef");
+    app.handle_event(shift_key(KC::End)).expect("shift+end");
+    assert_eq!(app.selected_text(), "ab");
+    app.handle_event(ctrl_key('a')).expect("select all");
+    assert_eq!(app.selected_text(), "ab\ncdef");
+    // Selection reaches the render model via layout spans, not the view.
+    let selected_texts: String = app
+        .view()
+        .model
+        .lines
+        .iter()
+        .flat_map(|line| line.spans.iter())
+        .filter(|span| span.style == "selection")
+        .map(|span| span.text.as_str())
+        .collect();
+    assert_eq!(selected_texts, "abcdef");
+    app.handle_event(key(KC::Char('x'))).expect("replace all");
+    assert_eq!(app.buffer_text(), "x");
+}
+
+#[test]
+fn paste_replaces_selection() {
+    let mut app = make_app("hello");
+    app.handle_event(ctrl_key('a')).expect("select all");
+    app.handle_event(TerminalEvent::Paste("bye".to_owned()))
+        .expect("paste");
+    assert_eq!(app.buffer_text(), "bye");
+    assert_eq!(app.selection(), None);
+}
+
+/// Clipboard double backed by shared state, plus a failing variant.
+#[derive(Clone)]
+struct SharedClipboard(std::sync::Arc<std::sync::Mutex<String>>);
+
+impl tide_clipboard_api::Clipboard for SharedClipboard {
+    fn get_text(&mut self) -> Result<String, tide_clipboard_api::ClipboardError> {
+        let text = self.0.lock().expect("lock").clone();
+        if text.is_empty() {
+            Err(tide_clipboard_api::ClipboardError::ContentNotAvailable)
+        } else {
+            Ok(text)
+        }
+    }
+
+    fn set_text(&mut self, text: &str) -> Result<(), tide_clipboard_api::ClipboardError> {
+        *self.0.lock().expect("lock") = text.to_owned();
+        Ok(())
+    }
+}
+
+struct FailingClipboard;
+
+impl tide_clipboard_api::Clipboard for FailingClipboard {
+    fn get_text(&mut self) -> Result<String, tide_clipboard_api::ClipboardError> {
+        Err(tide_clipboard_api::ClipboardError::Unavailable(
+            "no display".to_owned(),
+        ))
+    }
+
+    fn set_text(&mut self, _text: &str) -> Result<(), tide_clipboard_api::ClipboardError> {
+        Err(tide_clipboard_api::ClipboardError::Unavailable(
+            "no display".to_owned(),
+        ))
+    }
+}
+
+/// Selects the first `n` graphemes (Shift+Right from the start).
+fn select_range(app: &mut App<CropBuffer, PulldownParser>, n: usize) {
+    for _ in 0..n {
+        app.handle_event(shift_key(KC::Right)).expect("extend");
+    }
+}
+
+#[test]
+fn copy_is_non_destructive_and_ctrl_v_pastes_yank() {
+    let mut app = make_app("hello");
+    select_range(&mut app, 2); // no provider: yank buffer only
+    app.handle_event(ctrl_key('c')).expect("copy");
+    assert_eq!(app.buffer_text(), "hello");
+    assert!(!app.is_modified(), "copy must not mark the buffer edited");
+    assert_eq!(app.yanked_text(), "he");
+    assert_eq!(app.selected_text(), "he", "copy keeps the selection");
+    app.handle_event(key(KC::End)).expect("end");
+    app.handle_event(ctrl_key('v')).expect("paste");
+    assert_eq!(app.buffer_text(), "hellohe");
+}
+
+#[test]
+fn cut_deletes_selection_undoably_and_paste_reinserts() {
+    let mut app = make_app("hello");
+    select_range(&mut app, 2);
+    app.handle_event(ctrl_key('x')).expect("cut");
+    assert_eq!(app.buffer_text(), "llo");
+    assert_eq!(app.yanked_text(), "he");
+    assert_eq!(app.selection(), None);
+    app.handle_event(ctrl_key('z')).expect("undo cut");
+    assert_eq!(app.buffer_text(), "hello");
+    app.handle_event(ctrl_key('v')).expect("paste cut text");
+    assert_eq!(app.buffer_text(), "hehello");
+}
+
+#[test]
+fn copy_writes_provider_and_paste_prefers_provider_text() {
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let mut app = make_app("hello").with_clipboard(SharedClipboard(shared.clone()));
+    select_range(&mut app, 2);
+    app.handle_event(ctrl_key('c')).expect("copy");
+    assert_eq!(*shared.lock().expect("lock"), "he");
+    // Simulate another app copying "OUT" meanwhile: Ctrl+V pastes it,
+    // replacing the still-active selection atomically.
+    *shared.lock().expect("lock") = "OUT".to_owned();
+    app.handle_event(ctrl_key('v')).expect("paste");
+    assert_eq!(app.buffer_text(), "OUTllo");
+    assert_eq!(app.yanked_text(), "he", "yank is not clobbered by paste");
+    app.handle_event(ctrl_key('z')).expect("undo paste");
+    assert_eq!(app.buffer_text(), "hello");
+}
+
+#[test]
+fn failing_provider_falls_back_to_yank() {
+    let mut app = make_app("ab").with_clipboard(FailingClipboard);
+    app.handle_event(ctrl_key('a')).expect("select all");
+    app.handle_event(ctrl_key('c')).expect("copy");
+    assert_eq!(app.yanked_text(), "ab");
+    app.handle_event(key(KC::End)).expect("end");
+    app.handle_event(ctrl_key('v')).expect("paste via yank");
+    assert_eq!(app.buffer_text(), "abab");
+}
+
+#[test]
+fn copy_cut_and_paste_without_selection_or_text_are_noops() {
+    let mut app = make_app("x");
+    app.handle_event(ctrl_key('c')).expect("copy noop");
+    assert!(
+        app.status().contains("Nothing selected"),
+        "{}",
+        app.status()
+    );
+    app.handle_event(ctrl_key('x')).expect("cut noop");
+    assert_eq!(app.buffer_text(), "x");
+    assert!(!app.is_modified());
+    app.handle_event(ctrl_key('v')).expect("paste noop");
+    assert_eq!(app.buffer_text(), "x");
+    assert!(!app.is_modified());
+}
+
+#[test]
+fn save_without_path_is_graceful() {
+    let mut app = make_app("x");
+    app.handle_event(ctrl_key('s')).expect("save noop");
+    assert!(
+        app.status().contains("cannot save"),
+        "status: {}",
+        app.status()
+    );
+}
+
+fn unique_temp_dir(label: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!(
+        "tide-app-test-{label}-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    dir
+}
+
+#[test]
+fn selection_is_styled_in_view_model_spans() {
+    let mut app = make_app("hello");
+    app.handle_event(key(KC::Right)).expect("right");
+    app.handle_event(shift_key(KC::Right)).expect("extend");
+    app.handle_event(shift_key(KC::Right)).expect("extend");
+    assert_eq!(app.selected_text(), "el");
+    let view = app.view();
+    let line_texts: Vec<&str> = view.model.lines[0]
+        .spans
+        .iter()
+        .map(|span| span.text.as_str())
+        .collect();
+    let styles: Vec<&str> = view.model.lines[0]
+        .spans
+        .iter()
+        .map(|span| span.style.as_str())
+        .collect();
+    assert_eq!(line_texts, ["h", "el", "lo"], "model: {:?}", view.model);
+    assert_eq!(styles[1], "selection");
+}
+
+#[test]
+fn config_tab_width_reaches_layout() {
+    let mut config = tide_config_model::Config::default();
+    config.editor.tab_width = 8;
+    let mut app = make_app("a\tb").with_config(config);
+    // Cursor starts inside the paragraph, so its source (with the
+    // tab expanded to the configured width) is revealed.
+    let text = app.view().model.lines[0].text();
+    assert_eq!(text, "a        b", "8-cell tab expansion: {text:?}");
+    assert_eq!(app.config().editor.tab_width, 8);
+    // Sanity: the default (4) expands narrower.
+    let default_app = make_app("a\tb");
+    assert_eq!(default_app.view().model.lines[0].text(), "a    b");
+    let _ = &mut app;
+}
+
+/// Thirty short lines (7 source bytes each), so model line `n`
+/// starts at byte `7 * n` and the cursor (column 0) sits there.
+/// `make_app` is 10 rows high, i.e. a 9-row body.
+fn numbered_lines(count: usize) -> String {
+    (0..count).map(|i| format!("line{i:02}\n")).collect()
+}
+
+fn app_with_scroll_off(source: &str, scroll_off: usize) -> App<CropBuffer, PulldownParser> {
+    let mut config = tide_config_model::Config::default();
+    config.editor.scroll_off = scroll_off;
+    make_app(source).with_config(config)
+}
+
+fn move_cursor(app: &mut App<CropBuffer, PulldownParser>, code: KC, count: usize) {
+    for _ in 0..count {
+        app.handle_event(key(code.clone())).expect("cursor move");
+    }
+}
+
+#[test]
+fn scroll_off_keeps_context_lines_around_cursor() {
+    let mut app = app_with_scroll_off(&numbered_lines(30), 3);
+    // Down to line 10: the window only starts scrolling once the
+    // cursor would come within 3 lines of the bottom edge, leaving
+    // lines 11-13 visible below it (window 5..=13, cursor row 5).
+    move_cursor(&mut app, KC::Down, 10);
+    assert_eq!(app.cursor_byte(), 70, "cursor on line 10");
+    assert_eq!(app.view().scroll_line, 5);
+    // Back up to line 4: symmetrically, 3 lines stay visible above
+    // the cursor (window 1..=9, cursor row 3).
+    move_cursor(&mut app, KC::Up, 6);
+    assert_eq!(app.cursor_byte(), 28, "cursor on line 4");
+    assert_eq!(app.view().scroll_line, 1);
+}
+
+#[test]
+fn scroll_off_zero_preserves_minimal_scrolling() {
+    let mut app = app_with_scroll_off(&numbered_lines(30), 0);
+    // With no margin the cursor pins to the bottom edge it crosses:
+    // line 9 is the first line past the 9-row window.
+    move_cursor(&mut app, KC::Down, 9);
+    assert_eq!(app.cursor_byte(), 63, "cursor on line 9");
+    assert_eq!(app.view().scroll_line, 1);
+    move_cursor(&mut app, KC::Down, 3);
+    assert_eq!(app.view().scroll_line, 4, "cursor on line 12");
+    // And to the top edge on the way back up.
+    move_cursor(&mut app, KC::Up, 9);
+    assert_eq!(app.cursor_byte(), 21, "cursor on line 3");
+    assert_eq!(app.view().scroll_line, 3);
+}
+
+#[test]
+fn scroll_off_huge_value_clamps_to_half_body_height() {
+    // Body height 9 -> margin clamps to (9 - 1) / 2 = 4, however
+    // large the configured value is.
+    let mut app = app_with_scroll_off(&numbered_lines(30), usize::MAX);
+    move_cursor(&mut app, KC::Down, 10);
+    assert_eq!(app.cursor_byte(), 70, "cursor on line 10");
+    assert_eq!(app.view().scroll_line, 6, "window 6..=14, cursor row 4");
+    // At the end of the document the window clamps to the last full
+    // page instead of overscrolling past the final line.
+    move_cursor(&mut app, KC::Down, 25);
+    let view = app.view();
+    let max_scroll = view.model.line_count().saturating_sub(9);
+    assert_eq!(view.scroll_line, max_scroll);
+    let (line, _) = view.cursor.expect("cursor mapped");
+    assert!(
+        (view.scroll_line..view.scroll_line + 9).contains(&line),
+        "cursor line {line} inside window starting {}",
+        view.scroll_line
+    );
+}
+
+#[test]
+fn scroll_off_change_via_with_config_applies_on_next_cursor_move() {
+    let mut app = app_with_scroll_off(&numbered_lines(30), 0);
+    move_cursor(&mut app, KC::Down, 12);
+    assert_eq!(app.view().scroll_line, 4, "minimal scrolling at line 12");
+
+    let mut config = tide_config_model::Config::default();
+    config.editor.scroll_off = 3;
+    let mut app = app.with_config(config);
+    assert_eq!(app.config().editor.scroll_off, 3);
+    // `with_config` refreshes but does not itself scroll; the next
+    // cursor move runs `ensure_cursor_visible` with the new margin,
+    // scrolling so 3 lines remain below the cursor (window 8..=16).
+    move_cursor(&mut app, KC::Down, 1);
+    assert_eq!(app.cursor_byte(), 91, "cursor on line 13");
+    assert_eq!(app.view().scroll_line, 8);
+}
+
+#[test]
+fn palette_open_filter_and_enter_opens_file() {
+    let dir = unique_temp_dir("palette");
+    let alpha = dir.join("alpha.md");
+    let alpine = dir.join("alpine.md");
+    let beta = dir.join("beta.md");
+    std::fs::write(&alpha, "alpha body").expect("write alpha");
+    std::fs::write(&alpine, "alpine body").expect("write alpine");
+    std::fs::write(&beta, "beta body").expect("write beta");
+    let files = vec![alpha.clone(), alpine.clone(), beta];
+
+    let mut app = make_app("").with_files(files);
+    app.handle_event(ctrl_key('p')).expect("open palette");
+    assert!(app.is_palette_open());
+    {
+        let view = app.view();
+        let palette = view.overlay.palette.as_ref().expect("palette");
+        assert_eq!(palette.query, "");
+        assert_eq!(palette.items.len(), 3, "empty query = all files");
+        assert_eq!(palette.selected, 0);
+    }
+    // Typing filters (substring fallback) and must not touch buffer.
+    for c in "alp".chars() {
+        app.handle_event(key(KC::Char(c))).expect("type query");
+    }
+    assert_eq!(app.buffer_text(), "");
+    {
+        let view = app.view();
+        let palette = view.overlay.palette.as_ref().expect("palette");
+        assert_eq!(palette.query, "alp");
+        assert_eq!(
+            palette.items,
+            vec![alpha.display().to_string(), alpine.display().to_string()]
+        );
+    }
+    // Backspace widens the filter again.
+    app.handle_event(key(KC::Backspace)).expect("backspace");
+    {
+        let view = app.view();
+        assert_eq!(view.overlay.palette.as_ref().expect("palette").query, "al");
+    }
+    // Down selects alpine; Enter opens it and closes the palette.
+    app.handle_event(key(KC::Down)).expect("down");
+    app.handle_event(key(KC::Enter)).expect("enter opens");
+    assert!(!app.is_palette_open());
+    assert_eq!(app.buffer_text(), "alpine body");
+    assert_eq!(app.path(), Some(&alpine));
+    assert!(!app.is_modified());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn palette_esc_closes_without_opening_and_up_down_clamp() {
+    let dir = unique_temp_dir("palette-esc");
+    let a = dir.join("a.md");
+    let b = dir.join("b.md");
+    std::fs::write(&a, "a").expect("write a");
+    std::fs::write(&b, "b").expect("write b");
+    let mut app = make_app("orig").with_files(vec![a, b]);
+    app.handle_event(ctrl_key('p')).expect("open");
+    app.handle_event(key(KC::Up)).expect("up clamps at 0");
+    assert_eq!(app.view().overlay.palette.as_ref().expect("p").selected, 0);
+    app.handle_event(key(KC::Down)).expect("down");
+    app.handle_event(key(KC::Down)).expect("down clamps at end");
+    assert_eq!(app.view().overlay.palette.as_ref().expect("p").selected, 1);
+    app.handle_event(key(KC::Esc)).expect("esc closes");
+    assert!(!app.is_palette_open());
+    assert_eq!(app.buffer_text(), "orig");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn palette_page_up_down_move_by_visible_page_and_clamp() {
+    // `make_app` is 40x10: body height 9, so the palette shows
+    // 9 - 3 = 6 rows and one page step is 6 items.
+    let files: Vec<PathBuf> = (0..20)
+        .map(|i| PathBuf::from(format!("/x/f{i:02}.md")))
+        .collect();
+    let mut app = make_app("orig").with_files(files);
+    app.handle_event(ctrl_key('p')).expect("open");
+    let selected = |app: &App<CropBuffer, PulldownParser>| {
+        app.view().overlay.palette.as_ref().expect("p").selected
+    };
+    assert_eq!(selected(&app), 0);
+    app.handle_event(key(KC::PageDown)).expect("page down");
+    assert_eq!(selected(&app), 6);
+    app.handle_event(key(KC::PageDown)).expect("page down");
+    assert_eq!(selected(&app), 12);
+    // PageDown clamps at the last item instead of wrapping.
+    app.handle_event(key(KC::PageDown)).expect("page down");
+    app.handle_event(key(KC::PageDown))
+        .expect("page down clamps");
+    assert_eq!(selected(&app), 19);
+    // The selection stays inside the drawn window at the end.
+    let palette = app.view().overlay.palette.clone().expect("p");
+    assert!(
+        palette.selected >= palette.scroll_offset && palette.selected < palette.scroll_offset + 6,
+        "selected {} outside window at {}",
+        palette.selected,
+        palette.scroll_offset
+    );
+    app.handle_event(key(KC::PageUp)).expect("page up");
+    assert_eq!(selected(&app), 13);
+    // PageUp clamps at the first item instead of wrapping.
+    for _ in 0..3 {
+        app.handle_event(key(KC::PageUp)).expect("page up clamps");
+    }
+    assert_eq!(selected(&app), 0);
+    assert_eq!(app.buffer_text(), "orig", "paging must not edit");
+    app.handle_event(key(KC::Esc)).expect("esc closes");
+    assert!(!app.is_palette_open());
+}
+
+#[test]
+fn palette_paging_with_no_matches_is_a_noop() {
+    let mut app = make_app("orig");
+    app.handle_event(ctrl_key('p')).expect("open");
+    assert!(
+        app.view()
+            .overlay
+            .palette
+            .as_ref()
+            .expect("p")
+            .items
+            .is_empty()
+    );
+    app.handle_event(key(KC::PageDown))
+        .expect("page down on empty");
+    app.handle_event(key(KC::PageUp)).expect("page up on empty");
+    let palette = app.view().overlay.palette.clone().expect("p");
+    assert_eq!(palette.selected, 0);
+    assert_eq!(palette.scroll_offset, 0);
+    assert_eq!(app.buffer_text(), "orig", "paging must not edit");
+    app.handle_event(key(KC::Esc)).expect("esc closes");
+    assert!(!app.is_palette_open());
+}
+
+#[test]
+fn palette_click_on_item_opens_it() {
+    // `make_app` is 40x10 (body height 9). With 3 matches the
+    // centred palette box is 24x6 at (8, 1): border row 1, prompt
+    // row 2, items on rows 3..=5 (see `palette_box_geometry`).
+    let dir = unique_temp_dir("palette-click");
+    let alpha = dir.join("alpha.md");
+    let alpine = dir.join("alpine.md");
+    let beta = dir.join("beta.md");
+    std::fs::write(&alpha, "alpha body").expect("write alpha");
+    std::fs::write(&alpine, "alpine body").expect("write alpine");
+    std::fs::write(&beta, "beta body").expect("write beta");
+    let mut app = make_app("orig").with_files(vec![alpha, alpine.clone(), beta]);
+    app.handle_event(ctrl_key('p')).expect("open palette");
+    // Second drawn item (row 4) is not the keyboard selection (0).
+    app.handle_event(mouse_down(10, 4)).expect("click alpine");
+    assert!(!app.is_palette_open());
+    assert_eq!(app.buffer_text(), "alpine body");
+    assert_eq!(app.path(), Some(&alpine));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn palette_clicks_off_items_are_noops() {
+    let dir = unique_temp_dir("palette-click-noop");
+    let alpha = dir.join("alpha.md");
+    std::fs::write(&alpha, "alpha body").expect("write alpha");
+    let mut app = make_app("orig").with_files(vec![alpha.clone()]);
+    app.handle_event(ctrl_key('p')).expect("open palette");
+    // 1 match: box is 24x4 at (8, 2) — border row 2, prompt
+    // row 3, the single item on row 4, bottom border row 5.
+    for (column, row) in [(0, 0), (10, 3), (2, 4), (10, 5), (39, 9)] {
+        assert_eq!(
+            app.handle_event(mouse_down(column, row)).expect("click"),
+            Action::None,
+            "click at ({column}, {row}) must not act"
+        );
+        assert!(app.is_palette_open(), "palette stays open");
+        assert_eq!(app.buffer_text(), "orig", "no-op click must not edit");
+        assert_eq!(app.view().overlay.palette.as_ref().expect("p").selected, 0);
+    }
+    // The one drawn item still opens.
+    app.handle_event(mouse_down(10, 4)).expect("click alpha");
+    assert!(!app.is_palette_open());
+    assert_eq!(app.buffer_text(), "alpha body");
+    assert_eq!(app.path(), Some(&alpha));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // An empty palette ignores clicks at the would-be item row.
+    let mut app = make_app("orig");
+    app.handle_event(ctrl_key('p')).expect("open empty palette");
+    assert_eq!(
+        app.handle_event(mouse_down(20, 4)).expect("click empty"),
+        Action::None
+    );
+    assert!(app.is_palette_open());
+    assert_eq!(app.buffer_text(), "orig");
+}
+
+#[test]
+fn palette_click_uses_scrolled_window() {
+    // 20 matches in a 40x10 terminal: the box fills the body
+    // (height 9 at y = 0), showing 6 items from row 2. One
+    // PageDown moves the selection to 6 and scrolls the window
+    // to start at 1, so the first drawn row is item 1, not 0.
+    let dir = unique_temp_dir("palette-click-window");
+    let mut files = Vec::new();
+    for i in 0..20 {
+        let path = dir.join(format!("f{i:02}.md"));
+        std::fs::write(&path, format!("body {i:02}")).expect("write");
+        files.push(path);
+    }
+    let mut app = make_app("orig").with_files(files);
+    app.handle_event(ctrl_key('p')).expect("open palette");
+    app.handle_event(key(KC::PageDown)).expect("page down");
+    {
+        let palette = app.view().overlay.palette.clone().expect("p");
+        assert_eq!(palette.selected, 6);
+        assert_eq!(palette.scroll_offset, 1);
+    }
+    app.handle_event(mouse_down(10, 2))
+        .expect("click first visible");
+    assert!(!app.is_palette_open());
+    assert_eq!(
+        app.buffer_text(),
+        "body 01",
+        "first visible row is filtered[1] in the scrolled window"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn palette_uses_attached_matcher() {
+    struct ReverseMatcher;
+    impl tide_search_api::FuzzyMatcher for ReverseMatcher {
+        fn search(&self, query: &str, items: &[&str]) -> Vec<tide_search_api::FuzzyMatch> {
+            // Match everything containing the query, reversed order.
+            items
+                .iter()
+                .enumerate()
+                .rev()
+                .filter(|(_, item)| item.contains(query))
+                .map(|(index, _)| tide_search_api::FuzzyMatch {
+                    index,
+                    score: 0,
+                    matched_indices: Vec::new(),
+                })
+                .collect()
+        }
+    }
+    let files = vec![
+        PathBuf::from("/x/one.md"),
+        PathBuf::from("/x/two.md"),
+        PathBuf::from("/x/three.md"),
+    ];
+    let mut app = make_app("")
+        .with_files(files)
+        .with_fuzzy_matcher(std::sync::Arc::new(ReverseMatcher));
+    app.handle_event(ctrl_key('p')).expect("open");
+    for c in ".md".chars() {
+        app.handle_event(key(KC::Char(c))).expect("type");
+    }
+    let palette = app.view().overlay.palette.clone().expect("palette");
+    assert_eq!(
+        palette.items,
+        vec!["/x/three.md", "/x/two.md", "/x/one.md"],
+        "matcher order must be honoured"
+    );
+}
+
+#[test]
+fn explorer_toggle_navigate_and_enter_opens_file() {
+    let dir = unique_temp_dir("explorer");
+    let a = dir.join("a.md");
+    let b = dir.join("b.md");
+    std::fs::write(&a, "aaa").expect("write a");
+    std::fs::write(&b, "bbb").expect("write b");
+    let tree =
+        tide_explorer::ExplorerTree::build(dir.clone(), [(a.clone(), false), (b.clone(), false)]);
+    let mut app = make_app("start").with_explorer(tree).with_files(vec![a, b]);
+
+    app.handle_event(ctrl_key('e')).expect("open explorer");
+    assert!(app.is_explorer_open());
+    {
+        let view = app.view();
+        assert_eq!(view.overlay.sidebar, vec!["a.md", "b.md"]);
+        assert_eq!(view.overlay.sidebar_selected, 0);
+    }
+    app.handle_event(key(KC::Down)).expect("down");
+    assert_eq!(app.view().overlay.sidebar_selected, 1);
+    app.handle_event(key(KC::Enter)).expect("enter opens b");
+    assert!(!app.is_explorer_open());
+    assert_eq!(app.buffer_text(), "bbb");
+    assert_eq!(app.path(), Some(&dir.join("b.md")));
+    assert!(app.view().overlay.sidebar.is_empty());
+    // Ctrl+E reopens, Esc closes (without quitting).
+    app.handle_event(ctrl_key('e')).expect("reopen");
+    assert!(app.is_explorer_open());
+    assert_eq!(
+        app.handle_event(key(KC::Esc)).expect("esc closes"),
+        Action::Redraw
+    );
+    assert!(!app.is_explorer_open());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn explorer_can_start_open_with_explorer_open() {
+    let root = PathBuf::from("/root");
+    let tree = tide_explorer::ExplorerTree::build(
+        root.clone(),
+        [(root.join("a.txt"), false), (root.join("b.txt"), false)],
+    );
+    let mut app = make_app("start")
+        .with_explorer(tree)
+        .with_explorer_open(true);
+    assert!(app.is_explorer_open());
+    assert_eq!(app.view().overlay.sidebar, vec!["a.txt", "b.txt"]);
+    // Ctrl+E toggles it closed from the startup-open state.
+    app.handle_event(ctrl_key('e')).expect("close explorer");
+    assert!(!app.is_explorer_open());
+    assert!(app.view().overlay.sidebar.is_empty());
+}
+
+#[test]
+fn explorer_sidebar_indents_and_marks_directories() {
+    let root = PathBuf::from("/root");
+    let tree = tide_explorer::ExplorerTree::build(
+        root.clone(),
+        [
+            (root.join("src/main.rs"), false),
+            (root.join("a.txt"), false),
+        ],
+    );
+    let mut app = make_app("").with_explorer(tree);
+    app.handle_event(ctrl_key('e')).expect("open");
+    assert_eq!(
+        app.view().overlay.sidebar,
+        vec!["src/", "  main.rs", "a.txt"]
+    );
+}
+
+#[test]
+fn external_change_reloads_unmodified_buffer() {
+    let dir = unique_temp_dir("external");
+    let path = dir.join("note.md");
+    std::fs::write(&path, "one\n").expect("seed");
+    let mut app = App::new(
+        CropBuffer::from_text("one\n"),
+        PulldownParser::new(),
+        Some(path.clone()),
+        40,
+        10,
+    )
+    .expect("app");
+    for _ in 0..3 {
+        app.handle_event(key(KC::Right)).expect("right");
+    }
+    assert_eq!(app.cursor_byte(), 3);
+    std::fs::write(&path, "x\n").expect("external edit");
+    app.handle_external_change().expect("reload");
+    assert_eq!(app.buffer_text(), "x\n");
+    assert_eq!(app.cursor_byte(), 2, "cursor clamped to new length");
+    assert!(!app.is_modified());
+    assert_eq!(app.status(), "Reloaded (changed on disk)");
+    // History was cleared: undo is a no-op and keeps new content.
+    app.handle_event(ctrl_key('z')).expect("undo noop");
+    assert_eq!(app.buffer_text(), "x\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn external_change_never_clobbers_modified_buffer() {
+    let dir = unique_temp_dir("external-modified");
+    let path = dir.join("note.md");
+    std::fs::write(&path, "one\n").expect("seed");
+    let mut app = App::new(
+        CropBuffer::from_text("one\n"),
+        PulldownParser::new(),
+        Some(path.clone()),
+        40,
+        10,
+    )
+    .expect("app");
+    app.handle_event(key(KC::Char('!'))).expect("type");
+    assert!(app.is_modified());
+    std::fs::write(&path, "external\n").expect("external edit");
+    app.handle_external_change().expect("warn only");
+    assert_eq!(app.buffer_text(), "!one\n", "buffer must not be clobbered");
+    assert!(app.is_modified());
+    assert!(
+        app.status().contains("changed on disk") && !app.status().contains("Reloaded"),
+        "status: {}",
+        app.status()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn external_change_with_same_content_preserves_history() {
+    // E.g. the watcher firing for our own save: identical on-disk
+    // contents must not clear the undo history.
+    let dir = unique_temp_dir("external-same");
+    let path = dir.join("note.md");
+    std::fs::write(&path, "one\n").expect("seed");
+    let mut app = App::new(
+        CropBuffer::from_text("one\n"),
+        PulldownParser::new(),
+        Some(path.clone()),
+        40,
+        10,
+    )
+    .expect("app");
+    app.handle_event(key(KC::Char('!'))).expect("type");
+    app.handle_event(ctrl_key('s')).expect("save");
+    app.handle_external_change().expect("same content noop");
+    assert_eq!(app.buffer_text(), "!one\n");
+    app.handle_event(ctrl_key('z')).expect("undo still works");
+    assert_eq!(app.buffer_text(), "one\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn external_change_without_path_is_noop() {
+    let mut app = make_app("x");
+    app.handle_external_change().expect("noop");
+    assert_eq!(app.buffer_text(), "x");
+}
+
+#[test]
+fn mouse_click_places_cursor_and_clamps_overshoot() {
+    let mut app = make_app("hello\nworld");
+    app.handle_event(mouse_down(2, 0)).expect("click");
+    assert_eq!(app.cursor_byte(), 2);
+    app.handle_event(mouse_up(2, 0)).expect("release");
+    assert_eq!(app.selection(), None, "plain click selects nothing");
+    // Past the last line/column: clamps to the last grapheme end.
+    app.handle_event(mouse_down(99, 99))
+        .expect("click past end");
+    assert_eq!(app.cursor_byte(), "hello\nworld".len());
+    app.handle_event(mouse_up(99, 99)).expect("release");
+    // Click on the status row (row == body rows) is ignored.
+    let before = app.cursor_byte();
+    app.handle_event(mouse_down(0, 9)).expect("status click");
+    assert_eq!(app.cursor_byte(), before);
+}
+
+#[test]
+fn mouse_drag_extends_selection_from_press_anchor() {
+    let mut app = make_app("hello");
+    app.handle_event(mouse_down(1, 0)).expect("press");
+    app.handle_event(mouse_drag(4, 0)).expect("drag");
+    assert_eq!(app.cursor_byte(), 4);
+    assert_eq!(app.selected_text(), "ell");
+    app.handle_event(mouse_up(4, 0)).expect("release");
+    assert_eq!(app.selected_text(), "ell", "release keeps selection");
+    // Drag events after release are ignored.
+    app.handle_event(mouse_drag(0, 0)).expect("stray drag");
+    assert_eq!(app.cursor_byte(), 4);
+    assert_eq!(app.selected_text(), "ell");
+}
+
+#[test]
+fn shift_click_extends_existing_selection() {
+    let mut app = make_app("hello");
+    app.handle_event(shift_key(KC::Right)).expect("extend h");
+    assert_eq!(app.selected_text(), "h");
+    let shift_click = TerminalEvent::Mouse(tide_terminal_api::MouseEvent {
+        kind: tide_terminal_api::MouseEventKind::Down(tide_terminal_api::MouseButton::Left),
+        column: 4,
+        row: 0,
+        modifiers: tide_terminal_api::Modifiers::SHIFT,
+    });
+    app.handle_event(shift_click).expect("shift-click");
+    assert_eq!(app.selected_text(), "hell");
+}
+
+#[test]
+fn mouse_wheel_scrolls_document_without_moving_cursor() {
+    let source: String = (0..20).map(|i| format!("line{i:02}\n")).collect();
+    let mut app = make_app(&source);
+    app.handle_event(key(KC::Char('x'))).expect("type");
+    let cursor = app.cursor_byte();
+    app.handle_event(mouse(tide_terminal_api::MouseEventKind::ScrollDown, 0, 0))
+        .expect("wheel down");
+    assert_eq!(app.view().scroll_line, 3);
+    assert_eq!(app.cursor_byte(), cursor);
+    app.handle_event(mouse(tide_terminal_api::MouseEventKind::ScrollDown, 0, 0))
+        .expect("wheel down");
+    app.handle_event(mouse(tide_terminal_api::MouseEventKind::ScrollUp, 0, 0))
+        .expect("wheel up");
+    assert_eq!(app.view().scroll_line, 3);
+    // Wheel over the sidebar moves the explorer selection instead.
+    let root = PathBuf::from("/root");
+    let tree = tide_explorer::ExplorerTree::build(
+        root.clone(),
+        [(root.join("a.txt"), false), (root.join("b.txt"), false)],
+    );
+    let mut app = make_app("text").with_explorer(tree);
+    app.handle_event(ctrl_key('e')).expect("open explorer");
+    // Clicking a body cell past the sidebar places the cursor at
+    // the body-relative column; the sidebar starts at column 0.
+    let sidebar_w = u16::try_from(app.sidebar_width()).expect("width");
+    app.handle_event(mouse_down(sidebar_w, 0))
+        .expect("body click");
+    assert_eq!(app.cursor_byte(), 0);
+    app.handle_event(mouse(tide_terminal_api::MouseEventKind::ScrollDown, 0, 0))
+        .expect("wheel over sidebar");
+    assert_eq!(app.view().overlay.sidebar_selected, 1);
+    app.handle_event(mouse_down(0, 0)).expect("sidebar click");
+    assert_eq!(app.view().overlay.sidebar_selected, 0);
+}
+
+#[test]
+fn palette_scroll_offset_follows_selection() {
+    let files: Vec<PathBuf> = (0..20)
+        .map(|i| PathBuf::from(format!("/x/file{i:02}.md")))
+        .collect();
+    let mut app = make_app("").with_files(files);
+    app.handle_event(ctrl_key('p')).expect("open palette");
+    // Height 10 -> body 9 rows -> palette shows 9 - 3 = 6 items.
+    let visible = app.palette_visible_rows();
+    assert_eq!(visible, 6);
+    for _ in 0..10 {
+        app.handle_event(key(KC::Down)).expect("down");
+    }
+    {
+        let palette = app.view().overlay.palette.clone().expect("palette");
+        assert_eq!(palette.selected, 10);
+        assert_eq!(palette.scroll_offset, 10 + 1 - visible);
+        assert!(
+            palette.selected >= palette.scroll_offset
+                && palette.selected < palette.scroll_offset + visible,
+            "selected must be inside the window: {palette:?}"
+        );
+    }
+    // Typing reset the selection back to the top window.
+    for _ in 0..10 {
+        app.handle_event(key(KC::Up)).expect("up");
+    }
+    let palette = app.view().overlay.palette.clone().expect("palette");
+    assert_eq!(palette.scroll_offset, 0);
+    // Query changes reset both selection and offset.
+    app.handle_event(key(KC::Char('f'))).expect("type query");
+    let palette = app.view().overlay.palette.clone().expect("palette");
+    assert_eq!(palette.selected, 0);
+    assert_eq!(palette.scroll_offset, 0);
+}
+
+#[test]
+fn explorer_left_collapses_right_expands_and_enter_toggles() {
+    let root = PathBuf::from("/root");
+    let tree = tide_explorer::ExplorerTree::build(
+        root.clone(),
+        [
+            (root.join("src/main.rs"), false),
+            (root.join("src/lib.rs"), false),
+            (root.join("a.txt"), false),
+        ],
+    );
+    let mut app = make_app("hello").with_explorer(tree);
+    app.handle_event(ctrl_key('e')).expect("open");
+    // Default expand-all: everything visible, `src` first.
+    assert_eq!(
+        app.view().overlay.sidebar,
+        vec!["src/", "  lib.rs", "  main.rs", "a.txt"]
+    );
+    assert!(app.explorer_expansion().is_expanded(&root.join("src")));
+    // Left collapses the selected directory.
+    app.handle_event(key(KC::Left)).expect("collapse");
+    assert_eq!(app.view().overlay.sidebar, vec!["src/", "a.txt"]);
+    assert!(!app.explorer_expansion().is_expanded(&root.join("src")));
+    // Right expands it again.
+    app.handle_event(key(KC::Right)).expect("expand");
+    assert_eq!(app.view().overlay.sidebar.len(), 4);
+    // Enter toggles a directory without closing the sidebar.
+    app.handle_event(key(KC::Enter)).expect("toggle");
+    assert!(app.is_explorer_open());
+    assert_eq!(app.view().overlay.sidebar, vec!["src/", "a.txt"]);
+    app.handle_event(key(KC::Enter)).expect("toggle back");
+    assert_eq!(app.view().overlay.sidebar.len(), 4);
+    // Down onto a file: Left/Right fall through to editing.
+    app.handle_event(key(KC::Down)).expect("down to lib.rs");
+    app.handle_event(key(KC::Down)).expect("down to main.rs");
+    app.handle_event(key(KC::Down)).expect("down to a.txt");
+    assert_eq!(app.view().overlay.sidebar_selected, 3);
+    let cursor = app.cursor_byte();
+    app.handle_event(key(KC::Right))
+        .expect("right falls through");
+    assert_eq!(app.cursor_byte(), cursor + 1);
+}
+
+#[test]
+fn explorer_click_selects_then_second_click_on_file_opens_it() {
+    let dir = unique_temp_dir("explorer-click");
+    let other = dir.join("other.md");
+    std::fs::write(&other, "other body").expect("write other");
+    let tree = tide_explorer::ExplorerTree::build(
+        dir.clone(),
+        [(other.clone(), false), (dir.join("a.txt"), false)],
+    );
+    let mut app = make_app("orig").with_explorer(tree);
+    app.handle_event(ctrl_key('e')).expect("open explorer");
+    // a.txt sorts before other.md; selection starts on a.txt.
+    // First click on other.md (row 1) only selects it.
+    app.handle_event(mouse_down(0, 1)).expect("first click");
+    assert_eq!(app.view().overlay.sidebar_selected, 1);
+    assert_eq!(app.buffer_text(), "orig", "selecting must not open");
+    assert!(app.is_explorer_open());
+    // Second click on the already-selected row opens it, closing
+    // the sidebar (like Enter on a file).
+    app.handle_event(mouse_down(0, 1)).expect("second click");
+    assert_eq!(app.buffer_text(), "other body");
+    assert_eq!(app.path(), Some(&other));
+    assert!(!app.is_explorer_open());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn explorer_second_click_on_directory_toggles_it() {
+    let root = PathBuf::from("/root");
+    let tree = tide_explorer::ExplorerTree::build(
+        root.clone(),
+        [
+            (root.join("src/main.rs"), false),
+            (root.join("a.txt"), false),
+        ],
+    );
+    let mut app = make_app("hello").with_explorer(tree);
+    app.handle_event(ctrl_key('e')).expect("open explorer");
+    assert_eq!(
+        app.view().overlay.sidebar,
+        vec!["src/", "  main.rs", "a.txt"]
+    );
+    // Row 0 (`src/`) is initially selected, so clicking it
+    // activates it: collapses without closing the sidebar.
+    app.handle_event(mouse_down(0, 0))
+        .expect("click selected dir");
+    assert!(app.is_explorer_open());
+    assert_eq!(app.view().overlay.sidebar, vec!["src/", "a.txt"]);
+    assert!(!app.explorer_expansion().is_expanded(&root.join("src")));
+    // Clicking it again (still selected) expands it back.
+    app.handle_event(mouse_down(0, 0)).expect("click again");
+    assert_eq!(app.view().overlay.sidebar.len(), 3);
+    assert!(app.explorer_expansion().is_expanded(&root.join("src")));
+    assert_eq!(app.buffer_text(), "hello", "toggling must not edit");
+}
+
+#[test]
+fn layout_cache_hits_on_unchanged_refresh_and_misses_after_edit() {
+    let mut app = make_app("hello world");
+    let after_new = app.layout_cache_stats();
+    assert_eq!(
+        after_new.misses, 1,
+        "initial layout in new(): {after_new:?}"
+    );
+    assert_eq!(after_new.hits, 0);
+
+    // Second refresh with unchanged inputs: same source, document,
+    // cursor, options and syntax epoch -> cache hit, no new miss.
+    app.refresh().expect("unchanged refresh");
+    let after_hit = app.layout_cache_stats();
+    assert_eq!(after_hit.hits, after_new.hits + 1, "{after_hit:?}");
+    assert_eq!(after_hit.misses, after_new.misses, "{after_hit:?}");
+
+    // An edit changes source/revision, so the next layout misses.
+    app.handle_event(key(KC::Char('!'))).expect("type");
+    let after_edit = app.layout_cache_stats();
+    assert_eq!(after_edit.misses, after_hit.misses + 1, "{after_edit:?}");
+    assert_eq!(after_edit.hits, after_hit.hits, "{after_edit:?}");
+}
+
+#[test]
+fn parse_cache_hits_on_unchanged_refresh_and_misses_after_edit() {
+    let mut app = make_app("hello world");
+    let after_new = app.parse_cache_stats();
+    assert_eq!(after_new.misses, 1, "initial parse in new(): {after_new:?}");
+    assert_eq!(after_new.hits, 0);
+
+    app.refresh().expect("unchanged refresh");
+    let after_hit = app.parse_cache_stats();
+    assert_eq!(after_hit.hits, after_new.hits + 1, "{after_hit:?}");
+    assert_eq!(after_hit.misses, after_new.misses, "{after_hit:?}");
+
+    app.handle_event(key(KC::Char('!'))).expect("type");
+    let after_edit = app.parse_cache_stats();
+    assert_eq!(after_edit.misses, after_hit.misses + 1, "{after_edit:?}");
+    assert_eq!(after_edit.hits, after_hit.hits, "{after_edit:?}");
+}
+
+#[test]
+fn session_save_prunes_paths_that_no_longer_exist() {
+    let dir = unique_temp_dir("session-prune");
+    let real = dir.join("real.md");
+    let ghost = dir.join("ghost.md");
+    std::fs::write(&real, "abcd").expect("write real");
+    let session_path = dir.join("session.toml");
+
+    let mut session = Session::new();
+    session.open(ghost.clone());
+    session.open(real.clone());
+    let _ = session.set_active(&real);
+    session.set_view_state(DocumentViewState::new(ghost.clone()));
+
+    let mut app = App::new(
+        CropBuffer::from_text("abcd"),
+        PulldownParser::new(),
+        Some(real.clone()),
+        40,
+        10,
+    )
+    .expect("app")
+    .with_restored_session(session);
+
+    app.save_session_to(&session_path).expect("save session");
+    let loaded = tide_session::load_session(&session_path)
+        .expect("load session")
+        .expect("session present");
+    assert_eq!(loaded.open, vec![real.clone()], "{loaded:?}");
+    assert!(!loaded.mru.contains(&ghost), "{loaded:?}");
+    assert_eq!(loaded.active, Some(real.clone()), "{loaded:?}");
+    assert!(
+        loaded.views.iter().all(|view| view.path == real),
+        "ghost view state must be pruned: {loaded:?}"
+    );
+    // The live session is untouched by persisting a pruned snapshot.
+    assert!(app.session().is_open(&ghost), "{:?}", app.session());
+}
+
+#[test]
+fn session_save_restore_round_trip_reopens_active_with_cursor() {
+    let dir = unique_temp_dir("session");
+    let a = dir.join("a.md");
+    let b = dir.join("b.md");
+    std::fs::write(&a, "abcd").expect("write a");
+    std::fs::write(&b, "wxyz").expect("write b");
+    let session_path = dir.join("session.toml");
+
+    let mut app = App::new(
+        CropBuffer::from_text("abcd"),
+        PulldownParser::new(),
+        Some(a.clone()),
+        40,
+        10,
+    )
+    .expect("app a");
+    app.handle_event(key(KC::Right)).expect("right");
+    app.handle_event(key(KC::Right)).expect("right");
+    assert_eq!(app.cursor_byte(), 2);
+
+    // Opening b captures a's view state before switching.
+    app.open_file(b.clone()).expect("open b");
+    assert_eq!(app.session().active_path(), Some(b.as_path()));
+    assert_eq!(
+        app.session()
+            .view_state(&a)
+            .expect("a view captured")
+            .cursor_byte,
+        2
+    );
+    for _ in 0..3 {
+        app.handle_event(key(KC::Right)).expect("right");
+    }
+    assert_eq!(app.cursor_byte(), 3);
+
+    app.save_session_to(&session_path).expect("save session");
+    let restored = tide_session::load_restored_session(&session_path)
+        .expect("load session")
+        .expect("session present");
+    assert_eq!(restored.active_path(), Some(b.as_path()));
+
+    let mut app = App::new(
+        CropBuffer::from_text("wxyz"),
+        PulldownParser::new(),
+        Some(b.clone()),
+        40,
+        10,
+    )
+    .expect("app restored")
+    .with_restored_session(restored);
+    assert_eq!(app.path(), Some(&b));
+    assert_eq!(app.cursor_byte(), 3, "cursor restored for active doc");
+    assert_eq!(app.session().active_path(), Some(b.as_path()));
+    assert_eq!(
+        app.session()
+            .view_state(&a)
+            .expect("a view survives")
+            .cursor_byte,
+        2
+    );
+    let _ = &mut app;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn restored_view_state_snaps_mid_grapheme_and_clamps() {
+    // Graphemes: "e\u{301}" is one cluster (bytes 0..3), then x, y.
+    let text = "e\u{301}xy";
+    let dir = unique_temp_dir("session-snap");
+    let path = dir.join("doc.md");
+    std::fs::write(&path, text).expect("seed doc");
+
+    // Hand-built persisted session: mid-grapheme cursor (byte 2 is
+    // inside the combining cluster), mid-grapheme anchor (byte 1),
+    // and a scroll line far past the single-line model.
+    let mut session = Session::new();
+    session.open(path.clone());
+    let mut view = DocumentViewState::new(path.clone());
+    view.cursor_byte = 2;
+    view.anchor_byte = Some(1);
+    view.scroll_line = 999;
+    assert!(session.set_view_state(view));
+    let session_path = dir.join("session.toml");
+    tide_session::save_session(&session_path, &session.snapshot()).expect("save");
+
+    let restored = tide_session::load_restored_session(&session_path)
+        .expect("load")
+        .expect("present");
+    let app = App::new(
+        CropBuffer::from_text(text),
+        PulldownParser::new(),
+        Some(path.clone()),
+        40,
+        10,
+    )
+    .expect("app")
+    .with_restored_session(restored);
+    // Both bytes snap DOWN to the cluster start (0)...
+    assert_eq!(app.cursor_byte(), 0);
+    assert_eq!(app.selection(), None, "anchor snapped onto cursor");
+    // ...and the wild scroll line clamps to the 1-line model.
+    assert_eq!(app.view().scroll_line, 0);
+
+    // Past-the-end cursor clamps to text length (EOF is a valid
+    // grapheme boundary).
+    let mut session = Session::new();
+    session.open(path.clone());
+    let mut view = DocumentViewState::new(path.clone());
+    view.cursor_byte = 9999;
+    view.anchor_byte = Some(4); // boundary before 'y'
+    assert!(session.set_view_state(view));
+    let app = App::new(
+        CropBuffer::from_text(text),
+        PulldownParser::new(),
+        Some(path.clone()),
+        40,
+        10,
+    )
+    .expect("app 2")
+    .with_restored_session(session);
+    assert_eq!(app.cursor_byte(), text.len());
+    assert_eq!(app.selected_text(), "y");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn explorer_down_uses_visible_entries_after_collapse() {
+    let root = PathBuf::from("/root");
+    let tree = tide_explorer::ExplorerTree::build(
+        root.clone(),
+        [
+            (root.join("src/main.rs"), false),
+            (root.join("a.txt"), false),
+            (root.join("b.txt"), false),
+        ],
+    );
+    let mut app = make_app("").with_explorer(tree);
+    app.handle_event(ctrl_key('e')).expect("open");
+    app.handle_event(key(KC::Enter)).expect("collapse src");
+    assert_eq!(app.view().overlay.sidebar, vec!["src/", "a.txt", "b.txt"]);
+    // Down walks only visible rows and clamps at the last one.
+    for _ in 0..5 {
+        app.handle_event(key(KC::Down)).expect("down");
+    }
+    assert_eq!(app.view().overlay.sidebar_selected, 2);
+}
+
+#[test]
+fn ctrl_t_toggles_task_marker_back_and_forth_with_undo() {
+    let mut app = make_app("- [ ] todo\n- [x] done\n");
+    // Cursor starts at byte 0, inside the first (unchecked) task.
+    let cursor = app.cursor_byte();
+    app.handle_event(ctrl_key('t')).expect("toggle on");
+    assert_eq!(app.buffer_text(), "- [x] todo\n- [x] done\n");
+    assert_eq!(app.cursor_byte(), cursor, "cursor preserved");
+    assert!(app.is_modified(), "toggle is a normal edit (dirty)");
+    assert_eq!(app.status(), "Task checked");
+    // Toggling again (cursor now inside the task text) flips back.
+    app.handle_event(ctrl_key('t')).expect("toggle off");
+    assert_eq!(app.buffer_text(), "- [ ] todo\n- [x] done\n");
+    assert_eq!(app.cursor_byte(), cursor, "cursor preserved");
+    assert_eq!(app.status(), "Task unchecked");
+    // Undo restores the checked state, redo flips it back: the
+    // toggle went through the ordinary history path.
+    app.handle_event(ctrl_key('z')).expect("undo");
+    assert_eq!(app.buffer_text(), "- [x] todo\n- [x] done\n");
+    app.handle_event(ctrl_key('y')).expect("redo");
+    assert_eq!(app.buffer_text(), "- [ ] todo\n- [x] done\n");
+    // The second task toggles independently, checked -> unchecked.
+    app.handle_event(key(KC::Down)).expect("down to done");
+    app.handle_event(ctrl_key('t')).expect("toggle done off");
+    assert_eq!(app.buffer_text(), "- [ ] todo\n- [ ] done\n");
+}
+
+#[test]
+fn ctrl_t_outside_task_is_noop_with_status() {
+    let mut app = make_app("plain text\n- [ ] todo\n");
+    // Cursor at 0 is in the plain paragraph, not a task block.
+    app.handle_event(ctrl_key('t')).expect("toggle noop");
+    assert_eq!(app.buffer_text(), "plain text\n- [ ] todo\n");
+    assert!(!app.is_modified(), "no-op must not dirty the buffer");
+    assert_eq!(app.status(), "No task at cursor");
+    // And undo has nothing from the no-op to revert.
+    app.handle_event(ctrl_key('z')).expect("undo noop");
+    assert_eq!(app.buffer_text(), "plain text\n- [ ] todo\n");
+}
+
+#[test]
+fn alt_enter_copies_link_destination_to_clipboard_and_status() {
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let mut app = make_app("see [link](https://example.com) end\n")
+        .with_clipboard(SharedClipboard(shared.clone()));
+    // Move onto the link text ("see [" is 5 bytes).
+    for _ in 0..5 {
+        app.handle_event(key(KC::Right)).expect("right");
+    }
+    assert_eq!(app.cursor_byte(), 5);
+    app.handle_event(alt_enter()).expect("copy link");
+    assert_eq!(*shared.lock().expect("lock"), "https://example.com");
+    assert_eq!(app.yanked_text(), "https://example.com");
+    assert_eq!(app.status(), "https://example.com");
+    assert_eq!(
+        app.buffer_text(),
+        "see [link](https://example.com) end\n",
+        "copy-link must not edit the buffer (no newline inserted)"
+    );
+    assert!(!app.is_modified());
+}
+
+#[test]
+fn alt_enter_copies_image_destination_with_yank_fallback() {
+    // No provider: the internal yank buffer is the fallback, as
+    // for Ctrl+C.
+    let mut app = make_app("![alt](img.png)\n");
+    for _ in 0..2 {
+        app.handle_event(key(KC::Right)).expect("right onto alt");
+    }
+    app.handle_event(alt_enter()).expect("copy image src");
+    assert_eq!(app.yanked_text(), "img.png");
+    assert_eq!(app.status(), "img.png");
+
+    // A failing provider still leaves yank + status correct.
+    let mut app = make_app("[x](https://plain.example)\n").with_clipboard(FailingClipboard);
+    app.handle_event(key(KC::Right)).expect("right onto [");
+    app.handle_event(key(KC::Right)).expect("right onto x");
+    app.handle_event(alt_enter()).expect("copy link");
+    assert_eq!(app.yanked_text(), "https://plain.example");
+    assert_eq!(app.status(), "https://plain.example");
+}
+
+#[test]
+fn alt_enter_without_link_sets_no_link_status() {
+    let mut app = make_app("plain text\n");
+    app.handle_event(alt_enter()).expect("copy link noop");
+    assert_eq!(app.status(), "No link at cursor");
+    assert_eq!(app.yanked_text(), "");
+    assert_eq!(app.buffer_text(), "plain text\n");
+    assert!(!app.is_modified());
+}
+
+#[test]
+fn refresh_explorer_and_files_preserves_collapsed_state_and_stays_functional() {
+    let root = PathBuf::from("/root");
+    let tree = tide_explorer::ExplorerTree::build(
+        root.clone(),
+        [
+            (root.join("src/main.rs"), false),
+            (root.join("a.txt"), false),
+        ],
+    );
+    let mut app = make_app("start")
+        .with_explorer(tree)
+        .with_files(vec![root.join("a.txt")]);
+    app.handle_event(ctrl_key('e')).expect("open explorer");
+    // Collapse `src` (selected row 0) via the explorer keys.
+    app.handle_event(key(KC::Left)).expect("collapse src");
+    assert_eq!(app.view().overlay.sidebar, vec!["src/", "a.txt"]);
+    assert!(!app.explorer_expansion().is_expanded(&root.join("src")));
+
+    // A watcher-style refresh: new file under src, new top file.
+    let new_tree = tide_explorer::ExplorerTree::build(
+        root.clone(),
+        [
+            (root.join("src/main.rs"), false),
+            (root.join("src/new.rs"), false),
+            (root.join("a.txt"), false),
+            (root.join("b.txt"), false),
+        ],
+    );
+    let new_files = vec![
+        root.join("src/main.rs"),
+        root.join("src/new.rs"),
+        root.join("a.txt"),
+        root.join("b.txt"),
+    ];
+    app.refresh_explorer_and_files(new_tree, new_files.clone());
+
+    // Previously-collapsed `src` stays collapsed (new.rs hidden),
+    // selection stays on `src/` (row 0), sidebar still shown.
+    assert!(app.is_explorer_open());
+    assert_eq!(app.view().overlay.sidebar, vec!["src/", "a.txt", "b.txt"]);
+    assert_eq!(app.view().overlay.sidebar_selected, 0);
+    // The app remains functional: editing still works...
+    app.handle_event(key(KC::Char('!')))
+        .expect("type after refresh");
+    assert!(app.buffer_text().starts_with('!'));
+    // ...and the palette now offers the refreshed file list.
+    app.handle_event(key(KC::Esc)).expect("close explorer");
+    app.handle_event(ctrl_key('p')).expect("open palette");
+    let palette = app.view().overlay.palette.clone().expect("palette");
+    assert_eq!(palette.items.len(), new_files.len());
+    assert!(
+        palette.items.iter().any(|item| item.ends_with("new.rs")),
+        "refreshed file must be in the palette: {:?}",
+        palette.items
+    );
+}
+
+#[test]
+fn refresh_explorer_and_files_without_previous_explorer_expands_all() {
+    let root = PathBuf::from("/root");
+    let tree =
+        tide_explorer::ExplorerTree::build(root.clone(), [(root.join("src/main.rs"), false)]);
+    let mut app = make_app("");
+    app.refresh_explorer_and_files(tree, vec![root.join("src/main.rs")]);
+    app.handle_event(ctrl_key('e')).expect("open explorer");
+    assert_eq!(app.view().overlay.sidebar, vec!["src/", "  main.rs"]);
+}
+
+#[test]
+fn explorer_click_on_blank_or_status_row_is_noop() {
+    // Bug fix: sidebar clicks used to clamp any row onto the last
+    // entry, so a click on a blank row below the entries (or on the
+    // status row, which the renderer draws full-width below the
+    // body) selected/activated the last entry.
+    let root = PathBuf::from("/root");
+    let tree = tide_explorer::ExplorerTree::build(
+        root.clone(),
+        [(root.join("a.txt"), false), (root.join("b.txt"), false)],
+    );
+    let mut app = make_app("orig").with_explorer(tree);
+    app.handle_event(ctrl_key('e')).expect("open explorer");
+    // Two entries on rows 0..=1; body height is 9 (40x10 terminal).
+    assert_eq!(
+        app.handle_event(mouse_down(0, 5)).expect("blank click"),
+        Action::None,
+        "blank sidebar row must not clamp-select the last entry"
+    );
+    assert_eq!(app.view().overlay.sidebar_selected, 0);
+    // Status row is row 9 == body_rows, in the sidebar column too.
+    assert_eq!(
+        app.handle_event(mouse_down(0, 9)).expect("status click"),
+        Action::None,
+        "status-row click in sidebar column must be ignored"
+    );
+    assert_eq!(app.view().overlay.sidebar_selected, 0);
+    assert_eq!(
+        app.buffer_text(),
+        "orig",
+        "no-op clicks must not open files"
+    );
+    assert!(app.is_explorer_open());
+    // A real entry row still selects (and a second click activates).
+    app.handle_event(mouse_down(0, 1)).expect("click b.txt");
+    assert_eq!(app.view().overlay.sidebar_selected, 1);
+}
+
+#[test]
+fn explorer_reopen_preserves_selection() {
+    // Bug fix: Ctrl+E reopening used to reset the selection to row 0.
+    let root = PathBuf::from("/root");
+    let tree = tide_explorer::ExplorerTree::build(
+        root.clone(),
+        [
+            (root.join("a.txt"), false),
+            (root.join("b.txt"), false),
+            (root.join("c.txt"), false),
+        ],
+    );
+    let mut app = make_app("orig").with_explorer(tree);
+    app.handle_event(ctrl_key('e')).expect("open");
+    app.handle_event(key(KC::Down)).expect("down");
+    app.handle_event(key(KC::Down)).expect("down");
+    assert_eq!(app.view().overlay.sidebar_selected, 2);
+    app.handle_event(ctrl_key('e')).expect("close");
+    assert!(!app.is_explorer_open());
+    app.handle_event(ctrl_key('e')).expect("reopen");
+    assert!(app.is_explorer_open());
+    assert_eq!(
+        app.view().overlay.sidebar_selected,
+        2,
+        "reopening must keep the previous selection"
+    );
+}
+
+#[test]
+fn paste_while_palette_open_edits_query_not_buffer() {
+    // Bug fix: bracketed paste bypassed the modal palette and
+    // inserted into the buffer.
+    let mut app = make_app("orig").with_files(vec![
+        PathBuf::from("/x/alpha.md"),
+        PathBuf::from("/x/beta.md"),
+    ]);
+    app.handle_event(ctrl_key('p')).expect("open palette");
+    app.handle_event(TerminalEvent::Paste("alp\nha\r\n".to_owned()))
+        .expect("paste into palette");
+    assert_eq!(app.buffer_text(), "orig", "paste must not edit the buffer");
+    assert!(!app.is_modified());
+    let palette = app.view().overlay.palette.clone().expect("palette");
+    assert_eq!(palette.query, "alpha", "CR/LF stripped, rest appended");
+    assert_eq!(palette.items, vec!["/x/alpha.md"]);
+    // Paste with the palette closed still inserts into the buffer.
+    app.handle_event(key(KC::Esc)).expect("close palette");
+    app.handle_event(TerminalEvent::Paste("!".to_owned()))
+        .expect("paste into buffer");
+    assert!(app.buffer_text().starts_with('!'));
+}
+
+#[test]
+fn external_change_snaps_cursor_out_of_grapheme_cluster() {
+    // Bug fix: refresh/external-reload snapped the cursor only to a
+    // char boundary, leaving it inside a grapheme cluster (between
+    // a base char and its combining mark); it now snaps down to the
+    // cluster start, like session restore.
+    let dir = unique_temp_dir("external-grapheme");
+    let path = dir.join("doc.md");
+    std::fs::write(&path, "abcd").expect("seed");
+    let mut app = App::new(
+        CropBuffer::from_text("abcd"),
+        PulldownParser::new(),
+        Some(path.clone()),
+        40,
+        10,
+    )
+    .expect("app");
+    app.handle_event(key(KC::Right)).expect("right");
+    app.handle_event(key(KC::Right)).expect("right");
+    assert_eq!(app.cursor_byte(), 2);
+    // New text: "e" + combining acute (bytes 0..3, one grapheme), "x".
+    // Byte 2 is a char boundary but inside the cluster.
+    std::fs::write(&path, "e\u{301}x").expect("external edit");
+    app.handle_external_change().expect("reload");
+    assert_eq!(app.buffer_text(), "e\u{301}x");
+    assert_eq!(app.cursor_byte(), 0, "cursor snapped to cluster start");
+    let _ = std::fs::remove_dir_all(&dir);
+}

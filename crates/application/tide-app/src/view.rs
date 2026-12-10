@@ -1,0 +1,200 @@
+//! View/render-model building: re-parse + re-layout (`refresh`),
+//! cursor visibility (`scroll_off` margin), status line, the borrowed
+//! [`AppView`] handed to the drawing adapter, and overlay construction
+//! (explorer sidebar lines + palette data).
+
+use tide_buffer_api::TextBuffer;
+use tide_hit_test::position_of_source;
+use tide_layout::LayoutOptions;
+use tide_markdown_api::MarkdownParser;
+use tide_render_model::{OverlayData, PaletteData, RenderModel};
+use tide_text::{grapheme_at_byte, grapheme_to_byte};
+
+use crate::App;
+use crate::types::AppError;
+
+impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
+    /// The current render model and view state for the drawing adapter.
+    ///
+    /// The selection is not carried here: layout already split it into
+    /// `"selection"`-styled spans of the model. The explorer sidebar
+    /// and palette are materialised into `overlay`.
+    #[must_use]
+    pub fn view(&self) -> AppView<'_> {
+        AppView {
+            model: &self.model,
+            scroll_line: self.scroll_line,
+            cursor: position_of_source(&self.model, self.cursor).map(|p| (p.line, p.column)),
+            status: &self.status,
+            overlay: self.overlay_data(),
+        }
+    }
+
+    /// Builds the overlay (sidebar + palette) from current state.
+    pub(crate) fn overlay_data(&self) -> OverlayData {
+        let (sidebar, sidebar_selected) = if self.show_explorer {
+            match &self.explorer {
+                Some(_tree) => {
+                    let flat = self.visible_explorer_entries();
+                    let lines: Vec<String> = flat
+                        .iter()
+                        .map(|entry| {
+                            let indent = "  ".repeat(entry.depth.saturating_sub(1));
+                            if entry.is_dir {
+                                format!("{indent}{}/", entry.name)
+                            } else {
+                                format!("{indent}{}", entry.name)
+                            }
+                        })
+                        .collect();
+                    let selected = if lines.is_empty() {
+                        0
+                    } else {
+                        self.explorer_selected.min(lines.len() - 1)
+                    };
+                    (lines, selected)
+                }
+                None => (Vec::new(), 0),
+            }
+        } else {
+            (Vec::new(), 0)
+        };
+        let palette = self.palette.as_ref().map(|state| PaletteData {
+            query: state.query.clone(),
+            items: state
+                .filtered
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect(),
+            selected: state.selected,
+            scroll_offset: state.scroll_offset,
+        });
+        OverlayData {
+            sidebar,
+            sidebar_selected,
+            palette,
+        }
+    }
+
+    pub(crate) fn body_rows(&self) -> usize {
+        (self.height.saturating_sub(1).max(1)) as usize
+    }
+
+    /// Scrolls so the cursor is visible with a context margin.
+    ///
+    /// The effective margin is `config.editor.scroll_off`, clamped to at
+    /// most half the body height (`(rows - 1) / 2`, so the top and bottom
+    /// margins can never overlap): the cursor is kept at least that many
+    /// lines away from the top and bottom edges of the window whenever
+    /// the body height — and, near the start/end of the document, the
+    /// document itself — allows it. `scroll_off == 0` reproduces the
+    /// previous minimal behaviour exactly (cursor pinned to the edge it
+    /// crossed). The result is finally clamped to the last full window
+    /// (`line_count - rows`), preserving the `scroll_line <= max_scroll`
+    /// invariant the wheel handler and session restore already maintain,
+    /// so a margin near the end of the document never overscrolls into
+    /// blank rows past the last line.
+    pub(crate) fn ensure_cursor_visible(&mut self) {
+        let Some(pos) = position_of_source(&self.model, self.cursor) else {
+            return;
+        };
+        let rows = self.body_rows();
+        let margin = self
+            .config
+            .editor
+            .scroll_off
+            .min(rows.saturating_sub(1) / 2);
+        if pos.line < self.scroll_line.saturating_add(margin) {
+            self.scroll_line = pos.line.saturating_sub(margin);
+        } else if pos.line >= self.scroll_line.saturating_add(rows).saturating_sub(margin) {
+            self.scroll_line = pos
+                .line
+                .saturating_add(margin)
+                .saturating_add(1)
+                .saturating_sub(rows);
+        }
+        let max_scroll = self.model.line_count().saturating_sub(rows);
+        self.scroll_line = self.scroll_line.min(max_scroll);
+    }
+
+    /// Re-parses and re-lays out from the current buffer (revision-tagged).
+    ///
+    /// The app's selection reaches layout through
+    /// `LayoutOptions.selection` (layout splits the spans), the
+    /// configured tab width through `LayoutOptions.tab_width`, and the
+    /// optional syntax highlighter through the layout cache
+    /// (`LayoutCache::layout_cached`, keyed also on `syntax_epoch`).
+    pub(crate) fn refresh(&mut self) -> Result<(), AppError> {
+        let source = self.buffer.text();
+        self.cursor = snap_to_grapheme_boundary(&source, self.cursor);
+        self.selection_anchor = self
+            .selection_anchor
+            .filter(|anchor| *anchor <= source.len())
+            .map(|anchor| snap_to_grapheme_boundary(&source, anchor));
+        self.document = self.parser.parse_cached(&source, self.buffer.revision())?;
+        let mut options = LayoutOptions::new(usize::from(self.width.max(1)));
+        options.tab_width = self.config.editor.tab_width;
+        options.selection = self.selection();
+        self.model = self.layout_cache.layout_cached(
+            &self.document,
+            &source,
+            Some(self.cursor),
+            options,
+            self.syntax.as_deref(),
+            self.syntax_epoch,
+        );
+        self.status = self.default_status();
+        Ok(())
+    }
+
+    pub(crate) fn default_status(&self) -> String {
+        let (line, col) = self.cursor_line_col();
+        let name = self
+            .path
+            .as_deref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "[No Name]".to_owned());
+        let modified = if self.is_modified() { " [+]" } else { "" };
+        format!("{name}{modified}  Ln {line}, Col {col}")
+    }
+
+    pub(crate) fn cursor_line_col(&self) -> (usize, usize) {
+        let text = self.buffer.text();
+        let upto = &text[..self.cursor.min(text.len())];
+        let line = upto.matches('\n').count() + 1;
+        let line_start = upto.rfind('\n').map_or(0, |i| i + 1);
+        let col = tide_text::grapheme_count(&upto[line_start..]) + 1;
+        (line, col)
+    }
+}
+
+/// Clamps `offset` to `text.len()` and snaps it *down* to the nearest
+/// grapheme boundary (the start of the grapheme containing it; an
+/// offset at or past the end stays at `text.len()`). Used whenever a
+/// cursor/anchor byte is carried across a text change — session
+/// restore, `refresh`, external reload — since it may point into the
+/// middle of a multi-scalar grapheme cluster. (This replaces the
+/// former char-boundary-only snap, which could leave the cursor
+/// inside a cluster.)
+pub(crate) fn snap_to_grapheme_boundary(text: &str, offset: usize) -> usize {
+    let offset = offset.min(text.len());
+    if offset == text.len() || text.is_empty() {
+        return offset;
+    }
+    grapheme_to_byte(text, grapheme_at_byte(text, offset))
+}
+
+/// Borrowed view state for the drawing adapter.
+#[derive(Debug)]
+pub struct AppView<'a> {
+    /// Laid-out render model.
+    pub model: &'a RenderModel,
+    /// First visible model line.
+    pub scroll_line: usize,
+    /// Cursor as model `(line, column)`, if mapped.
+    pub cursor: Option<(usize, usize)>,
+    /// Status-line text.
+    pub status: &'a str,
+    /// Explorer sidebar / fuzzy palette overlay state.
+    pub overlay: OverlayData,
+}
