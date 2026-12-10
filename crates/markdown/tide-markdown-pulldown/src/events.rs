@@ -4,7 +4,7 @@
 
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Parser, Tag, TagEnd};
 use tide_document::{BlockKind, InlineKind, InlineSpan, TableAlign, TableCellInfo, TaskState};
-use tide_markdown_api::{Document, Revision, SourceRange};
+use tide_markdown_api::{ByteOffset, Document, Revision, SourceRange};
 
 use crate::emit;
 use crate::frame::{Frame, enclosing_container, nearest_leaf};
@@ -60,26 +60,28 @@ pub(crate) fn run(source: &str, revision: Revision, options: pulldown_cmark::Opt
                             let level =
                                 u8::try_from(stack.iter().filter(|f| f.in_blockquote).count())
                                     .unwrap_or(u8::MAX);
-                            stack.push(Frame::leaf(BlockKind::BlockQuote { level }, range.start));
+                            stack.push(Frame::leaf(
+                                BlockKind::BlockQuote { level },
+                                ByteOffset(range.start),
+                            ));
                         } else if enclosing_container(&stack) {
                             if let Some(frame) = nearest_leaf(&mut stack)
                                 && !frame.text.is_empty()
                                 && !frame.text.ends_with([' ', '\n'])
                             {
                                 frame.text.push(' ');
-                                frame.grapheme_sources.push(SourceRange {
-                                    start: range.start,
-                                    end: range.start,
-                                });
+                                frame
+                                    .grapheme_sources
+                                    .push(SourceRange::point(ByteOffset(range.start)));
                             }
-                            stack.push(Frame::structural(range.start));
+                            stack.push(Frame::structural(ByteOffset(range.start)));
                         } else {
-                            stack.push(Frame::leaf(BlockKind::Paragraph, range.start));
+                            stack.push(Frame::leaf(BlockKind::Paragraph, ByteOffset(range.start)));
                         }
                     }
                     Tag::Heading { level, .. } => stack.push(Frame::leaf(
                         BlockKind::Heading { level: level as u8 },
-                        range.start,
+                        ByteOffset(range.start),
                     )),
                     Tag::CodeBlock(kind) => {
                         let (language, fenced) = match kind {
@@ -95,7 +97,7 @@ pub(crate) fn run(source: &str, revision: Revision, options: pulldown_cmark::Opt
                         };
                         stack.push(Frame::leaf(
                             BlockKind::CodeBlock { language, fenced },
-                            range.start,
+                            ByteOffset(range.start),
                         ));
                     }
                     Tag::Item => {
@@ -117,7 +119,8 @@ pub(crate) fn run(source: &str, revision: Revision, options: pulldown_cmark::Opt
                             Some(_) => format!("{indent}- "),
                             None => "- ".to_owned(),
                         };
-                        let mut frame = Frame::leaf(BlockKind::ListItem { prefix }, range.start);
+                        let mut frame =
+                            Frame::leaf(BlockKind::ListItem { prefix }, ByteOffset(range.start));
                         frame.list_depth = list_depth;
                         stack.push(frame);
                     }
@@ -127,7 +130,7 @@ pub(crate) fn run(source: &str, revision: Revision, options: pulldown_cmark::Opt
                         // paragraphs merge into it (see Tag::Paragraph)
                         // instead of being dropped. The bare label is
                         // carried machine-readably in `footnote_label`.
-                        let mut frame = Frame::leaf(BlockKind::Other, range.start);
+                        let mut frame = Frame::leaf(BlockKind::Other, ByteOffset(range.start));
                         frame.footnote_label = inline::non_empty(&label);
                         stack.push(frame);
                     }
@@ -139,7 +142,7 @@ pub(crate) fn run(source: &str, revision: Revision, options: pulldown_cmark::Opt
                             in_head: false,
                             column: 0,
                         });
-                        stack.push(Frame::structural(range.start));
+                        stack.push(Frame::structural(ByteOffset(range.start)));
                     }
                     Tag::TableHead => {
                         // The head row's cells sit directly under
@@ -151,16 +154,16 @@ pub(crate) fn run(source: &str, revision: Revision, options: pulldown_cmark::Opt
                             ctx.in_head = true;
                             ctx.column = 0;
                         }
-                        stack.push(Frame::structural(range.start));
+                        stack.push(Frame::structural(ByteOffset(range.start)));
                     }
                     Tag::TableRow => {
                         if let Some(ctx) = tables.last_mut() {
                             ctx.column = 0;
                         }
-                        stack.push(Frame::structural(range.start));
+                        stack.push(Frame::structural(ByteOffset(range.start)));
                     }
                     Tag::TableCell => {
-                        let mut frame = Frame::leaf(BlockKind::TableCell, range.start);
+                        let mut frame = Frame::leaf(BlockKind::TableCell, ByteOffset(range.start));
                         if let Some(ctx) = tables.last_mut() {
                             let column = ctx.column;
                             ctx.column += 1;
@@ -182,15 +185,15 @@ pub(crate) fn run(source: &str, revision: Revision, options: pulldown_cmark::Opt
                         stack.push(frame);
                     }
                     Tag::HtmlBlock => {
-                        stack.push(Frame::leaf(BlockKind::HtmlBlock, range.start));
+                        stack.push(Frame::leaf(BlockKind::HtmlBlock, ByteOffset(range.start)));
                     }
-                    Tag::BlockQuote(_) => stack.push(Frame::blockquote(range.start)),
+                    Tag::BlockQuote(_) => stack.push(Frame::blockquote(ByteOffset(range.start))),
                     Tag::List(start) => {
                         lists.push(ListCtx {
                             ordered: start.is_some(),
                             next_number: start.unwrap_or(1),
                         });
-                        stack.push(Frame::structural(range.start));
+                        stack.push(Frame::structural(ByteOffset(range.start)));
                     }
                     Tag::Emphasis
                     | Tag::Strong
@@ -201,16 +204,16 @@ pub(crate) fn run(source: &str, revision: Revision, options: pulldown_cmark::Opt
                         // `{ link_type, dest_url, title, id }`; `title`
                         // and `id` are empty when absent (see
                         // `non_empty`). Emphasis-like tags carry none.
-                        if let Some(open) = inline::open_inline(&tag, range.start)
+                        if let Some(open) = inline::open_inline(&tag, ByteOffset(range.start))
                             && let Some(frame) = nearest_leaf(&mut stack)
                         {
                             frame.inline_stack.push(open);
                         }
-                        stack.push(Frame::structural(range.start));
+                        stack.push(Frame::structural(ByteOffset(range.start)));
                     }
                     // Structural tags we don't model as blocks in v1
                     // (table/head/row, footnote definitions, metadata).
-                    _ => stack.push(Frame::structural(range.start)),
+                    _ => stack.push(Frame::structural(ByteOffset(range.start))),
                 }
             }
             Event::End(tag_end) => match tag_end {
@@ -219,7 +222,7 @@ pub(crate) fn run(source: &str, revision: Revision, options: pulldown_cmark::Opt
                 | TagEnd::Strikethrough
                 | TagEnd::Link
                 | TagEnd::Image => {
-                    inline::finish_inline(&mut stack, range.end);
+                    inline::finish_inline(&mut stack, ByteOffset(range.end));
                     stack.pop();
                 }
                 TagEnd::List(_) => {
@@ -241,7 +244,7 @@ pub(crate) fn run(source: &str, revision: Revision, options: pulldown_cmark::Opt
                 }
                 _ => {
                     if let Some(frame) = stack.pop()
-                        && let Some(block) = emit::block_from_frame(frame, range.end)
+                        && let Some(block) = emit::block_from_frame(frame, ByteOffset(range.end))
                     {
                         document.blocks.push(block);
                     }
@@ -253,8 +256,8 @@ pub(crate) fn run(source: &str, revision: Revision, options: pulldown_cmark::Opt
                     frame.inlines.push(InlineSpan {
                         kind: InlineKind::Code,
                         source: SourceRange {
-                            start: range.start,
-                            end: range.end,
+                            start: ByteOffset(range.start),
+                            end: ByteOffset(range.end),
                         },
                         text: text.to_string(),
                         destination: None,
@@ -290,8 +293,8 @@ pub(crate) fn run(source: &str, revision: Revision, options: pulldown_cmark::Opt
                     frame.inlines.push(InlineSpan {
                         kind: InlineKind::FootnoteReference,
                         source: SourceRange {
-                            start: range.start,
-                            end: range.end,
+                            start: ByteOffset(range.start),
+                            end: ByteOffset(range.end),
                         },
                         text: label.to_string(),
                         destination: None,

@@ -10,11 +10,17 @@
 //! per zero-width grapheme.
 
 use tide_render_model::RenderModel;
+use tide_types::ByteOffset;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{CellPosition, grapheme_width};
 
 /// Source byte offset at visual `position`, if the model covers it.
+///
+/// Returns the raw byte offset (`usize`): this is the crate's public
+/// boundary with callers holding plain cursor offsets; internally the
+/// typed [`ByteOffset`] from the grapheme source is carried and only
+/// unwrapped here (`.get()`), never conflated with a cell column.
 ///
 /// Columns inside a wide grapheme resolve to that grapheme's start; columns
 /// past the end of a line resolve to the end of its last grapheme.
@@ -22,7 +28,7 @@ use crate::{CellPosition, grapheme_width};
 pub fn source_at(model: &RenderModel, position: CellPosition) -> Option<usize> {
     let line = model.lines.get(position.line)?;
     let mut column = 0usize;
-    let mut last_end: Option<usize> = None;
+    let mut last_end: Option<ByteOffset> = None;
     for span in &line.spans {
         for (i, grapheme) in span.text.graphemes(true).enumerate() {
             let width = grapheme_width(grapheme);
@@ -33,13 +39,13 @@ pub fn source_at(model: &RenderModel, position: CellPosition) -> Option<usize> {
                 continue;
             };
             if position.column >= column && position.column < column + width {
-                return Some(source.start);
+                return Some(source.start.get());
             }
             column += width;
             last_end = Some(source.end);
         }
     }
-    last_end
+    last_end.map(ByteOffset::get)
 }
 
 /// Full source range of the grapheme under `position`, if any.
@@ -103,7 +109,7 @@ pub fn source_at_clamped(model: &RenderModel, position: CellPosition) -> Option<
             .flat_map(|s| s.grapheme_sources.iter())
             .last()
         {
-            return Some(last.end);
+            return Some(last.end.get());
         }
     }
     for line in &model.lines[line_index + 1..] {
@@ -113,7 +119,7 @@ pub fn source_at_clamped(model: &RenderModel, position: CellPosition) -> Option<
             .flat_map(|s| s.grapheme_sources.iter())
             .next()
         {
-            return Some(first.start);
+            return Some(first.start.get());
         }
     }
     None

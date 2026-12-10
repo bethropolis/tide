@@ -54,6 +54,7 @@ impl MarkdownParser for PulldownParser {
 mod tests {
     use super::*;
     use tide_document::{BlockKind, InlineKind, TableAlign, TableCellInfo, TaskState};
+    use tide_markdown_api::{ByteOffset, GraphemeIndex};
     use unicode_segmentation::UnicodeSegmentation;
 
     fn parse(source: &str) -> Document {
@@ -83,9 +84,11 @@ mod tests {
         // "café bold": the 'b' of bold must map inside the ** markers.
         let b = block.text.find('b').expect("b in plain text");
         let gi = block.text[..b].chars().count();
-        let range = block.grapheme_source(gi).expect("grapheme source");
-        assert_eq!(&source[range.start..range.end], "b");
-        assert!(range.start > source.find("**").expect("markers"));
+        let range = block
+            .grapheme_source(GraphemeIndex(gi))
+            .expect("grapheme source");
+        assert_eq!(&source[range.to_std_range()], "b");
+        assert!(range.start > ByteOffset(source.find("**").expect("markers")));
     }
 
     #[test]
@@ -357,8 +360,10 @@ mod tests {
         // 'x' (grapheme 1) maps onto the checkbox byte, not the whole
         // marker range; '[' (grapheme 0) maps onto '['.
         for (gi, want) in [(0usize, "["), (1, "x"), (2, "]")] {
-            let range = item.grapheme_source(gi).expect("marker grapheme");
-            assert_eq!(&source[range.start..range.end], want, "grapheme {gi}");
+            let range = item
+                .grapheme_source(GraphemeIndex(gi))
+                .expect("marker grapheme");
+            assert_eq!(&source[range.to_std_range()], want, "grapheme {gi}");
         }
     }
 
@@ -371,8 +376,8 @@ mod tests {
         assert!(block.text.contains("let x = 1;"), "text: {:?}", block.text);
         let l = block.text.find('l').expect("l in code text");
         let gi = block.text[..l].graphemes(true).count();
-        let range = block.grapheme_source(gi).expect("l source");
-        assert_eq!(&source[range.start..range.end], "l");
+        let range = block.grapheme_source(GraphemeIndex(gi)).expect("l source");
+        assert_eq!(&source[range.to_std_range()], "l");
     }
 
     #[test]
@@ -407,7 +412,7 @@ mod tests {
         assert_eq!(span.text, "n");
         assert_eq!(span.destination, None);
         assert_eq!(span.title, None);
-        assert_eq!(&source[span.source.start..span.source.end], "[^n]");
+        assert_eq!(&source[span.source.to_std_range()], "[^n]");
         // ...and the label text still appears in the block's plain text.
         assert_eq!(doc.blocks[0].text, "Textn.");
     }
@@ -586,15 +591,12 @@ mod tests {
         // The strong span's source covers the outer `**` markers and
         // strictly contains the emphasis span's source.
         assert_eq!(
-            &source[strong.source.start..strong.source.end],
+            &source[strong.source.to_std_range()],
             "**bold *italic* bold**"
         );
         assert!(strong.source.start < emphasis.source.start);
         assert!(emphasis.source.end < strong.source.end);
-        assert_eq!(
-            &source[emphasis.source.start..emphasis.source.end],
-            "*italic*"
-        );
+        assert_eq!(&source[emphasis.source.to_std_range()], "*italic*");
     }
 
     #[test]
@@ -635,14 +637,15 @@ mod tests {
                     "block {:?} in {source:?}",
                     block.text
                 );
-                let mut previous_start = 0usize;
+                let mut previous_start = ByteOffset::ZERO;
                 for range in &block.grapheme_sources {
                     assert!(
-                        range.start <= range.end && range.end <= source.len(),
+                        range.start <= range.end && range.end <= ByteOffset(source.len()),
                         "range {range:?} out of bounds in {source:?}"
                     );
                     assert!(
-                        source.is_char_boundary(range.start) && source.is_char_boundary(range.end),
+                        source.is_char_boundary(range.start.get())
+                            && source.is_char_boundary(range.end.get()),
                         "range {range:?} not char-boundary-aligned in {source:?}"
                     );
                     assert!(

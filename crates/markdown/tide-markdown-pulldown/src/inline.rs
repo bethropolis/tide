@@ -3,7 +3,7 @@
 //! inline spans.
 
 use tide_document::{InlineKind, InlineSpan, TaskState};
-use tide_markdown_api::SourceRange;
+use tide_markdown_api::{ByteOffset, SourceRange};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::frame::{Frame, nearest_leaf};
@@ -32,22 +32,22 @@ pub(crate) fn append_task_marker(
     frame.task = Some(task);
     let source_slice = source.get(range.clone()).unwrap_or("");
     // Byte offset of each source char, in order.
-    let source_chars: Vec<usize> = source_slice
+    let source_chars: Vec<ByteOffset> = source_slice
         .char_indices()
-        .map(|(off, _)| range.start + off)
+        .map(|(off, _)| ByteOffset(range.start + off))
         .collect();
     for (i, grapheme) in text.graphemes(true).enumerate() {
         // Graphemes beyond the source marker (the rendered trailing space
         // when the range excludes it) rest as a point at the range end.
         let grapheme_range = match source_chars.get(i) {
             Some(&start) => {
-                let end = source_chars.get(i + 1).copied().unwrap_or(range.end);
+                let end = source_chars
+                    .get(i + 1)
+                    .copied()
+                    .unwrap_or(ByteOffset(range.end));
                 SourceRange { start, end }
             }
-            None => SourceRange {
-                start: range.end,
-                end: range.end,
-            },
+            None => SourceRange::point(ByteOffset(range.end)),
         };
         frame.text.push_str(grapheme);
         frame.grapheme_sources.push(grapheme_range);
@@ -70,19 +70,20 @@ pub(crate) fn append_mapped(
     };
     let source_slice = source.get(range.clone()).unwrap_or("");
     let exact = source_slice == text;
-    let mut byte_cursor = range.start;
+    let mut byte_cursor = ByteOffset(range.start);
     for grapheme in text.graphemes(true) {
         let grapheme_range = if exact {
+            let end = byte_cursor.saturating_add(grapheme.len());
             let r = SourceRange {
                 start: byte_cursor,
-                end: byte_cursor + grapheme.len(),
+                end,
             };
-            byte_cursor += grapheme.len();
+            byte_cursor = end;
             r
         } else {
             SourceRange {
-                start: range.start,
-                end: range.end,
+                start: ByteOffset(range.start),
+                end: ByteOffset(range.end),
             }
         };
         frame.text.push_str(grapheme);
@@ -94,7 +95,7 @@ pub(crate) fn append_mapped(
 }
 
 /// Closes the innermost open inline span in the nearest leaf frame.
-pub(crate) fn finish_inline(stack: &mut [Frame], end_byte: usize) {
+pub(crate) fn finish_inline(stack: &mut [Frame], end_byte: ByteOffset) {
     let Some(frame) = nearest_leaf(stack) else {
         return;
     };
@@ -118,7 +119,7 @@ pub(crate) fn finish_inline(stack: &mut [Frame], end_byte: usize) {
 /// five emphasis/link/image tags).
 pub(crate) fn open_inline(
     tag: &pulldown_cmark::Tag<'_>,
-    start: usize,
+    start: ByteOffset,
 ) -> Option<crate::frame::OpenInline> {
     let (kind, destination, title, label) = match tag {
         pulldown_cmark::Tag::Emphasis => (InlineKind::Emphasis, None, None, None),

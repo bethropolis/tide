@@ -3,6 +3,7 @@
 //! measured exactly as layout measures them (see [`crate::lookup`]).
 
 use tide_render_model::RenderModel;
+use tide_types::ByteOffset;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{CellPosition, grapheme_width};
@@ -13,6 +14,7 @@ use crate::{CellPosition, grapheme_width};
 /// inclusive, so a cursor at a grapheme boundary sits before that grapheme).
 #[must_use]
 pub fn position_of_source(model: &RenderModel, byte: usize) -> Option<CellPosition> {
+    let byte = ByteOffset(byte);
     for (line_index, line) in model.lines.iter().enumerate() {
         let mut column = 0usize;
         for span in &line.spans {
@@ -66,7 +68,8 @@ pub fn position_of_source(model: &RenderModel, byte: usize) -> Option<CellPositi
 /// Bytes inside a grapheme resolve exactly as in [`position_of_source`].
 #[must_use]
 pub fn position_of_source_snapped(model: &RenderModel, byte: usize) -> Option<CellPosition> {
-    if let Some(pos) = position_of_source(model, byte) {
+    let byte = ByteOffset(byte);
+    if let Some(pos) = position_of_source(model, byte.get()) {
         return Some(pos);
     }
     for (line_index, line) in model.lines.iter().enumerate() {

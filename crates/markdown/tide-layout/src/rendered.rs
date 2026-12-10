@@ -4,7 +4,7 @@
 
 use tide_document::{Block, BlockKind};
 use tide_render_model::Line;
-use tide_types::SourceRange;
+use tide_types::{ByteOffset, SourceRange};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::LayoutOptions;
@@ -138,7 +138,7 @@ pub(crate) fn rendered_lines(
     let flush = |lines: &mut Vec<Line>,
                  line_words: &[&Word],
                  first: bool,
-                 block_start: usize,
+                 block_start: ByteOffset,
                  prefix: &str,
                  style: &str,
                  body_style: &str,
