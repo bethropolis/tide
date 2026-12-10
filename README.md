@@ -160,12 +160,14 @@ to the query, never the buffer.
 | Typing | Edit the query (nucleo fuzzy matching; substring fallback if no matcher is wired) |
 | Backspace | Delete one grapheme from the query |
 | Up / Down | Move selection (clamped; the list scrolls to keep it visible) |
+| PageUp / PageDown | Move selection by one visible page (clamped at both ends) |
 | Enter | Open the selected file and close the palette |
 | Esc or Ctrl+P | Close without opening |
 
-Mouse wheel over the palette also moves its selection. Mouse clicks/drags
-on the document are ignored while the palette is open (there is no
-click-to-open).
+Mouse wheel over the palette also moves its selection. Left-clicking a
+drawn palette item opens that file and closes the palette; clicks
+elsewhere (box chrome/outside the box) and clicks/drags on the document
+are ignored while the palette is open.
 
 ### Mouse
 
@@ -177,10 +179,11 @@ middle/right buttons and hover movement are ignored.
 | Left click in document | Place cursor (hit-tested against the current layout) |
 | Left drag in document | Extend selection from the press point |
 | Shift+click / Shift+drag | Extend selection from the existing anchor (or cursor) |
-| Left click in explorer sidebar | Select that row only — does not open files or toggle directories |
+| Left click in explorer sidebar | Select that row; clicking the already-selected row again activates it like Enter (toggle directory / open file) |
 | Wheel over document | Scroll 3 lines per notch (cursor does not move) |
 | Wheel over explorer sidebar | Move explorer selection by one entry |
 | Wheel anywhere with palette open | Move palette selection by one entry |
+| Left click on a palette item | Open that file and close the palette |
 | Click on the status row | Ignored |
 
 ### Clipboard
@@ -261,10 +264,11 @@ Not yet wired into the app (library implementations exist):
   do not trigger a rebuild), and opening a file elsewhere does not rebuild
   the lists (the explorer only expands to reveal the opened path if it is
   already in the tree).
-- Palette navigation is Up/Down/Enter/Esc only (plus mouse wheel); no
-  mouse click-to-open, no PageUp/PageDown in the palette.
-- Explorer sidebar clicks select rows only; expand/collapse/open are
-  keyboard-only.
+- Palette navigation is Up/Down/PageUp/PageDown/Enter/Esc only (plus
+  mouse wheel and click-to-open on a drawn item).
+- Explorer sidebar clicks select a row, and a second click on the
+  already-selected row activates it; there is no double-click timing
+  (activation is purely based on the current selection).
 - No configurable keybindings, no LSP, no Tokio/async runtime, no plugin
   execution.
 - Full reparse and relayout on every edit (see `LayoutCache` above).

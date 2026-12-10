@@ -22,7 +22,7 @@ use tide_history::History;
 use tide_hit_test::{CellPosition, position_of_source, source_at, source_at_clamped};
 use tide_layout::{CacheStats, LayoutCache, LayoutOptions};
 use tide_markdown_api::{CachingParser, MarkdownParser, ParseCacheStats, ParseError};
-use tide_render_model::{OverlayData, PaletteData, RenderModel};
+use tide_render_model::{OverlayData, PaletteData, RenderModel, palette_window};
 use tide_search_api::FuzzyMatcher;
 use tide_session::{DocumentViewState, Session, SessionStoreError};
 use tide_syntax_api::SyntaxHighlighter;
@@ -738,13 +738,16 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// - Left drag while pressed moves the cursor (anchor fixed);
     ///   release ends the drag, keeping the extended selection.
     /// - Clicks in the explorer sidebar (while shown) select that row;
-    ///   they do not open files or toggle directories (keyboard only).
+    ///   clicking the already-selected row again activates it, exactly
+    ///   like Enter (toggles a directory, or opens a file and closes
+    ///   the sidebar).
     /// - The wheel scrolls the document by 3 lines (cursor unmoved);
     ///   over the sidebar it moves the explorer selection, and while
     ///   the palette is open it moves the palette selection.
-    /// - While the palette is open, clicks/drags over the document are
-    ///   ignored (the palette is modal); middle/right buttons, hover
-    ///   moves, and clicks on the status row are ignored.
+    /// - While the palette is open it is modal: a left click on a
+    ///   palette item opens that file (like Enter on it); clicks
+    ///   anywhere else and drags are ignored. Middle/right buttons,
+    ///   hover moves, and clicks on the status row are ignored.
     fn handle_mouse(&mut self, mouse: &MouseEvent) -> Result<Action, AppError> {
         match mouse.kind {
             MouseEventKind::ScrollUp => Ok(self.handle_mouse_wheel(false, mouse)),
@@ -770,19 +773,32 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     }
 
     fn handle_mouse_press(&mut self, mouse: &MouseEvent) -> Result<Action, AppError> {
-        if self.palette.is_some() {
-            return Ok(Action::None);
-        }
         let column = usize::from(mouse.column);
+        if self.palette.is_some() {
+            // Modal palette: a click on a drawn item opens it; every
+            // other click (box chrome, outside the box, empty list)
+            // is ignored and leaves the palette open.
+            return match self.palette_item_at(column, usize::from(mouse.row)) {
+                Some(index) => self.open_palette_item(index),
+                None => Ok(Action::None),
+            };
+        }
         let sidebar = self.sidebar_width();
         if column < sidebar {
-            // Sidebar click: select the clicked row (clamped).
+            // Sidebar click: select the clicked row (clamped). A
+            // click on the already-selected row activates it, like
+            // Enter (toggle a directory / open a file).
             let len = self.visible_explorer_entries().len();
-            if len > 0 {
-                self.explorer_selected = (usize::from(mouse.row)).min(len - 1);
-                return Ok(Action::Redraw);
+            if len == 0 {
+                return Ok(Action::None);
             }
-            return Ok(Action::None);
+            let clicked = (usize::from(mouse.row)).min(len - 1);
+            let was_selected = clicked == self.explorer_selected.min(len - 1);
+            self.explorer_selected = clicked;
+            if was_selected {
+                return self.activate_explorer_selected();
+            }
+            return Ok(Action::Redraw);
         }
         let row = usize::from(mouse.row);
         if row == self.body_rows() {
@@ -1126,6 +1142,71 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         self.body_rows().saturating_sub(3).max(1)
     }
 
+    /// Palette box geometry as `(x, y, width, height)` in terminal
+    /// cells, mirroring the centred box drawn by the Ratatui renderer
+    /// (`draw_palette` in `tide-render-ratatui`, over the full frame):
+    /// ~60% of the width, height grown from ~40% of the body to fit
+    /// prompt + items + borders, capped at the body height. Keep the
+    /// two in sync; the click tests pin this geometry for a 40x10
+    /// terminal against the same numbers the renderer produces.
+    fn palette_box_geometry(&self, item_count: usize) -> (usize, usize, usize, usize) {
+        let body = self.body_rows();
+        let width = (usize::from(self.width) * 60 / 100)
+            .max(1)
+            .min(usize::from(self.width).max(1));
+        let height = ((body * 40) / 100)
+            .max(item_count + 3)
+            .max(1)
+            .min(body.max(1));
+        let x = usize::from(self.width).saturating_sub(width) / 2;
+        let y = body.saturating_sub(height) / 2;
+        (x, y, width, height)
+    }
+
+    /// Index into the palette's `filtered` list drawn at the terminal
+    /// cell `(column, row)`, if any. Rows are counted from the box
+    /// top: border (0), prompt (1), then the visible item window
+    /// (the same `palette_window` slice the renderer draws).
+    fn palette_item_at(&self, column: usize, row: usize) -> Option<usize> {
+        let state = self.palette.as_ref()?;
+        if state.filtered.is_empty() {
+            return None;
+        }
+        let (x, y, width, height) = self.palette_box_geometry(state.filtered.len());
+        if !(x..x + width).contains(&column) {
+            return None;
+        }
+        // Only rows strictly inside the box, above the bottom border.
+        if row < y + 2 || row >= y + height.saturating_sub(1) {
+            return None;
+        }
+        let capacity = height.saturating_sub(3);
+        let (start, end) = palette_window(
+            state.filtered.len(),
+            state.selected,
+            state.scroll_offset,
+            capacity,
+        );
+        let index = start + (row - (y + 2));
+        (index < end).then_some(index)
+    }
+
+    /// Opens the palette item at `index` into `filtered` and closes
+    /// the palette (the shared Enter / click behaviour). A missing
+    /// item (empty list, stale index) is a no-op.
+    fn open_palette_item(&mut self, index: usize) -> Result<Action, AppError> {
+        let Some(path) = self
+            .palette
+            .as_ref()
+            .and_then(|state| state.filtered.get(index).cloned())
+        else {
+            return Ok(Action::None);
+        };
+        self.palette = None;
+        self.open_file(path)?;
+        Ok(Action::Redraw)
+    }
+
     /// Maintains `scroll_offset` so the selected palette item is
     /// always inside the visible window (and the offset never starts
     /// past the last full window).
@@ -1150,7 +1231,8 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     }
 
     /// Palette-modal key handling: typing edits the query (never the
-    /// buffer), arrows move the selection, Enter opens, Esc closes.
+    /// buffer), arrows move the selection by one item, PageUp/PageDown
+    /// move it by one visible page, Enter opens, Esc closes.
     fn handle_palette_key(&mut self, key: &KeyEvent) -> Result<Action, AppError> {
         let ctrl = key.modifiers.control();
         let alt = key.modifiers.alt();
@@ -1161,14 +1243,8 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             // while the modal palette is open (Ctrl+T likewise has no
             // arm here and is ignored).
             KeyCode::Enter if !alt => {
-                let selected = self
-                    .palette
-                    .as_ref()
-                    .and_then(|state| state.filtered.get(state.selected).cloned());
-                if let Some(path) = selected {
-                    self.palette = None;
-                    self.open_file(path)?;
-                }
+                let selected = self.palette.as_ref().map_or(0, |state| state.selected);
+                self.open_palette_item(selected)?;
             }
             KeyCode::Up => {
                 if let Some(state) = &mut self.palette {
@@ -1184,6 +1260,26 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                         .selected
                         .min(state.filtered.len() - 1)
                         .saturating_add(1)
+                        .min(state.filtered.len() - 1);
+                }
+                self.ensure_palette_selection_visible();
+            }
+            KeyCode::PageUp => {
+                let page = self.palette_visible_rows();
+                if let Some(state) = &mut self.palette {
+                    state.selected = state.selected.saturating_sub(page);
+                }
+                self.ensure_palette_selection_visible();
+            }
+            KeyCode::PageDown => {
+                let page = self.palette_visible_rows();
+                if let Some(state) = &mut self.palette
+                    && !state.filtered.is_empty()
+                {
+                    state.selected = state
+                        .selected
+                        .min(state.filtered.len() - 1)
+                        .saturating_add(page)
                         .min(state.filtered.len() - 1);
                 }
                 self.ensure_palette_selection_visible();
@@ -1221,6 +1317,25 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             self.explorer_selected = 0;
         } else {
             self.explorer_selected = self.explorer_selected.min(len - 1);
+        }
+    }
+
+    /// Activates the currently selected explorer entry (the shared
+    /// Enter / second-click behaviour): toggles a directory in place,
+    /// or opens a file and closes the sidebar.
+    fn activate_explorer_selected(&mut self) -> Result<Action, AppError> {
+        match self.selected_explorer_entry() {
+            Some(entry) if entry.is_dir => {
+                self.explorer_expansion.toggle(entry.path);
+                self.clamp_explorer_selected();
+                Ok(Action::Redraw)
+            }
+            Some(entry) => {
+                self.show_explorer = false;
+                self.open_file(entry.path)?;
+                Ok(Action::Redraw)
+            }
+            None => Ok(Action::Redraw),
         }
     }
 
@@ -1282,19 +1397,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                 }
                 _ => Ok(None),
             },
-            KeyCode::Enter => match self.selected_explorer_entry() {
-                Some(entry) if entry.is_dir => {
-                    self.explorer_expansion.toggle(entry.path);
-                    self.clamp_explorer_selected();
-                    Ok(Some(Action::Redraw))
-                }
-                Some(entry) => {
-                    self.show_explorer = false;
-                    self.open_file(entry.path)?;
-                    Ok(Some(Action::Redraw))
-                }
-                None => Ok(Some(Action::Redraw)),
-            },
+            KeyCode::Enter => Ok(Some(self.activate_explorer_selected()?)),
             _ => Ok(None),
         }
     }
@@ -2327,6 +2430,164 @@ mod tests {
     }
 
     #[test]
+    fn palette_page_up_down_move_by_visible_page_and_clamp() {
+        // `make_app` is 40x10: body height 9, so the palette shows
+        // 9 - 3 = 6 rows and one page step is 6 items.
+        let files: Vec<PathBuf> = (0..20)
+            .map(|i| PathBuf::from(format!("/x/f{i:02}.md")))
+            .collect();
+        let mut app = make_app("orig").with_files(files);
+        app.handle_event(ctrl_key('p')).expect("open");
+        let selected = |app: &App<CropBuffer, PulldownParser>| {
+            app.view().overlay.palette.as_ref().expect("p").selected
+        };
+        assert_eq!(selected(&app), 0);
+        app.handle_event(key(KC::PageDown)).expect("page down");
+        assert_eq!(selected(&app), 6);
+        app.handle_event(key(KC::PageDown)).expect("page down");
+        assert_eq!(selected(&app), 12);
+        // PageDown clamps at the last item instead of wrapping.
+        app.handle_event(key(KC::PageDown)).expect("page down");
+        app.handle_event(key(KC::PageDown))
+            .expect("page down clamps");
+        assert_eq!(selected(&app), 19);
+        // The selection stays inside the drawn window at the end.
+        let palette = app.view().overlay.palette.clone().expect("p");
+        assert!(
+            palette.selected >= palette.scroll_offset
+                && palette.selected < palette.scroll_offset + 6,
+            "selected {} outside window at {}",
+            palette.selected,
+            palette.scroll_offset
+        );
+        app.handle_event(key(KC::PageUp)).expect("page up");
+        assert_eq!(selected(&app), 13);
+        // PageUp clamps at the first item instead of wrapping.
+        for _ in 0..3 {
+            app.handle_event(key(KC::PageUp)).expect("page up clamps");
+        }
+        assert_eq!(selected(&app), 0);
+        assert_eq!(app.buffer_text(), "orig", "paging must not edit");
+        app.handle_event(key(KC::Esc)).expect("esc closes");
+        assert!(!app.is_palette_open());
+    }
+
+    #[test]
+    fn palette_paging_with_no_matches_is_a_noop() {
+        let mut app = make_app("orig");
+        app.handle_event(ctrl_key('p')).expect("open");
+        assert!(
+            app.view()
+                .overlay
+                .palette
+                .as_ref()
+                .expect("p")
+                .items
+                .is_empty()
+        );
+        app.handle_event(key(KC::PageDown))
+            .expect("page down on empty");
+        app.handle_event(key(KC::PageUp)).expect("page up on empty");
+        let palette = app.view().overlay.palette.clone().expect("p");
+        assert_eq!(palette.selected, 0);
+        assert_eq!(palette.scroll_offset, 0);
+        assert_eq!(app.buffer_text(), "orig", "paging must not edit");
+        app.handle_event(key(KC::Esc)).expect("esc closes");
+        assert!(!app.is_palette_open());
+    }
+
+    #[test]
+    fn palette_click_on_item_opens_it() {
+        // `make_app` is 40x10 (body height 9). With 3 matches the
+        // centred palette box is 24x6 at (8, 1): border row 1, prompt
+        // row 2, items on rows 3..=5 (see `palette_box_geometry`).
+        let dir = unique_temp_dir("palette-click");
+        let alpha = dir.join("alpha.md");
+        let alpine = dir.join("alpine.md");
+        let beta = dir.join("beta.md");
+        std::fs::write(&alpha, "alpha body").expect("write alpha");
+        std::fs::write(&alpine, "alpine body").expect("write alpine");
+        std::fs::write(&beta, "beta body").expect("write beta");
+        let mut app = make_app("orig").with_files(vec![alpha, alpine.clone(), beta]);
+        app.handle_event(ctrl_key('p')).expect("open palette");
+        // Second drawn item (row 4) is not the keyboard selection (0).
+        app.handle_event(mouse_down(10, 4)).expect("click alpine");
+        assert!(!app.is_palette_open());
+        assert_eq!(app.buffer_text(), "alpine body");
+        assert_eq!(app.path(), Some(&alpine));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn palette_clicks_off_items_are_noops() {
+        let dir = unique_temp_dir("palette-click-noop");
+        let alpha = dir.join("alpha.md");
+        std::fs::write(&alpha, "alpha body").expect("write alpha");
+        let mut app = make_app("orig").with_files(vec![alpha.clone()]);
+        app.handle_event(ctrl_key('p')).expect("open palette");
+        // 1 match: box is 24x4 at (8, 2) — border row 2, prompt
+        // row 3, the single item on row 4, bottom border row 5.
+        for (column, row) in [(0, 0), (10, 3), (2, 4), (10, 5), (39, 9)] {
+            assert_eq!(
+                app.handle_event(mouse_down(column, row)).expect("click"),
+                Action::None,
+                "click at ({column}, {row}) must not act"
+            );
+            assert!(app.is_palette_open(), "palette stays open");
+            assert_eq!(app.buffer_text(), "orig", "no-op click must not edit");
+            assert_eq!(app.view().overlay.palette.as_ref().expect("p").selected, 0);
+        }
+        // The one drawn item still opens.
+        app.handle_event(mouse_down(10, 4)).expect("click alpha");
+        assert!(!app.is_palette_open());
+        assert_eq!(app.buffer_text(), "alpha body");
+        assert_eq!(app.path(), Some(&alpha));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // An empty palette ignores clicks at the would-be item row.
+        let mut app = make_app("orig");
+        app.handle_event(ctrl_key('p')).expect("open empty palette");
+        assert_eq!(
+            app.handle_event(mouse_down(20, 4)).expect("click empty"),
+            Action::None
+        );
+        assert!(app.is_palette_open());
+        assert_eq!(app.buffer_text(), "orig");
+    }
+
+    #[test]
+    fn palette_click_uses_scrolled_window() {
+        // 20 matches in a 40x10 terminal: the box fills the body
+        // (height 9 at y = 0), showing 6 items from row 2. One
+        // PageDown moves the selection to 6 and scrolls the window
+        // to start at 1, so the first drawn row is item 1, not 0.
+        let dir = unique_temp_dir("palette-click-window");
+        let mut files = Vec::new();
+        for i in 0..20 {
+            let path = dir.join(format!("f{i:02}.md"));
+            std::fs::write(&path, format!("body {i:02}")).expect("write");
+            files.push(path);
+        }
+        let mut app = make_app("orig").with_files(files);
+        app.handle_event(ctrl_key('p')).expect("open palette");
+        app.handle_event(key(KC::PageDown)).expect("page down");
+        {
+            let palette = app.view().overlay.palette.clone().expect("p");
+            assert_eq!(palette.selected, 6);
+            assert_eq!(palette.scroll_offset, 1);
+        }
+        app.handle_event(mouse_down(10, 2))
+            .expect("click first visible");
+        assert!(!app.is_palette_open());
+        assert_eq!(
+            app.buffer_text(),
+            "body 01",
+            "first visible row is filtered[1] in the scrolled window"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn palette_uses_attached_matcher() {
         struct ReverseMatcher;
         impl tide_search_api::FuzzyMatcher for ReverseMatcher {
@@ -2410,7 +2671,9 @@ mod tests {
             root.clone(),
             [(root.join("a.txt"), false), (root.join("b.txt"), false)],
         );
-        let mut app = make_app("start").with_explorer(tree).with_explorer_open(true);
+        let mut app = make_app("start")
+            .with_explorer(tree)
+            .with_explorer_open(true);
         assert!(app.is_explorer_open());
         assert_eq!(app.view().overlay.sidebar, vec!["a.txt", "b.txt"]);
         // Ctrl+E toggles it closed from the startup-open state.
@@ -2685,6 +2948,62 @@ mod tests {
         app.handle_event(key(KC::Right))
             .expect("right falls through");
         assert_eq!(app.cursor_byte(), cursor + 1);
+    }
+
+    #[test]
+    fn explorer_click_selects_then_second_click_on_file_opens_it() {
+        let dir = unique_temp_dir("explorer-click");
+        let other = dir.join("other.md");
+        std::fs::write(&other, "other body").expect("write other");
+        let tree = tide_explorer::ExplorerTree::build(
+            dir.clone(),
+            [(other.clone(), false), (dir.join("a.txt"), false)],
+        );
+        let mut app = make_app("orig").with_explorer(tree);
+        app.handle_event(ctrl_key('e')).expect("open explorer");
+        // a.txt sorts before other.md; selection starts on a.txt.
+        // First click on other.md (row 1) only selects it.
+        app.handle_event(mouse_down(0, 1)).expect("first click");
+        assert_eq!(app.view().overlay.sidebar_selected, 1);
+        assert_eq!(app.buffer_text(), "orig", "selecting must not open");
+        assert!(app.is_explorer_open());
+        // Second click on the already-selected row opens it, closing
+        // the sidebar (like Enter on a file).
+        app.handle_event(mouse_down(0, 1)).expect("second click");
+        assert_eq!(app.buffer_text(), "other body");
+        assert_eq!(app.path(), Some(&other));
+        assert!(!app.is_explorer_open());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explorer_second_click_on_directory_toggles_it() {
+        let root = PathBuf::from("/root");
+        let tree = tide_explorer::ExplorerTree::build(
+            root.clone(),
+            [
+                (root.join("src/main.rs"), false),
+                (root.join("a.txt"), false),
+            ],
+        );
+        let mut app = make_app("hello").with_explorer(tree);
+        app.handle_event(ctrl_key('e')).expect("open explorer");
+        assert_eq!(
+            app.view().overlay.sidebar,
+            vec!["src/", "  main.rs", "a.txt"]
+        );
+        // Row 0 (`src/`) is initially selected, so clicking it
+        // activates it: collapses without closing the sidebar.
+        app.handle_event(mouse_down(0, 0))
+            .expect("click selected dir");
+        assert!(app.is_explorer_open());
+        assert_eq!(app.view().overlay.sidebar, vec!["src/", "a.txt"]);
+        assert!(!app.explorer_expansion().is_expanded(&root.join("src")));
+        // Clicking it again (still selected) expands it back.
+        app.handle_event(mouse_down(0, 0)).expect("click again");
+        assert_eq!(app.view().overlay.sidebar.len(), 3);
+        assert!(app.explorer_expansion().is_expanded(&root.join("src")));
+        assert_eq!(app.buffer_text(), "hello", "toggling must not edit");
     }
 
     #[test]

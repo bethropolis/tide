@@ -397,6 +397,57 @@ mod tests {
     }
 
     #[test]
+    fn palette_box_rows_at_40x10_match_app_hit_geometry() {
+        // `tide-app` hit-tests palette clicks against this same box:
+        // at 40x10 (body height 9) with 3 items the box is 24x6 at
+        // (8, 1) — border row 1, prompt row 2, items on rows 3..=5,
+        // bottom border row 6. Pin the rows here so renderer and
+        // hit-testing cannot drift apart.
+        let backend = TestBackend::new(40, 10);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        let model = RenderModel::new(Revision::INITIAL, 40);
+        let overlay = OverlayData {
+            sidebar: Vec::new(),
+            sidebar_selected: 0,
+            palette: Some(PaletteData {
+                query: String::new(),
+                items: vec![
+                    "alpha.md".to_owned(),
+                    "beta.md".to_owned(),
+                    "gamma.md".to_owned(),
+                ],
+                selected: 1,
+                scroll_offset: 0,
+            }),
+        };
+        terminal
+            .draw(|f| draw(f, &model, &Theme::dark(), 0, None, "", &overlay))
+            .expect("draw");
+        let buffer = terminal.backend().buffer().clone();
+        assert!(
+            row_text(&buffer, 1, 40).contains('┌'),
+            "top border on row 1: {}",
+            row_text(&buffer, 1, 40)
+        );
+        assert!(
+            row_text(&buffer, 2, 40).contains("> "),
+            "prompt on row 2: {}",
+            row_text(&buffer, 2, 40)
+        );
+        assert!(row_text(&buffer, 3, 40).contains("alpha.md"));
+        assert!(row_text(&buffer, 4, 40).contains("beta.md"));
+        assert!(row_text(&buffer, 5, 40).contains("gamma.md"));
+        assert!(
+            row_text(&buffer, 6, 40).contains('└'),
+            "bottom border on row 6: {}",
+            row_text(&buffer, 6, 40)
+        );
+        // Box left edge at column 8 (24 wide, centred in 40).
+        assert_eq!(buffer[(8, 3)].symbol(), "│");
+        assert!(!row_text(&buffer, 3, 8).contains("alpha.md"));
+    }
+
+    #[test]
     fn palette_draws_windowed_slice_around_selected() {
         let backend = TestBackend::new(40, 10);
         let mut terminal = Terminal::new(backend).expect("terminal");
