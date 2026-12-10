@@ -155,7 +155,7 @@ mod tests {
     use ratatui::{Terminal, backend::TestBackend};
     use tide_render_model::{Line, PaletteData, Span};
     use tide_theme::Theme;
-    use tide_types::{Revision, SourceRange};
+    use tide_types::{ByteOffset, Revision, SourceRange};
 
     fn params<'a>(overlay: &'a OverlayData) -> FrameParams<'a> {
         FrameParams {
@@ -195,7 +195,9 @@ mod tests {
         Span::with_sources(
             text,
             style,
-            (0..text.chars().count()).map(SourceRange::point).collect(),
+            (0..text.chars().count())
+                .map(|i| SourceRange::point(ByteOffset(i)))
+                .collect(),
         )
     }
 
@@ -228,8 +230,14 @@ mod tests {
                     "él",
                     "selection",
                     vec![
-                        SourceRange { start: 1, end: 3 },
-                        SourceRange { start: 3, end: 4 },
+                        SourceRange {
+                            start: ByteOffset(1),
+                            end: ByteOffset(3),
+                        },
+                        SourceRange {
+                            start: ByteOffset(3),
+                            end: ByteOffset(4),
+                        },
                     ],
                 ),
                 span("lo", "text"),

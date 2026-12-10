@@ -1,7 +1,15 @@
 # tide-theme
 
 Theme and visual-style definitions. A `Style` is a framework-independent
-description (true-colour foreground plus text attributes) and a `Theme`
-maps semantic style names to `Style`s (`Theme::dark()` / `Theme::light()`
-are the built-in themes). Render adapters (e.g. `tide-render-ratatui`)
-map these onto their own style types; nothing here depends on Ratatui.
+description: `Style { foreground: Option<Rgb>, background: Option<Rgb>,
+attributes: Attributes }` (true-colour `Rgb` triples, `None` = terminal
+default; `Attributes` is a bold/italic/dim/underlined bitflags set).
+There is deliberately no `reversed` flag: selection is the `selection`
+style with an explicit foreground/background pair. A `Theme` maps
+semantic style names to `Style`s (`Theme::dark()` / `Theme::light()` are
+the built-in themes; `Style::overlay` layers one style over another).
+Canonical names live in `tide_theme::style_name` (including
+`style_name::heading(level)` and the syntax-token constants, kept
+value-identical to `tide-syntax-api` by a dev-dependency parity test).
+Render adapters (e.g. `tide-render-ratatui`) map these onto their own
+style types; nothing here depends on Ratatui.
