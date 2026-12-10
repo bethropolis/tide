@@ -16,7 +16,7 @@ use std::sync::Arc;
 use tide_buffer_api::{BufferError, SourceRange, TextBuffer};
 use tide_clipboard_api::Clipboard;
 use tide_config_model::Config;
-use tide_document::{Document, TaskState};
+use tide_document::{Block, Document, TaskState};
 use tide_explorer::{ExpansionState, ExplorerFlatEntry, ExplorerTree};
 use tide_history::History;
 use tide_hit_test::{CellPosition, position_of_source, source_at, source_at_clamped};
@@ -105,7 +105,7 @@ enum EditorAction {
     None,
 }
 
-</// Maps a key event to an editor action. Pure; modal dispatch (palette,
+/// Maps a key event to an editor action. Pure; modal dispatch (palette,
 /// explorer) happens in the event handlers before this mapping is used.
 ///
 /// Keybindings of note (normal mode; the modal palette does not
@@ -1462,10 +1462,25 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// the next `refresh` (edit, cursor move, reload, ...) replaces
     /// them with the default `path  Ln/Col` status. This matches the
     /// existing copy/save/reload messages.
+    /// Block owning the cursor for cursor commands (toggle/copy-link).
+    ///
+    /// `Document::block_at_byte` is end-inclusive (cursor semantics), so
+    /// at a block boundary the *previous* block wins — but a cursor at a
+    /// block's first byte belongs to that block. Half-open
+    /// `[start, end)` containment is therefore tried first; the
+    /// inclusive lookup remains as the EOF fallback.
+    fn command_block_at_cursor(&self) -> Option<&Block> {
+        self.document
+            .blocks
+            .iter()
+            .find(|block| block.source.start <= self.cursor && self.cursor < block.source.end)
+            .or_else(|| self.document.block_at_byte(self.cursor))
+    }
+
     fn toggle_task_at_cursor(&mut self) -> Result<Action, AppError> {
         // Resolve everything needed from the (immutable) document and
         // buffer text before taking the mutable history borrow.
-        let resolved = self.document.block_at_byte(self.cursor).and_then(|block| {
+        let resolved = self.command_block_at_cursor().and_then(|block| {
             let task = block.task?;
             let marker = block.grapheme_sources.get(1).copied()?;
             let (prefix, replacement, valid_source): (&str, &str, &[&str]) = match task {
@@ -1500,7 +1515,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// the block at the cursor, then the innermost inline span
     /// containing the cursor byte with `destination.is_some()`.
     fn link_destination_at_cursor(&self) -> Option<String> {
-        let block = self.document.block_at_byte(self.cursor)?;
+        let block = self.command_block_at_cursor()?;
         block
             .inlines
             .iter()
@@ -1564,17 +1579,22 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         let Some(pos) = position_of_source(&self.model, self.cursor) else {
             return;
         };
-        let target_line = (pos.line as isize + delta_lines)
-            .clamp(0, self.model.line_count().saturating_sub(1) as isize)
-            as usize;
-        if let Some(byte) = source_at(
-            &self.model,
-            CellPosition {
-                line: target_line,
-                column: pos.column,
-            },
-        ) {
-            self.cursor = byte;
+        // Skip lines with no source coverage (e.g. blank separator lines
+        // between blocks): without this, Down/Up dead-ends on them.
+        let last = self.model.line_count().saturating_sub(1) as isize;
+        let mut target = pos.line as isize + delta_lines;
+        while (0..=last).contains(&target) {
+            if let Some(byte) = source_at(
+                &self.model,
+                CellPosition {
+                    line: target as usize,
+                    column: pos.column,
+                },
+            ) {
+                self.cursor = byte;
+                break;
+            }
+            target += delta_lines.signum();
         }
     }
 
