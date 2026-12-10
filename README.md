@@ -1,59 +1,248 @@
 # Tide
 
-A lightweight, Markdown-first terminal workspace for writing, organising, and working alongside
-AI agents.
+A lightweight, Markdown-first terminal workspace.
 
-Tide's defining experience is **hybrid Markdown editing**: Markdown renders beautifully by
-default, the underlying source stays directly editable, and syntax is revealed contextually
-around the cursor. The text buffer is always the canonical source; parsing, layout, and
-rendering are revision-tagged derived views, so editing never lossily rewrites your document.
+Tide's defining experience is **hybrid Markdown editing**: Markdown renders
+by default, the underlying source stays directly editable, and syntax is
+revealed contextually around the cursor. The text buffer is always the
+canonical source; parsing, layout, and rendering are revision-tagged derived
+views, so editing never lossily rewrites your document.
+
+Coordinates: source ranges are UTF-8 byte offsets, cursor navigation is
+grapheme-aware, screen positions are terminal cells. These are never mixed.
 
 ## Running
 
 ```bash
-cargo run -p tide-cli -- path/to/note.md   # or: cargo build -p tide-cli, then ./target/debug/tide <file>
-cargo test --workspace                    # all tests
+cargo run -p tide-cli -- path/to/note.md
+cargo run -p tide-cli -- --config path/to/config.toml path/to/note.md
+cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 bash scripts/check-dependency-boundaries.sh
 ```
 
-Requires Rust 1.100.0 (pinned in `rust-toolchain.toml`), edition 2024.
+- The file argument is optional. With no file, Tide starts with an empty,
+  unnamed buffer (`[No Name]` in the status line); `Ctrl+S` then reports
+  `No file name — cannot save`.
+- Naming a file that does not exist yet also starts from an empty buffer
+  bound to that path; saving creates the file.
+- `--help` / `--version` are handled by the `usage-rs` parser in
+  `crates/application/tide-cli/src/main.rs`.
+- Requires the Rust toolchain pinned in `rust-toolchain.toml` (1.100.0),
+  edition 2024, 37-crate Cargo workspace.
 
-## Controls (conventional, non-modal)
+## Configuration
+
+```bash
+tide --config <path> [file]
+```
+
+Without `--config`, Tide loads `$XDG_CONFIG_HOME/tide/config.toml` when
+`XDG_CONFIG_HOME` is set and non-empty, else `$HOME/.config/tide/config.toml`,
+when that file exists; otherwise it uses defaults. A missing `--config` file
+yields defaults (via `tide_config_toml::load`); invalid TOML or invalid
+values are errors.
+
+Known keys (all optional, missing keys take defaults):
+
+```toml
+theme = "default"
+log_level = "info"
+
+[editor]
+tab_width = 4    # 1..=64, validated — invalid values are errors, not clamped
+scroll_off = 3
+```
+
+What the running app actually consumes today:
+
+- `editor.tab_width` reaches layout (`LayoutOptions.tab_width`).
+- `theme` is parsed and validated but does **not** select a theme yet:
+  `theme_for_config` in `tide-bootstrap` always returns the built-in dark
+  theme, whatever the name (including unknown names). A light theme exists
+  in the `tide-theme` library (`Theme::light()`) but is not reachable from
+  the app or config.
+- `editor.scroll_off` and `log_level` are parsed/validated but have no
+  consumer in the app yet.
+- Overlay/merge (`ConfigOverlay::apply_to`, `load_merged_over`) exists in
+  `tide-config-model` / `tide-config-toml` as a library API; the CLI loads a
+  single config file over defaults and does not layer overlays at startup.
+
+## Session and workspace files (library only — not wired into the app)
+
+`tide-session` and `tide-workspace` implement TOML persistence, but on this
+base neither `tide-app`, `tide-bootstrap`, nor `tide-cli` depends on them:
+the editor does **not** restore a session on start or save one on exit.
+
+| Library | Default path | Fallback | Contents |
+|---|---|---|---|
+| `tide-session` (`default_session_path`) | `$XDG_CONFIG_HOME/tide/session.toml`, else `$HOME/.config/tide/session.toml` | `./.tide/session.toml` | Open paths, MRU order, active path, per-document view state (cursor/anchor byte offsets, scroll line) |
+| `tide-workspace` (`default_workspace_path`) | `$XDG_CONFIG_HOME/tide/workspace.toml`, else `$HOME/.config/tide/workspace.toml` | `./.tide/workspace.toml` | Ordered, de-duplicated project roots |
+
+Both stores write atomically (temp file + rename in the same directory) and
+treat a missing file as `Ok(None)`; `load_restored_session` /
+`load_restored_workspace` additionally sanitise snapshots on restore.
+App wiring (restore-on-start / save-on-exit) is pending.
+
+## Controls
+
+Conventional, non-modal editing, except while the fuzzy palette is open
+(see below). All bindings are implemented in
+`crates/application/tide-app/src/lib.rs` (`action_for`, `handle_key`,
+`handle_palette_key`, `handle_explorer_key`, `handle_mouse`).
+
+### Editing and cursor
 
 | Key | Action |
 |---|---|
 | Typing, Enter, Tab | Insert text |
 | Arrow keys, Home/End, PgUp/PgDn | Move cursor (grapheme- and visual-line-aware) |
 | Backspace / Delete | Delete grapheme before / after cursor |
-| Ctrl+S | Save |
+| Ctrl+S | Save (to the bound path; creates it if missing) |
 | Ctrl+Q or Esc | Quit |
 | Ctrl+Z / Ctrl+Y (or Ctrl+Shift+Z) | Undo / redo |
-| Shift+arrows/Home/End/PgUp/PgDn, Ctrl+A | Extend selection / select all |
+| Shift+arrows/Home/End/PgUp/PgDn | Extend selection |
+| Ctrl+A | Select all |
 | Typing, Backspace, Delete (with a selection) | Replace / delete the selection |
-| Ctrl+C / Ctrl+X / Ctrl+V | Copy / cut / paste selection (system clipboard when available, else internal buffer) |
+| Ctrl+C / Ctrl+X / Ctrl+V | Copy / cut / paste (see Clipboard) |
+
+### Explorer sidebar — Ctrl+E toggles
+
+Built once at startup from the opened file's parent directory (or the
+current directory), via the `ignore`-backed walker with a single-level
+filesystem fallback. Directories start expanded.
+
+| Key | Action (while sidebar open) |
+|---|---|
+| Up / Down | Move selection over visible entries |
+| Left | Collapse selected directory (on a file, falls through to cursor movement) |
+| Right | Expand selected directory (on a file, falls through) |
+| Enter | Toggle directory, or open file and close the sidebar |
+| Esc | Close the sidebar (does not quit) |
+| Ctrl+E | Toggle the sidebar |
+
+Other keys (typing, `Ctrl+S`, `Ctrl+P`, …) fall through to normal editing
+while the sidebar is open.
+
+### Fuzzy palette — Ctrl+P opens
+
+Lists the files collected at startup (non-directory walker entries under
+the same root as the explorer). While open the palette is modal: keys go
+to the query, never the buffer.
+
+| Key | Action (while palette open) |
+|---|---|
+| Typing | Edit the query (nucleo fuzzy matching; substring fallback if no matcher is wired) |
+| Backspace | Delete one grapheme from the query |
+| Up / Down | Move selection (clamped; the list scrolls to keep it visible) |
+| Enter | Open the selected file and close the palette |
+| Esc or Ctrl+P | Close without opening |
+
+Mouse wheel over the palette also moves its selection. Mouse clicks/drags
+on the document are ignored while the palette is open (there is no
+click-to-open).
+
+### Mouse
+
+Mouse capture is enabled by the Crossterm terminal. Left-button only;
+middle/right buttons and hover movement are ignored.
+
+| Interaction | Action |
+|---|---|
+| Left click in document | Place cursor (hit-tested against the current layout) |
+| Left drag in document | Extend selection from the press point |
+| Shift+click / Shift+drag | Extend selection from the existing anchor (or cursor) |
+| Left click in explorer sidebar | Select that row only — does not open files or toggle directories |
+| Wheel over document | Scroll 3 lines per notch (cursor does not move) |
+| Wheel over explorer sidebar | Move explorer selection by one entry |
+| Wheel anywhere with palette open | Move palette selection by one entry |
+| Click on the status row | Ignored |
+
+### Clipboard
+
+`Ctrl+C` / `Ctrl+X` always set the internal yank buffer first, then try the
+system clipboard (`arboard`, wired by `tide-bootstrap` when a display
+backend is available); provider failures are ignored. `Ctrl+V` pastes from
+the system clipboard when it yields non-empty text, otherwise from the
+internal yank buffer. With no display backend the internal buffer alone is
+used. Copy/cut with no selection only updates the status line
+(`Nothing selected`).
+
+## Watching
+
+The CLI watches the parent directory of the current file (non-recursive,
+via `notify`). When the current file changes on disk:
+
+- an unmodified buffer is reloaded (`Reloaded (changed on disk)`; history
+  is cleared);
+- a modified buffer is never clobbered — the status line warns
+  `File changed on disk (buffer modified - not reloaded)`.
+
+Opening a file in another directory (palette/explorer) re-aims the watcher
+at the new parent. Watch failures are non-fatal: editing continues without
+auto-reload.
 
 ## Architecture decisions
 
-- Rust 2024 / Rust 1.100.0, 37-crate Cargo workspace (see `docs/architecture/project-architecture.md`)
-- Hybrid Markdown editing, GFM dialect (`pulldown-cmark` behind `tide-markdown-api`)
-- `crop` rope behind `tide-buffer-api`; undo/redo with transactions in `tide-history`
-- Ratatui presentation, Crossterm terminal I/O; providers wired only in `tide-bootstrap`
+- Rust 2024 / Rust 1.100.0, 37-crate Cargo workspace (see
+  `docs/architecture/project-architecture.md`)
+- Hybrid Markdown editing, GFM dialect (`pulldown-cmark` behind
+  `tide-markdown-api`)
+- `crop` rope behind `tide-buffer-api`; undo/redo with transactions in
+  `tide-history`
+- Ratatui presentation, Crossterm terminal I/O; providers wired only in
+  `tide-bootstrap` (the composition root)
 - Syntect syntax highlighting, `ignore` file walking, `nucleo` fuzzy search,
   `notify` watching, `arboard` clipboard — each behind a Tide-owned API crate
-- Multiple project roots (`tide-workspace`/`tide-session`), TOML configuration
-  (`tide-config-model`/`tide-config-toml`)
-- Plugin API/host are runtime-independent contracts (capability-enforced);
-  no scripting runtime, no LSP, no async runtime in the initial scope
+- TOML configuration (`tide-config-model` / `tide-config-toml`); see
+  Configuration above for what is and isn't consumed yet
+- Plugin API/host are runtime-independent contracts: an in-process registry
+  with capability grant checks only. **No plugin code is executed** — there
+  is no scripting runtime, no LSP, and no async runtime
 - CLI parsing via `usage-rs`
 
 ## Status
 
-Working vertical slice: open a Markdown file → buffer → GFM parse → semantic document →
-width-aware layout → Ratatui render → edit (with contextual source reveal) → save.
-Provider crates for search, syntax, VFS/walking/explorer, watching, clipboard, and
-configuration are implemented and tested behind their APIs; wiring them into the
-interactive UI (explorer panel, fuzzy palette, live watch/clipboard/config) is next.
+Working vertical slice, plus the wired UI around it: open a Markdown file →
+buffer → GFM parse → semantic document → width-aware layout (with Syntect
+highlighting of code blocks) → Ratatui render → edit (contextual source
+reveal) → save. Explorer sidebar, fuzzy palette, mouse support, system
+clipboard, config loading (`--config` / XDG path), and watch-reload are all
+wired into the interactive app on this base.
+
+Rich Markdown metadata is parsed into the document model (link/image
+destinations and titles, task-list state, table cell info, list depth) with
+query helpers in `tide-markdown-api`; rendering today uses the list prefix,
+the plain `[ ] ` / `[x] ` task text, and a `table` style name for cells —
+see the architecture doc for the model-vs-rendering split.
+
+Not yet wired into the app (library implementations exist):
+
+- Session/workspace persistence (`session.toml` / `workspace.toml`) — no
+  restore-on-start or save-on-exit.
+- `LayoutCache` — layout results are **not** cached in the app; every edit
+  triggers a full reparse and relayout (`refresh` in `tide-app`).
+- Plugin execution — registry and capability checks only.
+- Theme selection from config — always the built-in dark theme.
+- `scroll_off` / `log_level` configuration values.
+
+## Limitations
+
+- Palette and explorer file lists are built **once at startup** from the
+  opened file's parent directory (or the current directory). Files created
+  or deleted during the session do not appear or disappear until restart,
+  and opening a file elsewhere does not rebuild the lists (the explorer
+  only expands to reveal the opened path if it is already in the tree).
+- Palette navigation is Up/Down/Enter/Esc only (plus mouse wheel); no
+  mouse click-to-open, no PageUp/PageDown in the palette.
+- Explorer sidebar clicks select rows only; expand/collapse/open are
+  keyboard-only.
+- No configurable keybindings, no LSP, no Tokio/async runtime, no plugin
+  execution.
+- Full reparse and relayout on every edit (see `LayoutCache` above).
+- Saving an unnamed buffer (`[No Name]`) is not possible; there is no
+  save-as prompt.
+
 The legacy Go editor is frozen at v1.4.0 on the `v1` branch.
 
-See `AGENTS.md` and `docs/architecture/`.
+See `AGENTS.md` and `docs/architecture/project-architecture.md`.
