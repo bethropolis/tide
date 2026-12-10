@@ -38,6 +38,17 @@ pub struct WatchEvent {
     pub kind: WatchKind,
 }
 
+impl WatchKind {
+    /// All kinds, in declaration order.
+    pub const ALL: [WatchKind; 5] = [
+        WatchKind::Created,
+        WatchKind::Changed,
+        WatchKind::Removed,
+        WatchKind::Renamed,
+        WatchKind::Other,
+    ];
+}
+
 impl WatchEvent {
     /// Creates an event of `kind` about `paths`.
     #[must_use]
@@ -49,6 +60,163 @@ impl WatchEvent {
     #[must_use]
     pub fn includes(&self, path: &Path) -> bool {
         self.paths.iter().any(|p| p == path)
+    }
+
+    /// First (primary) path, e.g. the rename source. `None` for
+    /// path-less meta-events such as rescan notices.
+    #[must_use]
+    pub fn primary_path(&self) -> Option<&Path> {
+        self.paths.first().map(PathBuf::as_path)
+    }
+}
+
+/// Which [`WatchEvent`]s a consumer wants. Pure value logic: adapters
+/// may apply it before delivery, consumers after receipt.
+///
+/// Rules: a kind filter (`None` = all kinds) is always applied. Path
+/// filters apply per path and an event passes when *any* of its paths
+/// passes (renames report `[from, to]`); path-less events (rescan
+/// notices) are not filtered by path, only by kind. Excluded prefixes
+/// win over an `under` prefix.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WatchFilter {
+    allowed_kinds: Option<Vec<WatchKind>>,
+    under: Option<PathBuf>,
+    excluded: Vec<PathBuf>,
+}
+
+impl WatchFilter {
+    /// A filter accepting everything.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Accept only the given kinds.
+    #[must_use]
+    pub fn only_kinds(kinds: impl IntoIterator<Item = WatchKind>) -> Self {
+        Self {
+            allowed_kinds: Some(kinds.into_iter().collect()),
+            under: None,
+            excluded: Vec::new(),
+        }
+    }
+
+    /// Restrict to paths equal to or under `prefix` (chainable builder).
+    #[must_use]
+    pub fn under(mut self, prefix: impl Into<PathBuf>) -> Self {
+        self.under = Some(prefix.into());
+        self
+    }
+
+    /// Drop paths equal to or under `prefix` (chainable builder).
+    #[must_use]
+    pub fn excluding(mut self, prefix: impl Into<PathBuf>) -> Self {
+        self.excluded.push(prefix.into());
+        self
+    }
+
+    fn path_passes(&self, path: &Path) -> bool {
+        if self
+            .excluded
+            .iter()
+            .any(|excluded| path == excluded || path.starts_with(excluded))
+        {
+            return false;
+        }
+        match &self.under {
+            Some(prefix) => path == prefix || path.starts_with(prefix),
+            None => true,
+        }
+    }
+
+    /// Whether `event` passes this filter.
+    #[must_use]
+    pub fn accepts(&self, event: &WatchEvent) -> bool {
+        if let Some(allowed) = &self.allowed_kinds
+            && !allowed.contains(&event.kind)
+        {
+            return false;
+        }
+        event.paths.is_empty() || event.paths.iter().any(|path| self.path_passes(path))
+    }
+}
+
+/// Debounce-ready coalescing of a burst of [`WatchEvent`]s.
+///
+/// Backends emit several events per logical change (create + modify,
+/// metadata churn). `push` folds single-path events for the same path
+/// into one pending event — latest kind wins, except create-then-remove
+/// inside one burst cancels out entirely. Multi-path events (renames)
+/// and path-less meta-events pass through untouched (meta-events
+/// deduplicated by kind). Order is first-occurrence. Callers drive
+/// timing: drain after their debounce window (or immediately).
+#[derive(Debug, Default)]
+pub struct EventCoalescer {
+    pending: Vec<WatchEvent>,
+}
+
+impl EventCoalescer {
+    /// Creates an empty coalescer.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of pending coalesced events.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Whether nothing is pending.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    /// Discards all pending events.
+    pub fn clear(&mut self) {
+        self.pending.clear();
+    }
+
+    /// Folds `event` into the pending set.
+    pub fn push(&mut self, event: WatchEvent) {
+        // Renames (multi-path or explicit kind) and path-less events
+        // are never merged into single-path events.
+        if event.paths.len() != 1 || event.kind == WatchKind::Renamed {
+            if event.paths.is_empty()
+                && self
+                    .pending
+                    .iter()
+                    .any(|pending| pending.paths.is_empty() && pending.kind == event.kind)
+            {
+                return;
+            }
+            self.pending.push(event);
+            return;
+        }
+        let path = event.paths[0].clone();
+        if let Some(index) = self
+            .pending
+            .iter()
+            .position(|pending| pending.paths.len() == 1 && pending.paths[0] == path)
+        {
+            if self.pending[index].kind == WatchKind::Created && event.kind == WatchKind::Removed {
+                // Created and removed within one burst: net no-op.
+                self.pending.remove(index);
+            } else {
+                self.pending[index].kind = event.kind;
+            }
+            return;
+        }
+        self.pending.push(event);
+    }
+
+    /// Takes all pending events in first-occurrence order, leaving the
+    /// coalescer empty.
+    pub fn drain(&mut self) -> Vec<WatchEvent> {
+        std::mem::take(&mut self.pending)
     }
 }
 
@@ -138,6 +306,60 @@ mod tests {
         let event = WatchEvent::new(WatchKind::Changed, vec![PathBuf::from("a.md")]);
         assert!(event.includes(Path::new("a.md")));
         assert!(!event.includes(Path::new("b.md")));
+    }
+
+    #[test]
+    fn filter_applies_kind_and_path_rules() {
+        let event =
+            |kind, paths: &[&str]| WatchEvent::new(kind, paths.iter().map(PathBuf::from).collect());
+        let all = WatchFilter::new();
+        assert!(all.accepts(&event(WatchKind::Changed, &["a.md"])));
+
+        let kinds = WatchFilter::only_kinds([WatchKind::Removed]);
+        assert!(!kinds.accepts(&event(WatchKind::Changed, &["a.md"])));
+        assert!(kinds.accepts(&event(WatchKind::Removed, &["a.md"])));
+
+        let under_root = WatchFilter::new().under("root");
+        assert!(under_root.accepts(&event(WatchKind::Changed, &["root/a.md"])));
+        assert!(under_root.accepts(&event(WatchKind::Changed, &["root"])));
+        assert!(!under_root.accepts(&event(WatchKind::Changed, &["other/a.md"])));
+        // Rescan-style path-less events pass path filters.
+        assert!(under_root.accepts(&event(WatchKind::Other, &[])));
+
+        let excluded = WatchFilter::new().under("root").excluding("root/target");
+        assert!(!excluded.accepts(&event(WatchKind::Changed, &["root/target/x"])));
+        assert!(excluded.accepts(&event(WatchKind::Changed, &["root/src/x"])));
+        // Rename passes if either endpoint passes.
+        assert!(excluded.accepts(&event(WatchKind::Renamed, &["root/target/x", "root/src/y"])));
+    }
+
+    #[test]
+    fn coalescer_folds_bursts_and_cancels_create_remove() {
+        let mut coalescer = EventCoalescer::new();
+        let ev = |kind, path: &str| WatchEvent::new(kind, vec![PathBuf::from(path)]);
+        coalescer.push(ev(WatchKind::Created, "a.md"));
+        coalescer.push(ev(WatchKind::Changed, "a.md"));
+        coalescer.push(ev(WatchKind::Changed, "a.md"));
+        coalescer.push(ev(WatchKind::Changed, "b.md"));
+        coalescer.push(ev(WatchKind::Created, "tmp.md"));
+        coalescer.push(ev(WatchKind::Removed, "tmp.md")); // cancels
+        coalescer.push(ev(WatchKind::Removed, "b.md")); // latest wins
+        coalescer.push(WatchEvent::new(WatchKind::Other, vec![]));
+        coalescer.push(WatchEvent::new(WatchKind::Other, vec![])); // deduped
+        assert_eq!(coalescer.len(), 3);
+
+        let drained = coalescer.drain();
+        assert!(coalescer.is_empty());
+        assert_eq!(
+            drained,
+            vec![
+                ev(WatchKind::Changed, "a.md"),
+                ev(WatchKind::Removed, "b.md"),
+                WatchEvent::new(WatchKind::Other, vec![]),
+            ]
+        );
+        assert_eq!(drained[0].primary_path(), Some(Path::new("a.md")));
+        assert_eq!(WatchKind::ALL.len(), 5);
     }
 
     #[test]

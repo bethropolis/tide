@@ -47,6 +47,37 @@ pub enum PluginApiError {
     /// Keymap contribution target command was empty or whitespace-only.
     #[error("keymap command must not be empty")]
     EmptyKeymapCommand,
+    /// A capability string did not name a known [`Capability`].
+    #[error("unknown capability {value:?}")]
+    UnknownCapability {
+        /// The offending string.
+        value: String,
+    },
+    /// An event-kind string did not name a known [`EventKind`].
+    #[error("unknown event kind {value:?}")]
+    UnknownEventKind {
+        /// The offending string.
+        value: String,
+    },
+    /// Two contributed commands share the same id.
+    #[error("duplicate command id {value:?}")]
+    DuplicateCommandId {
+        /// The duplicated command id.
+        value: String,
+    },
+    /// Two contributed keymaps bind the same key chord.
+    #[error("duplicate keymap key {value:?}")]
+    DuplicateKeymapKey {
+        /// The duplicated key chord.
+        value: String,
+    },
+    /// A keymap targets a command id not among the plugin's contributed
+    /// commands (checked by [`PluginContributions::validate_references`]).
+    #[error("keymap for unknown command {value:?}")]
+    KeymapForUnknownCommand {
+        /// The unknown command id.
+        value: String,
+    },
 }
 
 fn is_valid_id(value: &str) -> bool {
@@ -270,6 +301,19 @@ impl fmt::Display for Capability {
     }
 }
 
+impl FromStr for Capability {
+    type Err = PluginApiError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Capability::ALL
+            .into_iter()
+            .find(|capability| capability.as_str() == s)
+            .ok_or_else(|| PluginApiError::UnknownCapability {
+                value: s.to_owned(),
+            })
+    }
+}
+
 /// A plugin manifest: the plugin's identity plus the capabilities it
 /// *requests*.
 ///
@@ -352,6 +396,20 @@ impl CommandContribution {
         }
     }
 
+    /// Sets the optional longer description.
+    #[must_use]
+    pub fn with_description(mut self, description: impl Into<String>) -> Self {
+        self.description = description.into();
+        self
+    }
+
+    /// Declares the capability required to run this command.
+    #[must_use]
+    pub fn requiring_capability(mut self, capability: Capability) -> Self {
+        self.required_capability = Some(capability);
+        self
+    }
+
     /// Validates id and title.
     ///
     /// # Errors
@@ -381,6 +439,14 @@ pub struct KeymapContribution {
 }
 
 impl KeymapContribution {
+    /// Creates a keymap contribution binding `key` to `command`.
+    pub fn new(key: impl Into<String>, command: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            command: command.into(),
+        }
+    }
+
     /// Validates key and target command.
     ///
     /// # Errors
@@ -433,11 +499,42 @@ impl fmt::Display for EventKind {
     }
 }
 
+impl EventKind {
+    /// All event kinds, in declaration order.
+    pub const ALL: [EventKind; 4] = [
+        EventKind::BufferOpened,
+        EventKind::BufferModified,
+        EventKind::BufferSaved,
+        EventKind::BufferClosed,
+    ];
+}
+
+impl FromStr for EventKind {
+    type Err = PluginApiError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        EventKind::ALL
+            .into_iter()
+            .find(|event| event.as_str() == s)
+            .ok_or_else(|| PluginApiError::UnknownEventKind {
+                value: s.to_owned(),
+            })
+    }
+}
+
 /// A subscription to one kind of event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EventSubscription {
     /// The event to subscribe to.
     pub event: EventKind,
+}
+
+impl EventSubscription {
+    /// Creates a subscription to `event`.
+    #[must_use]
+    pub const fn new(event: EventKind) -> Self {
+        Self { event }
+    }
 }
 
 /// The declarative contributions a plugin ships: commands, keymaps, and
@@ -457,18 +554,96 @@ pub struct PluginContributions {
 }
 
 impl PluginContributions {
+    /// Whether nothing is contributed.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.commands.is_empty() && self.keymaps.is_empty() && self.event_subscriptions.is_empty()
+    }
+
+    /// The contributed command with `id`, if any.
+    #[must_use]
+    pub fn command(&self, id: &str) -> Option<&CommandContribution> {
+        self.commands.iter().find(|command| command.id == id)
+    }
+
+    /// Whether the plugin subscribes to `event`.
+    #[must_use]
+    pub fn subscribes_to(&self, event: EventKind) -> bool {
+        self.event_subscriptions
+            .iter()
+            .any(|subscription| subscription.event == event)
+    }
+
+    /// Commands declaring `capability` as their required capability.
+    pub fn commands_requiring(
+        &self,
+        capability: Capability,
+    ) -> impl Iterator<Item = &CommandContribution> {
+        self.commands
+            .iter()
+            .filter(move |command| command.required_capability == Some(capability))
+    }
+
+    /// Capabilities required by at least one contributed command,
+    /// sorted and deduplicated (declaration order is `Ord`).
+    #[must_use]
+    pub fn required_capabilities(&self) -> Vec<Capability> {
+        let mut required: Vec<Capability> = self
+            .commands
+            .iter()
+            .filter_map(|command| command.required_capability)
+            .collect();
+        required.sort_unstable();
+        required.dedup();
+        required
+    }
+
     /// Validates every command and keymap contribution (event
-    /// subscriptions carry no invalid state).
+    /// subscriptions carry no invalid state), and rejects duplicate
+    /// command ids and duplicate keymap chords.
     ///
     /// # Errors
     ///
     /// Returns the first validation error encountered.
     pub fn validate(&self) -> Result<(), PluginApiError> {
+        let mut command_ids: Vec<&str> = Vec::with_capacity(self.commands.len());
         for command in &self.commands {
             command.validate()?;
+            if command_ids.contains(&command.id.as_str()) {
+                return Err(PluginApiError::DuplicateCommandId {
+                    value: command.id.clone(),
+                });
+            }
+            command_ids.push(command.id.as_str());
         }
+        let mut keys: Vec<&str> = Vec::with_capacity(self.keymaps.len());
         for keymap in &self.keymaps {
             keymap.validate()?;
+            if keys.contains(&keymap.key.as_str()) {
+                return Err(PluginApiError::DuplicateKeymapKey {
+                    value: keymap.key.clone(),
+                });
+            }
+            keys.push(keymap.key.as_str());
+        }
+        Ok(())
+    }
+
+    /// Additionally checks that every keymap targets a command this
+    /// plugin contributes. Kept separate from [`Self::validate`] because
+    /// a keymap may legitimately target a built-in Tide command.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginApiError::KeymapForUnknownCommand`] for the first
+    /// keymap whose target is not a contributed command id.
+    pub fn validate_references(&self) -> Result<(), PluginApiError> {
+        for keymap in &self.keymaps {
+            if self.command(&keymap.command).is_none() {
+                return Err(PluginApiError::KeymapForUnknownCommand {
+                    value: keymap.command.clone(),
+                });
+            }
         }
         Ok(())
     }
@@ -610,6 +785,109 @@ mod tests {
             ..PluginContributions::default()
         };
         assert_eq!(bad.validate(), Err(PluginApiError::EmptyCommandId));
+    }
+
+    #[test]
+    fn capability_and_event_kind_parse_by_stable_name() {
+        for capability in Capability::ALL {
+            assert_eq!(
+                Capability::from_str(capability.as_str()).expect("parse"),
+                capability
+            );
+        }
+        assert_eq!(
+            Capability::from_str("nope"),
+            Err(PluginApiError::UnknownCapability {
+                value: "nope".to_owned()
+            })
+        );
+        for event in EventKind::ALL {
+            assert_eq!(EventKind::from_str(event.as_str()).expect("parse"), event);
+        }
+        assert_eq!(EventKind::ALL.len(), 4);
+        assert!(matches!(
+            EventKind::from_str("buffer_moved"),
+            Err(PluginApiError::UnknownEventKind { .. })
+        ));
+    }
+
+    #[test]
+    fn duplicate_command_ids_and_keymap_keys_are_rejected() {
+        let dup_commands = PluginContributions {
+            commands: vec![
+                CommandContribution::new("a.b", "One"),
+                CommandContribution::new("a.b", "Two"),
+            ],
+            ..PluginContributions::default()
+        };
+        assert_eq!(
+            dup_commands.validate(),
+            Err(PluginApiError::DuplicateCommandId {
+                value: "a.b".to_owned()
+            })
+        );
+        let dup_keys = PluginContributions {
+            commands: vec![CommandContribution::new("a.b", "One")],
+            keymaps: vec![
+                KeymapContribution::new("ctrl+k", "a.b"),
+                KeymapContribution::new("ctrl+k", "a.b"),
+            ],
+            ..PluginContributions::default()
+        };
+        assert_eq!(
+            dup_keys.validate(),
+            Err(PluginApiError::DuplicateKeymapKey {
+                value: "ctrl+k".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn contribution_lookup_and_reference_validation() {
+        let contributions = PluginContributions {
+            commands: vec![
+                CommandContribution::new("a.count", "Count")
+                    .requiring_capability(Capability::ReadBuffer)
+                    .with_description("count words"),
+                CommandContribution::new("a.clear", "Clear"),
+            ],
+            keymaps: vec![KeymapContribution::new("ctrl+k", "a.count")],
+            event_subscriptions: vec![EventSubscription::new(EventKind::BufferSaved)],
+        };
+        assert!(!contributions.is_empty());
+        assert!(PluginContributions::default().is_empty());
+        assert_eq!(
+            contributions
+                .command("a.count")
+                .expect("cmd")
+                .required_capability,
+            Some(Capability::ReadBuffer)
+        );
+        assert_eq!(contributions.command("a.missing"), None);
+        assert!(contributions.subscribes_to(EventKind::BufferSaved));
+        assert!(!contributions.subscribes_to(EventKind::BufferOpened));
+        assert_eq!(
+            contributions.required_capabilities(),
+            vec![Capability::ReadBuffer]
+        );
+        assert_eq!(
+            contributions
+                .commands_requiring(Capability::ReadBuffer)
+                .count(),
+            1
+        );
+        assert_eq!(contributions.validate_references(), Ok(()));
+
+        let dangling = PluginContributions {
+            keymaps: vec![KeymapContribution::new("ctrl+k", "ghost.cmd")],
+            ..PluginContributions::default()
+        };
+        assert_eq!(
+            dangling.validate_references(),
+            Err(PluginApiError::KeymapForUnknownCommand {
+                value: "ghost.cmd".to_owned()
+            })
+        );
     }
 
     #[test]

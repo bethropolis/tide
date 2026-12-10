@@ -19,8 +19,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 pub use tide_config_model::{
-    Config, ConfigError, DEFAULT_LOG_LEVEL, DEFAULT_SCROLL_OFF, DEFAULT_TAB_WIDTH, DEFAULT_THEME,
-    EditorConfig, MAX_TAB_WIDTH,
+    Config, ConfigError, ConfigOverlay, DEFAULT_LOG_LEVEL, DEFAULT_SCROLL_OFF, DEFAULT_TAB_WIDTH,
+    DEFAULT_THEME, EditorConfig, EditorConfigOverlay, MAX_TAB_WIDTH,
 };
 
 /// Errors returned by TOML load/save operations.
@@ -106,6 +106,44 @@ pub fn load_from_str(text: &str) -> Result<Config, ConfigTomlError> {
     let config: Config = toml::from_str(text)?;
     config.validate()?;
     Ok(config)
+}
+
+/// Loads configuration from `path` merged over `base` (rather than over
+/// [`Config::default`]): keys present in the file replace the base's;
+/// absent keys keep the base's values. A missing file yields `base`
+/// unchanged. Unknown keys are ignored, as in [`load`].
+///
+/// # Errors
+///
+/// See [`ConfigTomlError`]; validation failures in the merged result are
+/// [`ConfigTomlError::Invalid`].
+pub fn load_merged_over(path: &Path, base: &Config) -> Result<Config, ConfigTomlError> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => load_from_str_merged_over(&text, base).map_err(|err| match err {
+            ConfigTomlError::ParseStr(source) => ConfigTomlError::Parse {
+                path: path.to_path_buf(),
+                source,
+            },
+            other => other,
+        }),
+        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(base.clone()),
+        Err(source) => Err(ConfigTomlError::io(path, source)),
+    }
+}
+
+/// Loads a TOML string as a [`ConfigOverlay`] over `base` and validates
+/// the merged result.
+///
+/// # Errors
+///
+/// Returns [`ConfigTomlError::ParseStr`] for malformed TOML and
+/// [`ConfigTomlError::Invalid`] for values failing validation.
+pub fn load_from_str_merged_over(text: &str, base: &Config) -> Result<Config, ConfigTomlError> {
+    let overlay: ConfigOverlay = toml::from_str(text)?;
+    overlay.validate()?;
+    let merged = overlay.apply_to(base);
+    merged.validate()?;
+    Ok(merged)
 }
 
 /// Saves `config` to `path`, preserving unknown keys (and comments) already
@@ -347,6 +385,52 @@ mod tests {
             garbage
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merged_over_keeps_base_for_absent_keys() {
+        let base = Config {
+            editor: EditorConfig {
+                tab_width: 8,
+                scroll_off: 7,
+            },
+            theme: "base-theme".to_owned(),
+            log_level: "warn".to_owned(),
+        };
+        let merged = load_from_str_merged_over("[editor]\ntab_width = 2\ntheme = \"x\"\n", &base)
+            .expect("merged parses");
+        // tab_width overridden; everything else from base.
+        assert_eq!(merged.editor.tab_width, 2);
+        assert_eq!(merged.editor.scroll_off, 7);
+        // `theme` is a top-level key, not an editor key: the stray editor
+        // entry is ignored by the overlay shape, base theme survives.
+        assert_eq!(merged.theme, "base-theme");
+        assert_eq!(merged.log_level, "warn");
+
+        let merged = load_from_str_merged_over("theme = \"top\"\n", &base).expect("merged");
+        assert_eq!(merged.theme, "top");
+        assert_eq!(merged.editor.tab_width, 8);
+    }
+
+    #[test]
+    fn merged_over_rejects_invalid_overlay_values() {
+        let err = load_from_str_merged_over("[editor]\ntab_width = 0\n", &Config::default())
+            .expect_err("must fail");
+        assert!(
+            matches!(
+                err,
+                ConfigTomlError::Invalid(ConfigError::InvalidTabWidth { value: 0 })
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn load_merged_over_missing_file_yields_base_unchanged() {
+        let dir = unique_temp_dir("merged-missing");
+        let base = custom_config();
+        let loaded = load_merged_over(&dir.join("nope.toml"), &base).expect("missing ok");
+        assert_eq!(loaded, base);
     }
 
     #[test]

@@ -32,6 +32,25 @@ impl ArboardClipboard {
             .map_err(map_error)
             .map(|inner| Self { inner })
     }
+
+    /// Probes backend availability without keeping a clipboard.
+    ///
+    /// `Ok(())` when a backend exists; otherwise the same error
+    /// [`Self::new`] would return — typically
+    /// [`ClipboardError::Unavailable`] on headless hosts, letting
+    /// callers fall back (e.g. to an in-memory clipboard) up front.
+    pub fn probe() -> Result<(), ClipboardError> {
+        // Constructing and dropping is enough to probe; the dropped
+        // instance holds no clipboard contents.
+        let _clipboard = Self::new()?;
+        Ok(())
+    }
+
+    /// Convenience: whether a backend appears available right now.
+    #[must_use]
+    pub fn is_available() -> bool {
+        Self::probe().is_ok()
+    }
 }
 
 impl Clipboard for ArboardClipboard {
@@ -68,6 +87,28 @@ mod tests {
             }),
             ClipboardError::Failed(_)
         ));
+    }
+
+    #[test]
+    fn probe_agrees_with_construction_availability() {
+        // Both degrade identically headless: probe's error category
+        // must match new()'s, and is_available() is probe().is_ok().
+        match (ArboardClipboard::probe(), ArboardClipboard::new()) {
+            (Ok(()), Ok(_)) => assert!(ArboardClipboard::is_available()),
+            (Err(probe_err), Err(new_err)) => {
+                assert!(!ArboardClipboard::is_available());
+                assert_eq!(
+                    std::mem::discriminant(&probe_err),
+                    std::mem::discriminant(&new_err),
+                    "probe {probe_err:?} vs new {new_err:?}"
+                );
+            }
+            (probe, new) => panic!(
+                "probe/new disagree: probe ok={}, new ok={}",
+                probe.is_ok(),
+                new.is_ok()
+            ),
+        }
     }
 
     /// Round-trips text when a clipboard backend exists. Headless hosts
