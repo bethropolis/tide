@@ -5,6 +5,11 @@
 //!   missing file yields defaults rather than an error.
 //! - Loaded configurations are validated; invalid values (see
 //!   `tide-config-model`) are an error, never silently reset.
+//! - `[editor] file_icons` defaults to `true`
+//!   ([`tide_config_model::DEFAULT_FILE_ICONS`]), so existing documents
+//!   without the key keep Nerd Font file/folder icons on. It requires a
+//!   Nerd Font as the terminal font (e.g. an OpenMonoNerd bundle); set
+//!   `file_icons = false` on terminals without one to avoid tofu.
 //! - [`save`] / [`render`] preserve unknown keys and comments already in
 //!   the file by editing the document in place with `toml_edit`, updating
 //!   only the known keys. An existing file that does not parse is an error
@@ -19,8 +24,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 pub use tide_config_model::{
-    Config, ConfigError, ConfigOverlay, DEFAULT_LOG_LEVEL, DEFAULT_SCROLL_OFF, DEFAULT_TAB_WIDTH,
-    DEFAULT_THEME, EditorConfig, EditorConfigOverlay, MAX_TAB_WIDTH,
+    Config, ConfigError, ConfigOverlay, DEFAULT_FILE_ICONS, DEFAULT_LOG_LEVEL, DEFAULT_SCROLL_OFF,
+    DEFAULT_TAB_WIDTH, DEFAULT_THEME, EditorConfig, EditorConfigOverlay, MAX_TAB_WIDTH,
 };
 
 /// Errors returned by TOML load/save operations.
@@ -217,8 +222,8 @@ pub fn save(path: &Path, config: &Config) -> Result<(), ConfigTomlError> {
 /// unknown keys and comments survive a save round-trip.
 ///
 /// Only the known keys (`theme`, `log_level`, `editor.tab_width`,
-/// `editor.scroll_off`) are written; everything else in `existing` is kept
-/// verbatim by `toml_edit`.
+/// `editor.scroll_off`, `editor.file_icons`) are written; everything else
+/// in `existing` is kept verbatim by `toml_edit`.
 ///
 /// # Errors
 ///
@@ -249,6 +254,7 @@ pub fn render(config: &Config, existing: Option<&str>) -> Result<String, ConfigT
     document["log_level"] = toml_edit::value(config.log_level.clone());
     document["editor"]["tab_width"] = toml_edit::value(tab_width);
     document["editor"]["scroll_off"] = toml_edit::value(scroll_off);
+    document["editor"]["file_icons"] = toml_edit::value(config.editor.file_icons);
 
     Ok(document.to_string())
 }
@@ -274,6 +280,7 @@ mod tests {
             editor: EditorConfig {
                 tab_width: 2,
                 scroll_off: 5,
+                file_icons: false,
             },
             theme: "solarized-dark".to_owned(),
             log_level: "debug".to_owned(),
@@ -293,6 +300,7 @@ mod tests {
         assert_eq!(config.theme, "gruvbox");
         assert_eq!(config.editor.tab_width, 4);
         assert_eq!(config.editor.scroll_off, 3);
+        assert!(config.editor.file_icons);
         assert_eq!(config.log_level, "info");
     }
 
@@ -301,6 +309,64 @@ mod tests {
         let config = load_str("[editor]\ntab_width = 8\n").expect("partial editor parses");
         assert_eq!(config.editor.tab_width, 8);
         assert_eq!(config.editor.scroll_off, 3);
+        assert!(config.editor.file_icons);
+    }
+
+    #[test]
+    fn file_icons_defaults_true_without_key_and_false_when_set() {
+        // Documents without the key (including an `[editor]` table that
+        // names other keys) parse as `true` — icons on by default.
+        assert!(load_str("").expect("empty parses").editor.file_icons);
+        assert!(
+            load_str("[editor]\n")
+                .expect("bare editor parses")
+                .editor
+                .file_icons
+        );
+        assert!(
+            load_str("[editor]\nfile_icons = true\n")
+                .expect("true parses")
+                .editor
+                .file_icons
+        );
+        assert!(
+            DEFAULT_FILE_ICONS,
+            "re-exported default matches the model default"
+        );
+        // An explicit `false` opts out.
+        assert!(
+            !load_str("[editor]\nfile_icons = false\n")
+                .expect("false parses")
+                .editor
+                .file_icons
+        );
+        // Through the overlay: unset preserves the base, set overrides.
+        let base = Config {
+            editor: EditorConfig {
+                file_icons: false,
+                ..EditorConfig::default()
+            },
+            ..Config::default()
+        };
+        assert!(
+            !load_str_merged_over("[editor]\ntab_width = 2\n", &base)
+                .expect("merged parses")
+                .editor
+                .file_icons,
+            "absent file_icons keeps the base value"
+        );
+        assert!(
+            load_str_merged_over("[editor]\nfile_icons = true\n", &base)
+                .expect("merged parses")
+                .editor
+                .file_icons,
+            "set file_icons replaces the base value"
+        );
+        // Rendering writes the key, so `false` survives a round-trip
+        // instead of reverting to the default (custom_config uses false).
+        let text = render(&custom_config(), None).expect("renders");
+        assert!(text.contains("file_icons = false"), "{text}");
+        assert_eq!(load_str(&text).expect("round-trips"), custom_config());
     }
 
     #[test]
@@ -446,6 +512,7 @@ mod tests {
             editor: EditorConfig {
                 tab_width: 8,
                 scroll_off: 7,
+                file_icons: false,
             },
             theme: "base-theme".to_owned(),
             log_level: "warn".to_owned(),
@@ -455,6 +522,7 @@ mod tests {
         // tab_width overridden; everything else from base.
         assert_eq!(merged.editor.tab_width, 2);
         assert_eq!(merged.editor.scroll_off, 7);
+        assert!(!merged.editor.file_icons);
         // `theme` is a top-level key, not an editor key: the stray editor
         // entry is ignored by the overlay shape, base theme survives.
         assert_eq!(merged.theme, "base-theme");
@@ -500,6 +568,7 @@ mod tests {
             editor: EditorConfig {
                 tab_width: 8,
                 scroll_off: 7,
+                file_icons: false,
             },
             theme: "base-theme".to_owned(),
             log_level: "warn".to_owned(),
@@ -513,6 +582,7 @@ mod tests {
         assert_eq!(merged.theme, "base-theme");
         assert_eq!(merged.editor.tab_width, 8);
         assert_eq!(merged.editor.scroll_off, 7);
+        assert!(!merged.editor.file_icons);
 
         // Malformed file via the path loader reports Parse with the path.
         std::fs::write(&path, "log_level = [\n").expect("write bad fixture");
@@ -546,6 +616,7 @@ mod tests {
         assert_eq!(loaded, custom_config());
         assert!(text.contains("tab_width = 2"), "{text}");
         assert!(text.contains("scroll_off = 5"), "{text}");
+        assert!(text.contains("file_icons = false"), "{text}");
     }
 
     #[test]

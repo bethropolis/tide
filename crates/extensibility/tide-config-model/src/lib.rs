@@ -13,6 +13,12 @@
 //! - an empty (or whitespace-only) theme name
 //! - an empty (or whitespace-only) log level
 //!
+//! `file_icons` needs no validation: any `bool` is meaningful. It defaults
+//! to `true` ([`DEFAULT_FILE_ICONS`]), so configuration documents without
+//! the key show Nerd Font file/folder icons; set `editor.file_icons = false`
+//! on terminals without a Nerd Font configured as the terminal font (e.g.
+//! an OpenMonoNerd bundle) to avoid tofu placeholders.
+//!
 //! Callers that load configuration (e.g. the TOML adapter) must surface
 //! these errors rather than guessing at the user's intent. Fields are
 //! public so configuration can be assembled incrementally; validate before
@@ -24,6 +30,10 @@
 pub const DEFAULT_TAB_WIDTH: usize = 4;
 /// Default number of lines kept visible around the cursor (`scrolloff`).
 pub const DEFAULT_SCROLL_OFF: usize = 3;
+/// Default for `file_icons`: show Nerd Font file/folder icons. Requires a
+/// Nerd Font as the terminal font (e.g. an OpenMonoNerd bundle); disable on
+/// terminals without one to avoid tofu placeholders.
+pub const DEFAULT_FILE_ICONS: bool = true;
 /// Default theme name.
 pub const DEFAULT_THEME: &str = "default";
 /// Default log level string, forwarded to the logging setup as-is.
@@ -37,6 +47,10 @@ fn default_tab_width() -> usize {
 
 fn default_scroll_off() -> usize {
     DEFAULT_SCROLL_OFF
+}
+
+fn default_file_icons() -> bool {
+    DEFAULT_FILE_ICONS
 }
 
 fn default_theme() -> String {
@@ -86,6 +100,14 @@ pub struct EditorConfig {
     /// Lines kept visible above/below the cursor. Default [`DEFAULT_SCROLL_OFF`].
     #[serde(default = "default_scroll_off")]
     pub scroll_off: usize,
+    /// Whether to show Nerd Font file/folder icons in the explorer sidebar
+    /// and the palette. Default [`DEFAULT_FILE_ICONS`] (`true`).
+    ///
+    /// Requires a Nerd Font as the terminal font (e.g. an OpenMonoNerd
+    /// bundle); set to `false` on terminals without one to avoid tofu
+    /// placeholders. Existing documents without the key parse as `true`.
+    #[serde(default = "default_file_icons")]
+    pub file_icons: bool,
 }
 
 impl Default for EditorConfig {
@@ -93,6 +115,7 @@ impl Default for EditorConfig {
         Self {
             tab_width: DEFAULT_TAB_WIDTH,
             scroll_off: DEFAULT_SCROLL_OFF,
+            file_icons: DEFAULT_FILE_ICONS,
         }
     }
 }
@@ -161,13 +184,16 @@ pub struct EditorConfigOverlay {
     /// Replacement scroll offset, if set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scroll_off: Option<usize>,
+    /// Replacement `file_icons` setting, if set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_icons: Option<bool>,
 }
 
 impl EditorConfigOverlay {
     /// Whether no field is set (merging it is a no-op).
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.tab_width.is_none() && self.scroll_off.is_none()
+        self.tab_width.is_none() && self.scroll_off.is_none() && self.file_icons.is_none()
     }
 
     /// Validates only the fields that are set.
@@ -204,6 +230,7 @@ impl EditorConfigOverlay {
         let merged = EditorConfig {
             tab_width: self.tab_width.unwrap_or(base.tab_width),
             scroll_off: self.scroll_off.unwrap_or(base.scroll_off),
+            file_icons: self.file_icons.unwrap_or(base.file_icons),
         };
         merged.validate()?;
         Ok(merged)
@@ -327,6 +354,7 @@ mod tests {
         let config = Config::default();
         assert_eq!(config.editor.tab_width, 4);
         assert_eq!(config.editor.scroll_off, 3);
+        assert!(config.editor.file_icons);
         assert_eq!(config.theme, "default");
         assert_eq!(config.log_level, "info");
         assert_eq!(config.validate(), Ok(()));
@@ -337,6 +365,8 @@ mod tests {
         let editor = EditorConfig::default();
         assert_eq!(editor.tab_width, DEFAULT_TAB_WIDTH);
         assert_eq!(editor.scroll_off, DEFAULT_SCROLL_OFF);
+        assert_eq!(editor.file_icons, DEFAULT_FILE_ICONS);
+        assert!(editor.file_icons);
         assert_eq!(editor.validate(), Ok(()));
     }
 
@@ -346,6 +376,7 @@ mod tests {
             editor: EditorConfig {
                 tab_width: MAX_TAB_WIDTH,
                 scroll_off: 10_000,
+                file_icons: false,
             },
             theme: "solarized-dark".to_owned(),
             log_level: "debug".to_owned(),
@@ -410,6 +441,7 @@ mod tests {
             editor: EditorConfig {
                 tab_width: 8,
                 scroll_off: 9,
+                file_icons: false,
             },
             theme: "base".to_owned(),
             log_level: "warn".to_owned(),
@@ -418,6 +450,7 @@ mod tests {
             editor: Some(EditorConfigOverlay {
                 tab_width: Some(2),
                 scroll_off: None,
+                file_icons: None,
             }),
             theme: Some("over".to_owned()),
             log_level: None,
@@ -425,6 +458,7 @@ mod tests {
         let merged = overlay.apply_to(&base).expect("valid overlay");
         assert_eq!(merged.editor.tab_width, 2);
         assert_eq!(merged.editor.scroll_off, 9);
+        assert!(!merged.editor.file_icons);
         assert_eq!(merged.theme, "over");
         assert_eq!(merged.log_level, "warn");
         assert_eq!(merged.validate(), Ok(()));
@@ -438,6 +472,7 @@ mod tests {
             editor: Some(EditorConfigOverlay {
                 tab_width: Some(0),
                 scroll_off: None,
+                file_icons: None,
             }),
             theme: Some(" ".to_owned()),
             log_level: None,
@@ -460,6 +495,7 @@ mod tests {
             editor: EditorConfig {
                 tab_width: 0,
                 scroll_off: 0,
+                file_icons: true,
             },
             theme: String::new(),
             log_level: " ".to_owned(),
@@ -481,6 +517,7 @@ mod tests {
             editor: Some(EditorConfigOverlay {
                 tab_width: Some(0),
                 scroll_off: None,
+                file_icons: None,
             }),
             ..ConfigOverlay::default()
         };
@@ -518,6 +555,7 @@ mod tests {
         let base = EditorConfig {
             tab_width: 8,
             scroll_off: 9,
+            file_icons: true,
         };
         assert_eq!(
             EditorConfigOverlay::default()
@@ -530,46 +568,82 @@ mod tests {
         assert_eq!(
             EditorConfigOverlay {
                 tab_width: None,
-                scroll_off: Some(1)
+                scroll_off: Some(1),
+                file_icons: None
             }
             .apply_to(&base)
             .expect("valid overlay"),
             EditorConfig {
                 tab_width: 8,
-                scroll_off: 1
+                scroll_off: 1,
+                file_icons: true
             }
         );
         assert_eq!(
             EditorConfigOverlay {
                 tab_width: Some(3),
-                scroll_off: None
+                scroll_off: None,
+                file_icons: None
             }
             .apply_to(&base)
             .expect("valid overlay"),
             EditorConfig {
                 tab_width: 3,
-                scroll_off: 9
+                scroll_off: 9,
+                file_icons: true
             }
         );
         assert_eq!(
             EditorConfigOverlay {
                 tab_width: Some(2),
-                scroll_off: Some(0)
+                scroll_off: Some(0),
+                file_icons: None
             }
             .apply_to(&base)
             .expect("valid overlay"),
             EditorConfig {
                 tab_width: 2,
-                scroll_off: 0
+                scroll_off: 0,
+                file_icons: true
             },
             "scroll_off = 0 is a meaningful set value, not unset"
+        );
+        // A set `file_icons` overrides the base; unset preserves it (above).
+        let icons_off = EditorConfigOverlay {
+            tab_width: None,
+            scroll_off: None,
+            file_icons: Some(false),
+        };
+        assert!(!icons_off.is_empty());
+        assert_eq!(
+            icons_off.apply_to(&base).expect("valid overlay"),
+            EditorConfig {
+                tab_width: 8,
+                scroll_off: 9,
+                file_icons: false
+            },
+            "file_icons = false is a meaningful set value, not unset"
+        );
+        assert!(
+            EditorConfigOverlay {
+                tab_width: None,
+                scroll_off: None,
+                file_icons: Some(true),
+            }
+            .apply_to(&EditorConfig {
+                file_icons: false,
+                ..base.clone()
+            })
+            .expect("valid overlay")
+            .file_icons
         );
         // apply_to never mutates the base.
         assert_eq!(
             base,
             EditorConfig {
                 tab_width: 8,
-                scroll_off: 9
+                scroll_off: 9,
+                file_icons: true
             }
         );
     }
@@ -600,11 +674,22 @@ mod tests {
             editor: Some(EditorConfigOverlay {
                 tab_width: Some(MAX_TAB_WIDTH),
                 scroll_off: Some(0),
+                file_icons: Some(false),
             }),
             log_level: Some("trace".to_owned()),
             ..ConfigOverlay::default()
         };
         assert_eq!(good.validate(), Ok(()));
+        assert!(!good.is_empty());
+        // A `file_icons`-only overlay is not empty and validates cleanly:
+        // every `bool` is meaningful, so there is nothing to reject.
+        let icons_only = EditorConfigOverlay {
+            file_icons: Some(false),
+            ..EditorConfigOverlay::default()
+        };
+        assert!(!icons_only.is_empty());
+        assert_eq!(icons_only.validate(), Ok(()));
+        assert!(icons_only.problems().is_empty());
 
         // problems() reports each single-field failure on its own, in
         // editor/theme/log-level order, without inventing extras.
@@ -617,6 +702,7 @@ mod tests {
             editor: EditorConfig {
                 tab_width: MAX_TAB_WIDTH + 5,
                 scroll_off: 3,
+                file_icons: true,
             },
             ..Config::default()
         };

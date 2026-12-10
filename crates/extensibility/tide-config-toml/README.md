@@ -13,6 +13,13 @@ TOML persistence for `tide_config_model::Config`.
   via `toml_edit`, preserving unknown keys and comments already in the file. An
   existing file that does not parse is an error and is left untouched.
 
+`[editor] file_icons` (default **true**, so files without the key parse as `true`)
+controls the Nerd Font file/folder icons in the explorer sidebar and the palette.
+It requires a Nerd Font as the terminal font (e.g. an OpenMonoNerd bundle); set
+`file_icons = false` on terminals without one to avoid tofu placeholders.
+`render`/`save` write the key like the other known keys, and the overlay loaders
+treat an absent key as "keep the base value".
+
 Errors are one taxonomy, `ConfigTomlError`: `Io { path, source }`,
 `Parse { path: Option<PathBuf>, source }` (`None` for in-memory strings),
 `ExistingDocumentParse { source }` (render-only), `Invalid(ConfigError)`, and the
