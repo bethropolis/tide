@@ -68,11 +68,14 @@ What the running app actually consumes today:
   `tide-config-model` / `tide-config-toml` as a library API; the CLI loads a
   single config file over defaults and does not layer overlays at startup.
 
-## Session and workspace files (library only — not wired into the app)
+## Session and workspace files
 
-`tide-session` and `tide-workspace` implement TOML persistence, but on this
-base neither `tide-app`, `tide-bootstrap`, nor `tide-cli` depends on them:
-the editor does **not** restore a session on start or save one on exit.
+`tide-session` implements TOML persistence and is wired into the app:
+launching without a file argument restores the active document (and its
+cursor/scroll view state, snapped to grapheme boundaries) from the saved
+session, and a clean exit saves it back. An explicit file argument always
+wins and starts a fresh session. `tide-workspace` persistence remains
+library-only; the app has no multi-root concept yet.
 
 | Library | Default path | Fallback | Contents |
 |---|---|---|---|
@@ -82,7 +85,8 @@ the editor does **not** restore a session on start or save one on exit.
 Both stores write atomically (temp file + rename in the same directory) and
 treat a missing file as `Ok(None)`; `load_restored_session` /
 `load_restored_workspace` additionally sanitise snapshots on restore.
-App wiring (restore-on-start / save-on-exit) is pending.
+Session save failures on exit are reported as a warning and never change
+the exit code.
 
 ## Controls
 

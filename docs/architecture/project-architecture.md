@@ -423,15 +423,16 @@ update it when wiring changes, and keep claims greppable in source.
 | System clipboard with internal-yank fallback | `tide-clipboard-arboard` via `tide-bootstrap::clipboard()`; `tide-app::{copy_or_cut, paste_source}` |
 | Syntax highlighting (code blocks) | `tide-syntax-syntect` → `tide-layout::layout_with_syntax` in `App::refresh` |
 | Config load (`--config`, else XDG/`~/.config` path if present) | `tide-cli::resolve_config`; `editor.tab_width` reaches `LayoutOptions` |
-| Watch reload (non-recursive parent dir, re-aimed on file change) | `tide-watch-notify` via `tide-bootstrap::watcher()`; loop in `tide-cli::run`, reload in `App::handle_external_change` (never clobbers a modified buffer) |
+| Watch reload (non-recursive parent dir, re-aimed on file change, bursts coalesced) | `tide-watch-notify` via `tide-bootstrap::watcher()`; loop in `tide-cli::run`, reload in `App::handle_external_change` (never clobbers a modified buffer) |
+| Session restore/save (`tide-session`, `session.toml` under the config dir, `./.tide/session.toml` fallback) | `tide-bootstrap` restores the active existing document (explicit CLI path wins, deleted files filtered, view state snapped/clamped); `tide-cli` saves on clean exit after terminal restore; save errors warn without affecting exit code |
+| `LayoutCache` (`tide-layout`) | Wired into `App::refresh` with a caller-supplied syntax epoch (bumped when the highlighter setter runs); `App::layout_cache_stats()` exposes hit/miss counters. Parsing is still full-document per edit — the cache amortises layout only |
+| Clipboard fallback | `tide-bootstrap` probes arboard and falls back to in-memory `MemoryClipboard` when headless |
 
 ### Library-level only — not wired into the app
 
 | Feature | State |
 |---|---|
-| Session persistence (`tide-session`, `session.toml` under the config dir, `./.tide/session.toml` fallback) | Model + atomic TOML store with sanitising restore exist and are tested. **No app wiring**: `tide-app`/`tide-bootstrap`/`tide-cli` do not depend on `tide-session`; nothing restores on start or saves on exit. |
-| Workspace persistence (`tide-workspace`, `workspace.toml`, same path rules) | Same status: ordered root model + store exist; the app has no multi-root concept and does not load or save it. |
-| `LayoutCache` (`tide-layout`) | Cache with capacity, hit/miss counters, and a syntax-epoch staleness contract exists and is tested at library level. **Not used by `tide-app`**: `refresh()` calls `layout_with_syntax` directly, so every edit is a full reparse + relayout. |
+| Workspace persistence (`tide-workspace`, `workspace.toml`, same path rules) | Ordered root model + atomic TOML store exist; the app has no multi-root concept and does not load or save it. |
 | Config overlay/merge (`ConfigOverlay::apply_to`, `load_merged_over`) | Implemented and tested in `tide-config-model`/`tide-config-toml`. The CLI loads one file over defaults; no layered startup merge. |
 | Themes | `Theme::dark()` and `Theme::light()` exist in `tide-theme`. `tide-bootstrap::theme_for_config` ignores its argument and always returns dark (documented in source as deliberate), so `light` — and any other `theme` name — is unreachable from config/app. |
 | `editor.scroll_off`, `log_level` | Parsed and validated by `tide-config-toml`; no consumer in the app. Only `tab_width` is consumed. |
