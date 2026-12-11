@@ -53,7 +53,9 @@ impl MarkdownParser for PulldownParser {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tide_document::{BlockKind, InlineKind, QuoteKind, TableAlign, TableCellInfo, TaskState};
+    use tide_document::{
+        BlockKind, DetailsPart, InlineKind, QuoteKind, TableAlign, TableCellInfo, TaskState,
+    };
     use tide_markdown_api::{ByteOffset, GraphemeIndex};
     use unicode_segmentation::UnicodeSegmentation;
 
@@ -789,6 +791,320 @@ mod tests {
         assert!(strong.source.start < emphasis.source.start);
         assert!(emphasis.source.end < strong.source.end);
         assert_eq!(&source[emphasis.source.to_std_range()], "*italic*");
+    }
+
+    /// Lossless invariant (battery style): every block validates,
+    /// grapheme sources match the text count, stay monotonic and in
+    /// bounds, and every inline span source lies within the source.
+    fn assert_lossless(doc: &Document, source: &str) {
+        assert!(
+            doc.grapheme_sources_consistent(),
+            "inconsistent grapheme sources for {source:?}: {:?}",
+            doc.blocks
+        );
+        for block in &doc.blocks {
+            block.validate().expect("block is coherent");
+            assert_eq!(
+                block.grapheme_sources.len(),
+                block.grapheme_count(),
+                "block {:?} in {source:?}",
+                block.text
+            );
+            let mut previous_start = ByteOffset::ZERO;
+            for range in &block.grapheme_sources {
+                assert!(
+                    range.start <= range.end
+                        && range.end <= ByteOffset(source.len())
+                        && range.start >= previous_start,
+                    "grapheme range {range:?} out of bounds/non-monotonic in {source:?}"
+                );
+                previous_start = range.start;
+            }
+            for span in &block.inlines {
+                assert!(
+                    span.source.start <= span.source.end
+                        && span.source.end <= ByteOffset(source.len()),
+                    "span {span:?} out of bounds in {source:?} block {:?}",
+                    block.text
+                );
+            }
+        }
+    }
+
+    fn span_of<'a>(
+        block: &'a tide_document::Block,
+        kind: InlineKind,
+        text: &str,
+    ) -> &'a tide_document::InlineSpan {
+        block
+            .inlines
+            .iter()
+            .find(|s| s.kind == kind && s.text == text)
+            .unwrap_or_else(|| panic!("{kind:?} span {text:?} in {:?}", block.inlines))
+    }
+
+    fn details_of(block: &tide_document::Block) -> (Option<DetailsPart>, Option<u64>) {
+        (block.details_part, block.details_id)
+    }
+
+    #[test]
+    fn inline_html_subset_styles() {
+        let source = "a <b>bold</b> <u>under</u> <kbd>Key</kbd> <s>gone</s> \
+                      <del>del</del> <code>c</code> <i>it</i> <em>em</em> \
+                      <strong>st</strong>\n";
+        let doc = parse(source);
+        assert_eq!(doc.blocks.len(), 1, "blocks: {:?}", doc.blocks);
+        let block = &doc.blocks[0];
+        assert_eq!(block.text, "a bold under Key gone del c it em st");
+        for (kind, text) in [
+            (InlineKind::Strong, "bold"),
+            (InlineKind::Strong, "st"),
+            (InlineKind::Underline, "under"),
+            (InlineKind::Kbd, "Key"),
+            (InlineKind::Strikethrough, "gone"),
+            (InlineKind::Strikethrough, "del"),
+            (InlineKind::Code, "c"),
+            (InlineKind::Emphasis, "it"),
+            (InlineKind::Emphasis, "em"),
+        ] {
+            span_of(block, kind, text);
+        }
+        assert_lossless(&doc, source);
+    }
+
+    #[test]
+    fn inline_html_link_image_and_br() {
+        let source = "see <a href=\"https://e.test\" title='T'>link</a> \
+                      <img src=\"i.png\" alt=\"A\"> <br>next\n";
+        let doc = parse(source);
+        let block = &doc.blocks[0];
+        let link = span_of(block, InlineKind::Link, "link");
+        assert_eq!(link.destination.as_deref(), Some("https://e.test"));
+        assert_eq!(link.title.as_deref(), Some("T"));
+        let image = span_of(block, InlineKind::Image, "A");
+        assert_eq!(image.destination.as_deref(), Some("i.png"));
+        assert!(
+            block.text.contains("A") && block.text.contains('\n') && block.text.contains("next"),
+            "alt text and <br> newline in plain text: {:?}",
+            block.text
+        );
+        assert_lossless(&doc, source);
+    }
+
+    #[test]
+    fn inline_html_unknown_tags_keep_inner_text_plain() {
+        // Safe subset: script/style/span/sup/sub tags are ignored —
+        // never executed — and their inner text stays plain.
+        let source = "x <script>evil()</script> <span class=\"c\">hi</span> <sup>2</sup> y\n";
+        let doc = parse(source);
+        let block = &doc.blocks[0];
+        assert_eq!(block.text, "x evil() hi 2 y");
+        assert!(
+            block.inlines.is_empty(),
+            "unknown tags must not create spans: {:?}",
+            block.inlines
+        );
+        assert_lossless(&doc, source);
+    }
+
+    #[test]
+    fn inline_html_malformed_and_unclosed_do_not_panic() {
+        let source = "a <a href= broken <b>bold\n";
+        let doc = parse(source);
+        let block = &doc.blocks[0];
+        assert!(
+            block.text.contains("broken") && block.text.contains("bold"),
+            "following text preserved: {:?}",
+            block.text
+        );
+        // Unclosed <b> closes at the leaf end with its text.
+        let strong = span_of(block, InlineKind::Strong, "bold");
+        assert_eq!(
+            strong.source.end,
+            ByteOffset(source.len()),
+            "span ends at the leaf end"
+        );
+        assert_lossless(&doc, source);
+    }
+
+    #[test]
+    fn inline_html_unmatched_close_ignored_and_mismatched_nesting_pops() {
+        let source = "a </b> <b><i>x</b> y\n";
+        let doc = parse(source);
+        let block = &doc.blocks[0];
+        span_of(block, InlineKind::Emphasis, "x");
+        span_of(block, InlineKind::Strong, "x");
+        assert_lossless(&doc, source);
+    }
+
+    #[test]
+    fn details_with_blank_lines_open_summary_body_close() {
+        // Segmentation (blank-line form): pulldown emits ONE HtmlBlock
+        // leaf holding `<details>\n<summary>…</summary>\n`; the adapter
+        // splits it into Open + Summary segments.
+        let source = "<details>\n<summary>Title</summary>\n\nBody text.\n\n</details>\n\nAfter.\n";
+        let doc = parse(source);
+        assert_eq!(doc.blocks.len(), 5, "blocks: {:?}", doc.blocks);
+        assert_eq!(doc.blocks[0].kind, BlockKind::HtmlBlock);
+        assert_eq!(
+            details_of(&doc.blocks[0]),
+            (Some(DetailsPart::Open), Some(1))
+        );
+        assert_eq!(doc.blocks[0].text, "<details>\n");
+        assert_eq!(
+            details_of(&doc.blocks[1]),
+            (Some(DetailsPart::Summary), Some(1))
+        );
+        assert_eq!(doc.blocks[1].text, "<summary>Title</summary>\n");
+        assert_eq!(doc.blocks[2].kind, BlockKind::Paragraph);
+        assert_eq!(
+            details_of(&doc.blocks[2]),
+            (Some(DetailsPart::Body), Some(1))
+        );
+        assert_eq!(doc.blocks[2].text, "Body text.");
+        assert_eq!(
+            details_of(&doc.blocks[3]),
+            (Some(DetailsPart::Close), Some(1))
+        );
+        assert_eq!(doc.blocks[3].text, "</details>\n");
+        assert_eq!(doc.blocks[4].text, "After.");
+        assert_eq!(
+            details_of(&doc.blocks[4]),
+            (None, None),
+            "after close: unstamped"
+        );
+        assert_lossless(&doc, source);
+    }
+
+    #[test]
+    fn details_without_blank_lines_split_single_html_leaf() {
+        // Segmentation (no blank lines): pulldown emits ONE HtmlBlock
+        // leaf for the whole construct (details, summary, body line,
+        // close, and the trailing line). The adapter splits it at
+        // tag boundaries; the trailing line stays an unstamped
+        // HtmlBlock segment.
+        let source = "<details>\n<summary>Title</summary>\nBody text.\n</details>\nAfter.\n";
+        let doc = parse(source);
+        assert_eq!(doc.blocks.len(), 5, "blocks: {:?}", doc.blocks);
+        assert_eq!(
+            details_of(&doc.blocks[0]),
+            (Some(DetailsPart::Open), Some(1))
+        );
+        assert_eq!(
+            details_of(&doc.blocks[1]),
+            (Some(DetailsPart::Summary), Some(1))
+        );
+        assert_eq!(
+            details_of(&doc.blocks[2]),
+            (Some(DetailsPart::Body), Some(1))
+        );
+        assert_eq!(doc.blocks[2].text, "Body text.\n");
+        assert_eq!(
+            details_of(&doc.blocks[3]),
+            (Some(DetailsPart::Close), Some(1))
+        );
+        assert_eq!(details_of(&doc.blocks[4]), (None, None));
+        assert_eq!(doc.blocks[4].text, "After.\n");
+        assert_lossless(&doc, source);
+    }
+
+    #[test]
+    fn details_nested_ids_and_outer_restoration() {
+        let source = "<details>\n<summary>Outer</summary>\n\n<details>\n<summary>Inner</summary>\n\n\
+                      Inner body.\n\n</details>\n\nOuter body.\n\n</details>\n\nAfter.\n";
+        let doc = parse(source);
+        let stamps: Vec<(Option<DetailsPart>, Option<u64>)> =
+            doc.blocks.iter().map(details_of).collect();
+        assert_eq!(
+            stamps,
+            [
+                (Some(DetailsPart::Open), Some(1)),
+                (Some(DetailsPart::Summary), Some(1)),
+                (Some(DetailsPart::Open), Some(2)),
+                (Some(DetailsPart::Summary), Some(2)),
+                (Some(DetailsPart::Body), Some(2)),
+                (Some(DetailsPart::Close), Some(2)),
+                // Inner close restores the outer details.
+                (Some(DetailsPart::Body), Some(1)),
+                (Some(DetailsPart::Close), Some(1)),
+                (None, None),
+            ],
+            "blocks: {:?}",
+            doc.blocks
+                .iter()
+                .map(|b| (b.kind.clone(), b.text.clone()))
+                .collect::<Vec<_>>()
+        );
+        assert_lossless(&doc, source);
+    }
+
+    #[test]
+    fn details_attrs_unclosed_and_orphans() {
+        // Attributes on the open tag are ignored; ids still assigned.
+        let source = "<details open>\n<summary>T</summary>\n\nBody\n";
+        let doc = parse(source);
+        assert_eq!(
+            details_of(&doc.blocks[0]),
+            (Some(DetailsPart::Open), Some(1))
+        );
+        assert_eq!(
+            details_of(doc.blocks.last().expect("body block")),
+            (Some(DetailsPart::Body), Some(1)),
+            "unclosed details: body stays Body-stamped to EOF: {:?}",
+            doc.blocks
+        );
+        assert_lossless(&doc, source);
+
+        // Orphan summary: Summary part with no id, still coherent.
+        let doc = parse("<summary>Only</summary>\n");
+        assert_eq!(doc.blocks.len(), 1, "blocks: {:?}", doc.blocks);
+        assert_eq!(
+            details_of(&doc.blocks[0]),
+            (Some(DetailsPart::Summary), None)
+        );
+        doc.blocks[0].validate().expect("orphan summary validates");
+
+        // Orphan close: Close part with no id, still coherent.
+        let doc = parse("</details>\n");
+        assert_eq!(details_of(&doc.blocks[0]), (Some(DetailsPart::Close), None));
+        doc.blocks[0].validate().expect("orphan close validates");
+    }
+
+    #[test]
+    fn hr_variants_become_thematic_break_and_stamp_inside_details() {
+        for source in ["<hr>\n", "<hr/>\n", "<hr />\n", "<hr class=\"x\">\n"] {
+            let doc = parse(source);
+            assert_eq!(doc.blocks.len(), 1, "{source:?}: {:?}", doc.blocks);
+            assert_eq!(doc.blocks[0].kind, BlockKind::ThematicBreak, "{source:?}");
+            assert_eq!(details_of(&doc.blocks[0]), (None, None), "{source:?}");
+            assert_lossless(&doc, source);
+        }
+        // Inside a details, the converted break is a Body leaf.
+        let source = "<details>\n<summary>T</summary>\n\n<hr>\n\n</details>\n";
+        let doc = parse(source);
+        let hr = doc
+            .blocks
+            .iter()
+            .find(|b| b.kind == BlockKind::ThematicBreak)
+            .unwrap_or_else(|| panic!("hr block: {:?}", doc.blocks));
+        assert_eq!(details_of(hr), (Some(DetailsPart::Body), Some(1)));
+        assert_lossless(&doc, source);
+    }
+
+    #[test]
+    fn standalone_img_html_block_becomes_image_paragraph() {
+        let source = "<img src=\"i.png\" alt=\"A\">\n";
+        let doc = parse(source);
+        assert_eq!(doc.blocks.len(), 1, "blocks: {:?}", doc.blocks);
+        let block = &doc.blocks[0];
+        assert_eq!(block.kind, BlockKind::Paragraph);
+        assert_eq!(block.text, "A");
+        assert_eq!(block.inlines.len(), 1);
+        let image = &block.inlines[0];
+        assert_eq!(image.kind, InlineKind::Image);
+        assert_eq!(image.destination.as_deref(), Some("i.png"));
+        assert_eq!(image.text, "A");
+        assert_lossless(&doc, source);
     }
 
     #[test]

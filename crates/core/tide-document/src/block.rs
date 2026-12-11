@@ -57,6 +57,24 @@ impl BlockKind {
     }
 }
 
+/// Role of a block inside a `<details>` element, from the safe
+/// block-HTML subset: the opening `<details>` tag, its `<summary>`
+/// header, body content shown only when expanded, or the closing
+/// `</details>` tag. A block outside any details element carries
+/// `details_part: None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetailsPart {
+    /// The `<details>` opening tag itself.
+    Open,
+    /// The `<summary>...</summary>` header element.
+    Summary,
+    /// Body content between the summary/open and the close; hidden by
+    /// the collapsed projection, still fully editable in source.
+    Body,
+    /// The `</details>` closing tag.
+    Close,
+}
+
 /// The kind of an inline span within a block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InlineKind {
@@ -74,6 +92,10 @@ pub enum InlineKind {
     Image,
     /// `[^label]` footnote reference in prose.
     FootnoteReference,
+    /// `<u>underlined</u>` from the safe inline-HTML subset.
+    Underline,
+    /// `<kbd>key</kbd>` from the safe inline-HTML subset.
+    Kbd,
 }
 
 /// Checked state of a GFM task-list item (`- [ ]` / `- [x]`).
@@ -162,6 +184,8 @@ pub enum BlockInvariantError {
     },
     #[error("grapheme_sources has {actual} entries for {expected} graphemes of text")]
     GraphemeSourcesMismatch { expected: usize, actual: usize },
+    #[error("details_part is Body but details_id is None")]
+    BodyWithoutDetailsId,
 }
 
 /// A leaf block of the semantic document.
@@ -206,6 +230,17 @@ pub struct Block {
     /// quote). Mirrors the kind of [`BlockKind::BlockQuote`] on
     /// blockquote-paragraph blocks.
     pub quote_kind: QuoteKind,
+    /// Parse-local ordinal of the enclosing `<details>` element
+    /// (1 for the first `<details>` open in a parse, incrementing
+    /// per open; deterministic per parse, not persistent across
+    /// edits or saves). `Some` exactly when `details_part` is
+    /// `Some` for parser-stamped blocks; orphan summary/close
+    /// blocks outside any open details may carry `None`.
+    pub details_id: Option<u64>,
+    /// Role of this block within its `<details>` element, or `None`
+    /// when the block is not part of one. [`DetailsPart::Body`]
+    /// requires `details_id.is_some()` (see [`Block::validate`]).
+    pub details_part: Option<DetailsPart>,
 }
 
 impl Block {
@@ -233,6 +268,8 @@ impl Block {
             footnote_label: None,
             quote_level,
             quote_kind,
+            details_id: None,
+            details_part: None,
         }
     }
 
@@ -280,6 +317,9 @@ impl Block {
                 quote_level: self.quote_level,
                 quote_kind: self.quote_kind,
             });
+        }
+        if self.details_part == Some(DetailsPart::Body) && self.details_id.is_none() {
+            return Err(BlockInvariantError::BodyWithoutDetailsId);
         }
         let expected = self.grapheme_count();
         if self.grapheme_sources.len() != expected {
@@ -363,6 +403,20 @@ impl Block {
                 true
             }
         }
+    }
+
+    /// Sets `<details>` membership (`details_id` + `details_part`).
+    /// [`DetailsPart::Body`] requires a `Some` id (returns `false`,
+    /// unchanged, otherwise); every other combination is stored
+    /// verbatim, including an orphan summary/close with no id.
+    /// `(None, None)` clears the stamp.
+    pub fn set_details(&mut self, id: Option<u64>, part: Option<DetailsPart>) -> bool {
+        if part == Some(DetailsPart::Body) && id.is_none() {
+            return false;
+        }
+        self.details_id = id;
+        self.details_part = part;
+        true
     }
 
     /// Number of graphemes in the block's plain text (a count).
@@ -627,5 +681,38 @@ mod tests {
             bad_quote2.validate(),
             Err(BlockInvariantError::QuoteContext { .. })
         ));
+    }
+
+    #[test]
+    fn details_defaults_setter_and_validate() {
+        let mut block = Block::new(BlockKind::Paragraph, SourceRange::point(ByteOffset(0)));
+        assert_eq!(block.details_id, None, "details fields default to None");
+        assert_eq!(block.details_part, None);
+        assert!(block.validate().is_ok());
+
+        // Body requires an id, via the setter and via direct mutation.
+        assert!(!block.set_details(None, Some(DetailsPart::Body)));
+        assert_eq!(
+            (block.details_id, block.details_part),
+            (None, None),
+            "rejected stamp leaves fields unchanged"
+        );
+        assert!(block.set_details(Some(1), Some(DetailsPart::Body)));
+        assert!(block.validate().is_ok());
+
+        // Orphan summary/close may carry no id and still validate.
+        assert!(block.set_details(None, Some(DetailsPart::Summary)));
+        assert!(block.validate().is_ok());
+        assert!(block.set_details(None, Some(DetailsPart::Close)));
+        assert!(block.validate().is_ok());
+        assert!(block.set_details(Some(2), Some(DetailsPart::Open)));
+        assert!(block.validate().is_ok());
+        assert!(block.set_details(None, None), "clearing always works");
+
+        block.details_part = Some(DetailsPart::Body);
+        assert_eq!(
+            block.validate(),
+            Err(BlockInvariantError::BodyWithoutDetailsId)
+        );
     }
 }

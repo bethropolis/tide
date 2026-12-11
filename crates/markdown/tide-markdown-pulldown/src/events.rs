@@ -4,7 +4,7 @@
 
 use pulldown_cmark::{Alignment, BlockQuoteKind, CodeBlockKind, Event, Parser, Tag, TagEnd};
 use tide_document::{
-    BlockKind, InlineKind, InlineSpan, QuoteKind, TableAlign, TableCellInfo, TaskState,
+    BlockKind, DetailsPart, InlineKind, InlineSpan, QuoteKind, TableAlign, TableCellInfo, TaskState,
 };
 use tide_markdown_api::{ByteOffset, Document, Revision, SourceRange};
 
@@ -84,6 +84,9 @@ pub(crate) fn run(source: &str, revision: Revision, options: pulldown_cmark::Opt
     let mut tables: Vec<TableCtx> = Vec::new();
     // Next table ordinal for this parse (see `TableCtx::table_id`).
     let mut next_table_id: u32 = 0;
+    // Open-`<details>` stack/id counter, advanced at leaf emission
+    // (see `emit::blocks_from_frame`).
+    let mut details = emit::DetailsState::default();
 
     for (event, range) in parser.into_offset_iter() {
         match event {
@@ -317,10 +320,10 @@ pub(crate) fn run(source: &str, revision: Revision, options: pulldown_cmark::Opt
                     stack.pop();
                 }
                 _ => {
-                    if let Some(frame) = stack.pop()
-                        && let Some(block) = emit::block_from_frame(frame, ByteOffset(range.end))
-                    {
-                        document.blocks.push(block);
+                    if let Some(frame) = stack.pop() {
+                        let mut blocks =
+                            emit::blocks_from_frame(frame, ByteOffset(range.end), &mut details);
+                        document.blocks.append(&mut blocks);
                     }
                 }
             },
@@ -352,7 +355,9 @@ pub(crate) fn run(source: &str, revision: Revision, options: pulldown_cmark::Opt
             Event::HardBreak => {
                 inline::append_mapped(&mut stack, source, "\n", range.clone());
             }
-            Event::InlineHtml(_) => {}
+            Event::InlineHtml(raw) => {
+                inline::apply_inline_html(&mut stack, source, &raw, range.clone());
+            }
             Event::FootnoteReference(label) => {
                 // Keep the reference visible in the plain text (as its
                 // label) instead of gluing surrounding words together.
@@ -379,9 +384,11 @@ pub(crate) fn run(source: &str, revision: Revision, options: pulldown_cmark::Opt
             }
             Event::Rule => {
                 let (quote_level, quote_kind) = quote_context(&stack);
-                document
-                    .blocks
-                    .push(emit::thematic_break(&range, quote_level, quote_kind));
+                let mut block = emit::thematic_break(&range, quote_level, quote_kind);
+                if let Some(id) = details.innermost() {
+                    let _ = block.set_details(Some(id), Some(DetailsPart::Body));
+                }
+                document.blocks.push(block);
             }
             Event::TaskListMarker(checked) => {
                 // pulldown 0.13 emits `TaskListMarker(bool)` (true =
