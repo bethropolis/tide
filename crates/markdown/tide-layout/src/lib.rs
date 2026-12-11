@@ -625,18 +625,18 @@ fn summary_lines(block: &Block, opts: &LayoutOptions) -> Option<Vec<Line>> {
             span.style = "details_summary".to_owned();
         }
     }
-    if !indicator.is_empty() {
-        if let Some(first) = lines.first_mut() {
-            let insert_at = first
-                .spans
-                .iter()
-                .position(|span| !is_prefix_style(&span.style))
-                .unwrap_or(first.spans.len());
-            first.spans.insert(
-                insert_at,
-                point_span(indicator, "details_summary", block.source.start),
-            );
-        }
+    if !indicator.is_empty()
+        && let Some(first) = lines.first_mut()
+    {
+        let insert_at = first
+            .spans
+            .iter()
+            .position(|span| !is_prefix_style(&span.style))
+            .unwrap_or(first.spans.len());
+        first.spans.insert(
+            insert_at,
+            point_span(indicator, "details_summary", block.source.start),
+        );
     }
     Some(lines)
 }
