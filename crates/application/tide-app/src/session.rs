@@ -9,7 +9,7 @@ use tide_session::{DocumentViewState, Session, SessionStoreError};
 use tide_types::ByteOffset;
 
 use crate::App;
-use crate::types::AppError;
+use crate::types::{AppError, EditorMode};
 use crate::view::snap_to_grapheme_boundary;
 
 impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
@@ -33,6 +33,10 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     pub fn with_restored_session(mut self, session: Session) -> Self {
         self.session = session;
         if let Some(path) = self.path.clone() {
+            // A restored session that binds a path starts in Normal
+            // mode (as at construction); set it before any refresh
+            // below so the restored layout is the rendered one.
+            self.mode = EditorMode::Normal;
             if self.session.is_open(&path) {
                 self.session.set_active(&path);
             } else {
@@ -40,6 +44,8 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             }
             if let Some(state) = self.session.view_state(&path).cloned() {
                 let _ = self.apply_document_view_state(&state);
+            } else {
+                let _ = self.refresh();
             }
             // Persist the snapped/clamped values back into the session
             // so the next snapshot is already sanitised.

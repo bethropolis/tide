@@ -8,11 +8,12 @@ use tide_hit_test::position_of_source;
 use tide_layout::LayoutOptions;
 use tide_markdown_api::MarkdownParser;
 use tide_render_model::{OverlayData, PaletteData, RenderModel, SidebarRow};
+use tide_terminal_api::TerminalCursorShape;
 use tide_text::{grapheme_at_byte, grapheme_to_byte};
 use tide_types::ByteOffset;
 
 use crate::App;
-use crate::types::AppError;
+use crate::types::{AppError, EditorMode, PaneFocus};
 
 impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// The current render model and view state for the drawing adapter.
@@ -22,10 +23,28 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// and palette are materialised into `overlay`.
     #[must_use]
     pub fn view(&self) -> AppView<'_> {
+        // The document cursor is hidden (both its position and its
+        // shape) while the explorer pane or the modal palette owns
+        // keyboard input.
+        let document_cursor_hidden = self.palette.is_some() || self.focus == PaneFocus::Explorer;
+        let cursor = if document_cursor_hidden {
+            None
+        } else {
+            position_of_source(&self.model, self.cursor).map(|p| (p.line, p.column))
+        };
+        let cursor_shape = if document_cursor_hidden {
+            None
+        } else {
+            Some(match self.mode {
+                EditorMode::Normal => TerminalCursorShape::Block,
+                EditorMode::Insert => TerminalCursorShape::Bar,
+            })
+        };
         AppView {
             model: &self.model,
             scroll_line: self.scroll_line,
-            cursor: position_of_source(&self.model, self.cursor).map(|p| (p.line, p.column)),
+            cursor,
+            cursor_shape,
             status: &self.status,
             overlay: self.overlay_data(),
         }
@@ -161,9 +180,9 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         self.document = self.parser.parse_cached(&source, self.buffer.revision())?;
         let mut options = LayoutOptions::new(usize::from(self.width.max(1)));
         options.tab_width = self.config.editor.tab_width;
-        // Phase 0 interim: pre-modal always-reveal behaviour. Phase 1 sets
-        // this from EditorMode (Insert reveals, Normal renders).
-        options.reveal_active_block = true;
+        // Hybrid reveal follows the mode: Insert reveals the active
+        // block's source, Normal renders every block.
+        options.reveal_active_block = self.mode == EditorMode::Insert;
         options.selection = self.selection();
         self.model = self.layout_cache.layout_cached(
             &self.document,
@@ -221,8 +240,14 @@ pub struct AppView<'a> {
     pub model: &'a RenderModel,
     /// First visible model line.
     pub scroll_line: usize,
-    /// Cursor as model `(line, column)`, if mapped.
+    /// Cursor as model `(line, column)`, if mapped. `None` when the
+    /// document cursor is hidden: the explorer pane is focused or
+    /// the palette is open.
     pub cursor: Option<(usize, usize)>,
+    /// Requested terminal cursor shape for the document cursor:
+    /// `Some(Block)` in Normal mode, `Some(Bar)` in Insert mode,
+    /// `None` exactly when `cursor` is hidden as above.
+    pub cursor_shape: Option<TerminalCursorShape>,
     /// Status-line text.
     pub status: &'a str,
     /// Explorer sidebar / fuzzy palette overlay state.

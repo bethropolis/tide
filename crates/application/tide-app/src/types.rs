@@ -22,6 +22,33 @@ pub(crate) struct PaletteState {
     pub(crate) scroll_offset: usize,
 }
 
+/// Editing mode, orthogonal to [`PaneFocus`].
+///
+/// A bound file starts in [`EditorMode::Normal`]; an unnamed buffer
+/// starts in [`EditorMode::Insert`]. Printable keys insert only in
+/// Insert mode; in Normal mode they navigate or run commands (see the
+/// crate README for the full keymap).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EditorMode {
+    /// Command mode: navigation and commands, no insertion.
+    #[default]
+    Normal,
+    /// Insertion mode: printable keys edit the buffer.
+    Insert,
+}
+
+/// Which pane currently receives keyboard input, orthogonal to
+/// [`EditorMode`]. The fuzzy palette is a separate modal overlay and
+/// does not change pane focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PaneFocus {
+    /// The document pane.
+    #[default]
+    Document,
+    /// The explorer sidebar pane (only reachable while it is shown).
+    Explorer,
+}
+
 /// Errors surfaced by the application layer.
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {

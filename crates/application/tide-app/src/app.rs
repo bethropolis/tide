@@ -22,7 +22,7 @@ use tide_syntax_api::SyntaxHighlighter;
 use tide_types::{ByteOffset, Revision};
 use tide_workspace::Workspace;
 
-use crate::types::{AppError, PaletteState};
+use crate::types::{AppError, EditorMode, PaletteState, PaneFocus};
 
 /// The Tide application: owns the buffer, derived document/layout, cursor,
 /// and terminal size, and coordinates edits.
@@ -94,6 +94,15 @@ pub struct App<B: TextBuffer, P: MarkdownParser> {
     pub(crate) files: Vec<PathBuf>,
     /// Fuzzy palette state while it is open.
     pub(crate) palette: Option<PaletteState>,
+    /// Current editing mode (Normal/Insert), orthogonal to `focus`.
+    pub(crate) mode: EditorMode,
+    /// Current pane focus (Document/Explorer), orthogonal to `mode`.
+    pub(crate) focus: PaneFocus,
+    /// Optional opener invoked with the full destination when a
+    /// Normal-mode Enter/Space activates an external (`http(s)://`)
+    /// link; wired by the composition root so no shell interpolation
+    /// is involved. `None` reports an error status instead.
+    pub(crate) link_opener: Option<Arc<dyn Fn(&str) + Send + Sync>>,
 }
 
 impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
@@ -111,6 +120,13 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         if let Some(path) = &path {
             session.open(path.clone());
         }
+        // Owner decision: a bound file starts in Normal mode; an
+        // unnamed buffer starts in Insert mode.
+        let start_mode = if path.is_some() {
+            EditorMode::Normal
+        } else {
+            EditorMode::Insert
+        };
         let mut app = Self {
             buffer,
             parser: CachingParser::new(parser),
@@ -141,6 +157,9 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             mouse_dragging: false,
             files: Vec::new(),
             palette: None,
+            mode: start_mode,
+            focus: PaneFocus::Document,
+            link_opener: None,
         };
         app.refresh()?;
         app.capture_current_view_state();
@@ -193,6 +212,43 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     pub fn with_clipboard<C: Clipboard + 'static>(mut self, clipboard: C) -> Self {
         self.clipboard = Some(Box::new(clipboard));
         self
+    }
+
+    /// Wires the external-link opener (builder style): invoked with
+    /// the full destination when a Normal-mode Enter/Space activates
+    /// an `http://`/`https://` link. The composition root owns the
+    /// actual process launch (argument-vector, never shell
+    /// interpolation, from this layer's point of view).
+    #[must_use]
+    pub fn with_link_opener(mut self, opener: Arc<dyn Fn(&str) + Send + Sync>) -> Self {
+        self.link_opener = Some(opener);
+        self
+    }
+
+    /// Current editing mode.
+    #[must_use]
+    pub fn mode(&self) -> EditorMode {
+        self.mode
+    }
+
+    /// Current pane focus.
+    #[must_use]
+    pub fn focus(&self) -> PaneFocus {
+        self.focus
+    }
+
+    /// Gives keyboard focus to the explorer pane. No-op when the
+    /// sidebar is not shown (focus cannot rest on a hidden pane);
+    /// used by tests and internal dispatch.
+    pub(crate) fn focus_explorer(&mut self) {
+        if self.show_explorer {
+            self.focus = PaneFocus::Explorer;
+        }
+    }
+
+    /// Gives keyboard focus back to the document pane.
+    pub(crate) fn focus_document(&mut self) {
+        self.focus = PaneFocus::Document;
     }
 
     /// Attaches a syntax highlighter (builder style) and re-lays out so

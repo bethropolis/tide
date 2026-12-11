@@ -3,18 +3,176 @@
 Application state, event handling, and coordination of user-facing
 workflows. Input interpretation (which key does what) is a pure mapping
 from `tide-terminal-api` events to editor actions (`action_for`,
-`handle_key`, `handle_mouse`), separate from buffer logic. This version
-is conventional and non-modal: typing inserts, arrows move, Ctrl+S
-saves, Ctrl+Q quits. While the fuzzy palette is open it is modal:
-arrows move its selection by one item, PageUp/PageDown by one visible
-page (clamped at both ends), Enter opens the selected file, and a
-mouse click on a drawn palette item opens that file (clicks elsewhere
-while the palette is open are ignored). In the
-explorer sidebar Up/Down move its selection by one entry and
-PageUp/PageDown by one visible page (clamped at both ends, consumed
-while the sidebar is open); a mouse click selects the clicked row;
-clicking the already-selected row again activates it like Enter
-(toggles a directory, or opens a file; the sidebar stays open).
+`handle_key`, `handle_mouse`), separate from buffer logic.
+
+Editing is modal (Phase 1, a deliberate breaking change from the
+pre-modal behaviour): an orthogonal `EditorMode` (`Normal`/`Insert`)
+and `PaneFocus` (`Document`/`Explorer`) decide what a key does. The
+fuzzy palette remains a further modal overlay, checked first: while it
+is open, arrows move its selection by one item, PageUp/PageDown by one
+visible page (clamped at both ends), Enter opens the selected file,
+and a mouse click on a drawn palette item opens that file (clicks
+elsewhere while the palette is open are ignored).
+
+## Modes and pane focus
+
+- `EditorMode` and `PaneFocus` are public types re-exported from
+  `tide_app` (defined in `src/types.rs`); `App::mode()` / `App::focus()`
+  report the current values. `EditorMode::default()` is `Normal`.
+- Startup mode: `App::new` with a bound path starts in **Normal**;
+  with no path (empty unnamed buffer) it starts in **Insert**.
+  `with_restored_session` on an app bound to a path (re)sets Normal.
+  Other builders preserve the mode. Opening a file
+  (`open_file`, via palette/explorer/link) does not itself change
+  the mode or pane focus.
+- Focus transitions: opening the explorer (`Ctrl+E`, or
+  `with_explorer_open(true)` at startup) leaves/becomes **Document**
+  focus. Closing it while explorer-focused returns focus to the
+  document. A sidebar mouse click (or wheel over the sidebar) focuses
+  the explorer; a document mouse click focuses the document. Hiding
+  the sidebar can never leave focus on the explorer.
+- Reveal follows the mode: in Insert the active block renders its raw
+  source (`LayoutOptions::reveal_active_block`); in Normal every
+  block renders. Switching mode re-lays out, so the change is
+  immediate.
+- Cursor reporting: `AppView.cursor_shape` is
+  `Some(TerminalCursorShape::Block)` in Normal (document focused),
+  `Some(TerminalCursorShape::Bar)` in Insert, and `None` when the
+  document cursor is hidden — explorer-focused or palette open — in
+  which cases `AppView.cursor` (position) is also `None`. Consumers
+  map `cursor_shape: None` to hiding the terminal cursor.
+
+**`Esc` never quits** (breaking change): in Insert it switches to
+Normal (cursor/selection kept), in Normal document focus it clears
+the selection, and in the explorer pane it returns focus to the
+document without closing the sidebar. `Ctrl+Q` is the only quit key
+from the document.
+
+## Keymap
+
+Key autorepeat (`KeyKind::Repeat`) is handled exactly like a press,
+in every dispatch layer.
+
+### Global (both editor modes, either pane focus, unless the palette is open)
+
+`Ctrl+E`/`Ctrl+P`/`Ctrl+Q`/`Ctrl+S` interception is preserved ahead of
+mode/pane dispatch; the other global Ctrl commands below also run
+while the explorer pane is focused (the palette still wins).
+
+| Key | Action |
+|---|---|
+| `Ctrl+Q` | Quit (the only quit key from the document) |
+| `Ctrl+S` | Save |
+| `Ctrl+E` | Toggle explorer sidebar (ends on document focus) |
+| `Ctrl+P` | Open fuzzy palette |
+| `Ctrl+T` | Toggle task marker under the cursor |
+| `Alt+Enter` | Copy link/image destination under the cursor |
+| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copy / cut / paste (clipboard, yank fallback) |
+| `Ctrl+Z` | Undo |
+| `Ctrl+Y`, `Ctrl+Shift+Z` | Redo |
+| `Ctrl+A` | Select all |
+
+### Insert mode (document pane)
+
+Exactly the pre-modal behaviour, except `Esc` → Normal and
+`Ctrl+Home`/`Ctrl+End` (below) — i.e. printable keys and Space insert,
+Enter inserts `\n`, Tab/BackTab insert `\t`, Backspace/Delete edit,
+arrows/Home/End (visual line) and PageUp/PageDown move (Shift
+extends the selection), plus the global commands.
+
+| Key | Action |
+|---|---|
+| `Esc` | Switch to Normal (cursor/selection kept) |
+| `Ctrl+Home` / `Ctrl+End` | Document start / end |
+
+### Normal mode (document pane)
+
+Printable keys never insert. Line positions are source lines (byte
+offsets, excluding the line terminator).
+
+| Key | Action |
+|---|---|
+| `h`/`Left`, `l`/`Right` | Move one grapheme left/right |
+| `j`/`Down`, `k`/`Up` | Move one visual line down/up |
+| `hjkl` with Shift (or uppercase `HJKL`) | Same moves, extending the selection |
+| `Home` / `End` | Visual-line start / end (Shift extends) |
+| `PageUp` / `PageDown` | Page up/down (Shift extends) |
+| `Ctrl+D` / `Ctrl+U` | Half a page down/up (`body_rows()/2` visual lines, minimum 1) |
+| `Ctrl+Home` / `Ctrl+End`, `g`, `G` | Document start / end (`g` is a single key, no `gg` chord) |
+| `i` | Enter Insert at the cursor |
+| `a` | One grapheme right (clamped to line end), then Insert |
+| `I` / `A` | Line start / line end, then Insert |
+| `o` | Insert `"\n"` at line end, cursor on the new line, then Insert |
+| `O` | Insert `"\n"` at line start, cursor on the new blank line above, then Insert |
+| `u` | Undo |
+| `y` | Yank: the selection if any; else, with no selection and the cursor inside a fenced/indented code block, that block's exact source slice; else a "Nothing selected" status hint |
+| `Enter` / `Space` | Contextual, in order: toggle task under cursor → activate link under cursor → enter Insert (inserting nothing) |
+| `Esc` | Clear the selection |
+| `Tab` / `BackTab` | Focus the explorer if the sidebar is shown, else a status hint (no-op) |
+| Other printable keys (incl. `q`, `x`, `:`, `/`, `n`, `N`) | Ignored (no edit); find is a later phase |
+| `Backspace` / `Delete` | Ignored in Normal mode |
+
+`i`/`a`/`I`/`A`/`o`/`O` collapse any selection before taking effect.
+
+### Explorer-focused (sidebar shown, either editor mode)
+
+| Key | Action |
+|---|---|
+| `Up`/`k`, `Down`/`j` | Move explorer selection by one entry |
+| `PageUp` / `PageDown` | Move by one visible page (clamped) |
+| `Left`/`h` | Collapse the selected directory (ignored on a file) |
+| `Right`/`l` | Expand the selected directory (ignored on a file) |
+| `Enter` / `Space` | Activate: toggle a directory, or open a file (sidebar stays open, focus stays on the explorer) |
+| `Esc`, `Tab`, `BackTab` | Focus the document (sidebar stays open) |
+| `Ctrl+E` | Close the sidebar (focus → document) |
+| Other printable keys | Ignored with a status hint: never edit the buffer, never change the mode |
+
+There is no fall-through document editing while the explorer is
+focused (Left/Right on a file no longer move the document cursor,
+typing no longer inserts). While the sidebar is merely *shown* but
+the document is focused, document keys behave as above and
+navigation keys move the document, not the explorer selection.
+
+### Mouse
+
+A sidebar click selects the clicked row, and clicking the
+already-selected row activates it like Enter (the sidebar stays
+open); it also focuses the explorer pane. A document click places
+the cursor/starts a drag exactly as before and focuses the document.
+The wheel over the sidebar focuses the explorer and moves its
+selection (Phase 5 changes the wheel to scroll without moving the
+selection); the wheel elsewhere scrolls the document by 3 lines per
+notch. Clicks on blank sidebar rows or the status row are ignored.
+
+### Link activation (Normal-mode Enter/Space)
+
+- The activatable span is an inline `Link` (never `Image`) in the
+  cursor block whose source range contains the cursor and which has
+  a destination; image spans fall through to "enter Insert".
+  `Alt+Enter` copy-link (above) still covers both links and images.
+- The destination is split at the first `#` into path part and
+  fragment.
+- `http://`/`https://` destinations are handed, in full, to the
+  opener closure wired with `App::with_link_opener`
+  (`Arc<dyn Fn(&str) + Send + Sync>`; the composition root launches
+  with an argument vector, never shell interpolation). With no
+  opener wired, an explanatory error status is shown instead.
+- Local destinations resolve relative to the current file's parent
+  directory (an absolute path part replaces it). In an unnamed
+  buffer a non-empty path part is an error. A missing/non-file
+  target is a status error and leaves the buffer untouched. An
+  existing file is opened with the usual `open_file` semantics.
+- An empty path part (`#heading`) targets the current buffer: the
+  cursor jumps in place without re-opening, preserving unsaved
+  edits and history.
+- Fragment matching slugifies both sides with one function: trim,
+  lowercase, each whitespace character becomes `-`, keep Unicode
+  alphanumeric characters, `-` and `_`, drop everything else; no
+  hyphen collapsing. The first heading whose slug matches wins and
+  the cursor moves to its source start; no match is a warning
+  status. An absent/empty fragment is a plain open/jump-less success.
+
+## Explorer sidebar rendering
 
 Nerd Font file icons are on by default: explorer sidebar lines and
 fuzzy palette items are prefixed with a single-glyph icon

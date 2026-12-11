@@ -102,6 +102,8 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                 return Ok(Action::None);
             };
             let was_selected = index == self.explorer_selected.min(len - 1);
+            // A sidebar click gives keyboard focus to the explorer.
+            self.focus_explorer();
             self.explorer_selected = index;
             if was_selected {
                 return self.activate_explorer_selected();
@@ -117,6 +119,8 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         let Some(byte) = self.source_byte_at_cell(column - sidebar, row) else {
             return Ok(Action::None);
         };
+        // A document click gives keyboard focus to the document.
+        self.focus_document();
         if mouse.modifiers.shift() {
             // Shift+click extends from the existing anchor (starting
             // one at the cursor if there is none).
@@ -170,6 +174,10 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             && usize::from(mouse.column) < self.sidebar_width()
             && usize::from(mouse.row) < self.body_rows()
         {
+            // Wheel over the sidebar focuses it (selection move
+            // below is the pre-existing behaviour; Phase 5 will
+            // make the wheel scroll without moving the selection).
+            self.focus_explorer();
             let len = self.visible_explorer_entries().len();
             if len > 0 {
                 self.explorer_selected = if down {

@@ -11,7 +11,7 @@ use tide_markdown_api::MarkdownParser;
 use tide_terminal_api::{KeyCode, KeyEvent};
 
 use crate::App;
-use crate::types::{Action, AppError};
+use crate::types::{Action, AppError, PaneFocus};
 
 impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// Attaches the file tree backing the explorer sidebar (builder
@@ -43,6 +43,10 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     #[must_use]
     pub fn with_explorer_open(mut self, open: bool) -> Self {
         self.show_explorer = open;
+        // Opening (or closing) via the builder leaves focus on the
+        // document pane; explorer focus is taken later by Tab (in
+        // Normal mode), a sidebar click, or a sidebar wheel.
+        self.focus = PaneFocus::Document;
         self
     }
 
@@ -201,54 +205,87 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         }
     }
 
-    /// Explorer-modal key handling. Keys (documented behaviour):
+    /// Moves the explorer selection one entry down (clamped), or
+    /// leaves it when there are no entries.
+    pub(crate) fn explorer_selection_down(&mut self) {
+        let len = self.visible_explorer_entries().len();
+        if len > 0 {
+            self.explorer_selected = self.explorer_selected.saturating_add(1).min(len - 1);
+        }
+    }
+
+    /// Collapses the selected entry when it is a directory; on a
+    /// file (or with no selection) this is ignored — while the
+    /// explorer pane is focused there is no fall-through to document
+    /// cursor movement.
+    pub(crate) fn explorer_collapse_selected(&mut self) {
+        if let Some(entry) = self.selected_explorer_entry()
+            && entry.is_dir
+        {
+            self.explorer_expansion.collapse(&entry.path);
+            self.clamp_explorer_selected();
+        }
+    }
+
+    /// Expands the selected entry when it is a directory; on a file
+    /// (or with no selection) this is ignored, with no fall-through.
+    pub(crate) fn explorer_expand_selected(&mut self) {
+        if let Some(entry) = self.selected_explorer_entry()
+            && entry.is_dir
+        {
+            self.explorer_expansion.expand(entry.path);
+            self.clamp_explorer_selected();
+        }
+    }
+
+    /// Explorer-focused key handling. Only reached when
+    /// `focus == PaneFocus::Explorer` (the sidebar is shown and owns
+    /// the keyboard); global Ctrl commands and `Ctrl+E`/`Ctrl+P`
+    /// are intercepted in `handle_key` before this dispatch, and
+    /// `Alt+Enter` (copy-link) is likewise handled there, but is
+    /// also accepted here for direct callers. Keys:
     ///
-    /// - `Up` / `Down`: move the selection over visible entries.
-    /// - `PageUp` / `PageDown`: move the selection by one visible
-    ///   page (`body_rows()` entries, clamped at both ends; a no-op
-    ///   on an empty tree). Consumed while the sidebar is open, so
-    ///   document paging is unavailable until it is closed.
-    /// - `Left`: collapse the selected directory (consumed even if
-    ///   already collapsed); on a file, falls through to editing.
-    /// - `Right`: expand the selected directory (consumed even if
-    ///   already expanded); on a file, falls through to editing.
-    /// - `Enter`: toggle the selected directory, or open the selected
-    ///   file (the sidebar stays open).
-    /// - `Esc`: close the sidebar.
-    ///
-    /// Returns `Some` when the key was consumed, `None` to fall through
-    /// to normal editing.
-    pub(crate) fn handle_explorer_key(
-        &mut self,
-        key: &KeyEvent,
-    ) -> Result<Option<Action>, AppError> {
-        // Ctrl+E never reaches here: `handle_key` intercepts it to
-        // toggle the sidebar before explorer dispatch.
-        // Alt+Enter is the normal-mode copy-link command; let it fall
-        // through instead of toggling/opening the selected row.
-        if key.modifiers.alt() && key.code == KeyCode::Enter {
-            return Ok(None);
+    /// - `Up`/`k`, `Down`/`j`: move the selection by one entry.
+    /// - `PageUp`/`PageDown`: move by one visible page
+    ///   (`body_rows()` entries, clamped; a no-op on an empty tree).
+    /// - `Left`/`h`: collapse the selected directory (ignored on a
+    ///   file). `Right`/`l`: expand it (ignored on a file).
+    /// - `Enter`/`Space`: activate (toggle a directory, or open a
+    ///   file; the sidebar stays open and focus stays here).
+    /// - `Esc`/`Tab`/`BackTab`: focus the document pane (the
+    ///   sidebar stays open; `Ctrl+E` closes it).
+    /// - Any other printable key: ignored with a status hint — it
+    ///   never edits the buffer and never changes the mode.
+    /// - Anything else: ignored.
+    pub(crate) fn handle_explorer_key(&mut self, key: &KeyEvent) -> Result<Action, AppError> {
+        let ctrl = key.modifiers.control();
+        let alt = key.modifiers.alt();
+        if alt && key.code == KeyCode::Enter {
+            return Ok(self.copy_link_destination());
         }
         match key.code {
             KeyCode::Esc => {
-                self.show_explorer = false;
-                Ok(Some(Action::Redraw))
+                self.focus_document();
+                Ok(Action::Redraw)
             }
+            KeyCode::Tab | KeyCode::BackTab if !ctrl => {
+                self.focus_document();
+                Ok(Action::Redraw)
+            }
+            KeyCode::Enter if !ctrl && !alt => Ok(self.activate_explorer_selected()?),
+            KeyCode::Char(' ') if !ctrl && !alt => Ok(self.activate_explorer_selected()?),
             KeyCode::Up => {
                 self.explorer_selected = self.explorer_selected.saturating_sub(1);
-                Ok(Some(Action::Redraw))
+                Ok(Action::Redraw)
             }
             KeyCode::Down => {
-                let len = self.visible_explorer_entries().len();
-                if len > 0 {
-                    self.explorer_selected = self.explorer_selected.saturating_add(1).min(len - 1);
-                }
-                Ok(Some(Action::Redraw))
+                self.explorer_selection_down();
+                Ok(Action::Redraw)
             }
             KeyCode::PageUp => {
                 let page = self.body_rows();
                 self.explorer_selected = self.explorer_selected.saturating_sub(page);
-                Ok(Some(Action::Redraw))
+                Ok(Action::Redraw)
             }
             KeyCode::PageDown => {
                 let len = self.visible_explorer_entries().len();
@@ -260,26 +297,31 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                         .saturating_add(page)
                         .min(len - 1);
                 }
-                Ok(Some(Action::Redraw))
+                Ok(Action::Redraw)
             }
-            KeyCode::Left => match self.selected_explorer_entry() {
-                Some(entry) if entry.is_dir => {
-                    self.explorer_expansion.collapse(&entry.path);
-                    self.clamp_explorer_selected();
-                    Ok(Some(Action::Redraw))
+            KeyCode::Left => {
+                self.explorer_collapse_selected();
+                Ok(Action::Redraw)
+            }
+            KeyCode::Right => {
+                self.explorer_expand_selected();
+                Ok(Action::Redraw)
+            }
+            KeyCode::Char(c) if !ctrl && !alt => {
+                match c {
+                    'k' | 'K' => {
+                        self.explorer_selected = self.explorer_selected.saturating_sub(1);
+                    }
+                    'j' | 'J' => self.explorer_selection_down(),
+                    'h' | 'H' => self.explorer_collapse_selected(),
+                    'l' | 'L' => self.explorer_expand_selected(),
+                    _ => {
+                        self.status = "Explorer focused: printable keys ignored".to_owned();
+                    }
                 }
-                _ => Ok(None),
-            },
-            KeyCode::Right => match self.selected_explorer_entry() {
-                Some(entry) if entry.is_dir => {
-                    self.explorer_expansion.expand(entry.path);
-                    self.clamp_explorer_selected();
-                    Ok(Some(Action::Redraw))
-                }
-                _ => Ok(None),
-            },
-            KeyCode::Enter => Ok(Some(self.activate_explorer_selected()?)),
-            _ => Ok(None),
+                Ok(Action::Redraw)
+            }
+            _ => Ok(Action::None),
         }
     }
 }

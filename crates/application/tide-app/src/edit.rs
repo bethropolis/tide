@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 
 use tide_buffer_api::{SourceRange, TextBuffer};
-use tide_document::{Block, TaskState};
+use tide_document::{Block, BlockKind, InlineKind, TaskState};
 use tide_history::History;
 use tide_hit_test::{CellPosition, position_of_source, source_at};
 use tide_markdown_api::MarkdownParser;
@@ -257,6 +257,145 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             .and_then(|span| span.destination.clone())
     }
 
+    /// Destination of an activatable link span under the cursor: a
+    /// `Link` (not `Image`) inline span in the cursor block whose
+    /// source range contains the cursor and which carries a
+    /// destination. The innermost such span wins, mirroring
+    /// [`Self::link_destination_at_cursor`].
+    pub(crate) fn activatable_link_destination_at_cursor(&self) -> Option<String> {
+        let block = self.command_block_at_cursor()?;
+        block
+            .inlines
+            .iter()
+            .filter(|span| {
+                span.kind == InlineKind::Link
+                    && span.destination.is_some()
+                    && span.source.contains(ByteOffset(self.cursor))
+            })
+            .min_by_key(|span| span.source.len())
+            .and_then(|span| span.destination.clone())
+    }
+
+    /// Activates a link destination (Normal-mode Enter/Space on a
+    /// link span; see the crate README). External (`http://` /
+    /// `https://`) destinations go to the wired opener closure with
+    /// the full destination string; local destinations resolve
+    /// relative to the current file's parent directory and open via
+    /// [`Self::open_file`], after which a `#fragment` jumps to the
+    /// first heading whose slug matches. An empty path part
+    /// (`#heading`, or a bare `#`) targets the current buffer and
+    /// jumps in place without re-opening (preserving unsaved edits
+    /// and history). Failures (unnamed buffer with a path part,
+    /// missing/non-file target, no opener) set an error status and
+    /// leave the buffer untouched.
+    pub(crate) fn activate_link_destination(
+        &mut self,
+        destination: &str,
+    ) -> Result<Action, AppError> {
+        let lowered = destination.to_ascii_lowercase();
+        if lowered.starts_with("http://") || lowered.starts_with("https://") {
+            match self.link_opener.clone() {
+                Some(opener) => {
+                    opener(destination);
+                    self.status = "opening link…".to_owned();
+                }
+                None => {
+                    self.status = "No link opener configured for external link".to_owned();
+                }
+            }
+            return Ok(Action::Redraw);
+        }
+        let (path_part, fragment) = match destination.find('#') {
+            Some(index) => (&destination[..index], Some(&destination[index + 1..])),
+            None => (destination, None),
+        };
+        if path_part.is_empty() {
+            // Current-buffer anchor: jump in place.
+            return self.follow_fragment_in_current_buffer(fragment);
+        }
+        let Some(current_path) = self.path.clone() else {
+            self.status = "Cannot open link from an unnamed buffer".to_owned();
+            return Ok(Action::Redraw);
+        };
+        let parent = current_path
+            .parent()
+            .map(|parent| parent.to_path_buf())
+            .unwrap_or_default();
+        // An absolute path part replaces the parent via `join`, as
+        // desired; a relative one resolves against the parent.
+        let resolved = parent.join(path_part);
+        if !resolved.is_file() {
+            self.status = format!("Link target not found: {}", resolved.display());
+            return Ok(Action::Redraw);
+        }
+        if let Err(error) = self.open_file(resolved) {
+            self.status = format!("Cannot open link target: {error}");
+            return Ok(Action::Redraw);
+        }
+        self.follow_fragment_in_current_buffer(fragment)
+    }
+
+    /// Jumps the cursor to the first heading whose slug matches
+    /// `fragment` (both slugified with [`slugify_heading`]), or sets
+    /// a warning status when none does. An absent/empty fragment is
+    /// a plain success (no jump). The buffer is never edited here.
+    pub(crate) fn follow_fragment_in_current_buffer(
+        &mut self,
+        fragment: Option<&str>,
+    ) -> Result<Action, AppError> {
+        let Some(fragment) = fragment.filter(|fragment| !fragment.is_empty()) else {
+            return Ok(Action::Redraw);
+        };
+        let target_slug = slugify_heading(fragment);
+        let heading_start = self
+            .document
+            .blocks
+            .iter()
+            .find(|block| {
+                matches!(block.kind, BlockKind::Heading { .. })
+                    && slugify_heading(&block.text) == target_slug
+            })
+            .map(|block| block.source.start.get());
+        match heading_start {
+            Some(start) => {
+                self.cursor = start;
+                self.selection_anchor = None;
+                self.refresh()?;
+                self.ensure_cursor_visible();
+                Ok(Action::Redraw)
+            }
+            None => {
+                self.status = format!("Heading not found: #{fragment}");
+                Ok(Action::Redraw)
+            }
+        }
+    }
+
+    /// Normal-mode `y`: copies the selection when there is one;
+    /// with no selection, copies the exact source slice of the
+    /// fenced/indented code block containing the cursor; otherwise
+    /// a status hint and no-op. Copies go to the yank buffer (and
+    /// the clipboard provider when attached), like `Ctrl+C`.
+    pub(crate) fn yank_selection_or_code_block(&mut self) -> Result<Action, AppError> {
+        if self.selection().is_some() {
+            return self.copy_or_cut(false);
+        }
+        let code_range = self.command_block_at_cursor().and_then(|block| {
+            matches!(block.kind, BlockKind::CodeBlock { .. }).then_some(block.source)
+        });
+        let Some(range) = code_range else {
+            self.status = "Nothing selected".to_owned();
+            return Ok(Action::Redraw);
+        };
+        let text = self.buffer.slice(range).unwrap_or_default();
+        self.yank = text.clone();
+        if let Some(clipboard) = self.clipboard.as_mut() {
+            let _ = clipboard.set_text(&text);
+        }
+        self.status = format!("Copied {} bytes", text.len());
+        Ok(Action::Redraw)
+    }
+
     /// Copies the destination of the link/image span under the cursor
     /// (`Alt+Enter`) via the same path as copy/cut: the internal yank
     /// buffer always receives it, and the clipboard provider when
@@ -345,4 +484,43 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         self.status = self.default_status();
         Ok(())
     }
+}
+
+/// Heading slug for fragment matching: trim, lowercase, map each
+/// whitespace character to `-`, keep alphanumeric (Unicode) chars,
+/// `-` and `_`, and drop everything else. Consecutive hyphens are
+/// not collapsed and hyphens produced from internal whitespace are
+/// kept verbatim, so `"Section One"` and `"section-one"` agree, as
+/// do a spaced fragment and the heading it names.
+pub(crate) fn slugify_heading(text: &str) -> String {
+    let lowered = text.trim().to_lowercase();
+    let mut slug = String::with_capacity(lowered.len());
+    for ch in lowered.chars() {
+        if ch.is_whitespace() {
+            slug.push('-');
+        } else if ch.is_alphanumeric() || ch == '-' || ch == '_' {
+            slug.push(ch);
+        }
+    }
+    slug
+}
+
+/// Source byte bounds `(start, end)` of the line containing `cursor`
+/// in `text`, where `end` excludes the line terminator (`\n` and a
+/// preceding `\r`). `cursor` must be a char boundary (the app keeps
+/// it snapped to a grapheme boundary). These are source byte offsets,
+/// for the Normal-mode `a`/`I`/`A`/`o`/`O` commands.
+pub(crate) fn source_line_bounds(text: &str, cursor: usize) -> (usize, usize) {
+    let cursor = cursor.min(text.len());
+    let start = text[..cursor].rfind('\n').map_or(0, |index| index + 1);
+    let (end, terminated) = match text[cursor..].find('\n') {
+        Some(relative) => (cursor + relative, true),
+        None => (text.len(), false),
+    };
+    let end = if terminated && end > start && text.as_bytes()[end - 1] == b'\r' {
+        end - 1
+    } else {
+        end
+    };
+    (start, end)
 }
