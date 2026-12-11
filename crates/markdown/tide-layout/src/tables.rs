@@ -448,9 +448,8 @@ pub(crate) fn table_grid_lines(
                 spans.push(point_span(&bars, "quote_bar", first_start));
             }
             spans.push(point_span("│", "table_border", first_start));
-            for column in 0..column_count {
+            for (column, &w) in widths.iter().enumerate() {
                 spans.push(point_span(" ", "table_border", first_start));
-                let w = widths[column];
                 match row.get(&column) {
                     Some(block) => {
                         let pad_style = pad_style_for(block);
