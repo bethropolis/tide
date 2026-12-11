@@ -102,6 +102,12 @@ pub fn document_fingerprint(document: &Document) -> u64 {
         // same-text block moving in/out of a quote must miss.
         block.quote_level.hash(&mut hasher);
         (block.quote_kind as u8).hash(&mut hasher);
+        // Details identity/role drive layout skipping + summary rendering.
+        block.details_id.hash(&mut hasher);
+        block
+            .details_part
+            .map_or(0u8, |p| p as u8 + 1)
+            .hash(&mut hasher);
         block.inlines.len().hash(&mut hasher);
         for span in &block.inlines {
             (span.kind as u8).hash(&mut hasher);
