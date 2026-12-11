@@ -36,11 +36,13 @@ step() {
 banner() {
   cat <<EOF
 ${CYAN}${BOLD}
-  _____ _        _
- |_   _|_|___ __| |
-   | |/ _/ _ \  _/
-   |_|\__\___/\_|
-${RESET}  ${DIM}Markdown-first terminal workspace — installer${RESET}
+  ████████╗██╗██████╗ ███████╗
+  ╚══██╔══╝██║██╔══██╗██╔════╝
+     ██║   ██║██║  ██║█████╗
+     ██║   ██║██║  ██║██╔══╝
+     ██║   ██║██████╔╝███████╗
+     ╚═╝   ╚═╝╚═════╝ ╚══════╝
+${RESET}  ${DIM}~ ~ ~ markdown-first terminal workspace — installer ~ ~ ~${RESET}
 EOF
 }
 
