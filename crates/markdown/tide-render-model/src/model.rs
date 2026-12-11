@@ -3,7 +3,8 @@
 use tide_types::{Revision, SourceRange};
 use unicode_segmentation::UnicodeSegmentation;
 
-/// A run of graphemes sharing one style.
+/// A run of graphemes sharing one style (and, for links/images, one
+/// destination).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Span {
     /// Display text (tabs already expanded by layout).
@@ -12,7 +13,22 @@ pub struct Span {
     /// See `tide_theme::style_name` for the canonical vocabulary;
     /// this crate stays string-based so it need not depend on the
     /// theme (producers are rewired to the constants in wave 2).
+    ///
+    /// Kept alongside [`Span::styles`] as the strongest (last) style:
+    /// when `styles` is non-empty, `style == styles.last()`. Phase 2
+    /// composition fills `styles` fully; until then layout emits
+    /// `styles == vec![style.clone()]` and readers may keep using
+    /// this single field.
     pub style: String,
+    /// All matching style names for this run, weakest to strongest.
+    /// The renderer folds them in order (Phase 2); for now layout
+    /// sets this to a single entry equal to [`Span::style`].
+    pub styles: Vec<String>,
+    /// Hyperlink/image destination (`InlineSpan.destination` in the
+    /// document model) for link/image graphemes, else `None`. The
+    /// app (not the renderer) owns activation; this carries the URL
+    /// for the Phase 4 OSC 8 pass.
+    pub destination: Option<String>,
     /// Source range for each grapheme of `text`, in order. May be
     /// shorter than the grapheme count (unmapped tail graphemes);
     /// entries beyond the grapheme count are ignored by readers.
@@ -20,28 +36,34 @@ pub struct Span {
 }
 
 impl Span {
-    /// Creates a span with no mapped graphemes.
+    /// Creates a span with per-grapheme source mapping, a single
+    /// style (`styles == [style]`), and no destination.
     #[must_use]
-    pub fn new(text: impl Into<String>, style: impl Into<String>) -> Self {
+    pub fn new(
+        text: impl Into<String>,
+        style: impl Into<String>,
+        grapheme_sources: Vec<SourceRange>,
+    ) -> Self {
+        let style = style.into();
         Self {
             text: text.into(),
-            style: style.into(),
-            grapheme_sources: Vec::new(),
+            styles: vec![style.clone()],
+            style,
+            destination: None,
+            grapheme_sources,
         }
     }
 
     /// Creates a span with per-grapheme source mapping.
+    /// Equivalent to [`Span::new`]; kept for callers that already
+    /// used this name.
     #[must_use]
     pub fn with_sources(
         text: impl Into<String>,
         style: impl Into<String>,
         grapheme_sources: Vec<SourceRange>,
     ) -> Self {
-        Self {
-            text: text.into(),
-            style: style.into(),
-            grapheme_sources,
-        }
+        Self::new(text, style, grapheme_sources)
     }
 
     /// The source range covered by this span, if it has any mapped graphemes.
@@ -142,7 +164,11 @@ mod tests {
 
     #[test]
     fn span_source_and_line_grapheme_pairs() {
-        assert_eq!(Span::new("abc", "text").source(), None);
+        assert_eq!(Span::new("abc", "text", Vec::new()).source(), None);
+        let solo = Span::new("abc", "text", Vec::new());
+        assert_eq!(solo.styles, vec!["text".to_owned()]);
+        assert_eq!(solo.style, "text");
+        assert_eq!(solo.destination, None);
         let span = Span::with_sources(
             "abc",
             "text",

@@ -53,7 +53,7 @@ impl MarkdownParser for PulldownParser {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tide_document::{BlockKind, InlineKind, TableAlign, TableCellInfo, TaskState};
+    use tide_document::{BlockKind, InlineKind, QuoteKind, TableAlign, TableCellInfo, TaskState};
     use tide_markdown_api::{ByteOffset, GraphemeIndex};
     use unicode_segmentation::UnicodeSegmentation;
 
@@ -142,42 +142,58 @@ mod tests {
                 TableCellInfo {
                     header: true,
                     align: TableAlign::Left,
-                    column: 0
+                    column: 0,
+                    table_id: 0,
+                    row: 0
                 },
                 TableCellInfo {
                     header: true,
                     align: TableAlign::Center,
-                    column: 1
+                    column: 1,
+                    table_id: 0,
+                    row: 0
                 },
                 TableCellInfo {
                     header: true,
                     align: TableAlign::Right,
-                    column: 2
+                    column: 2,
+                    table_id: 0,
+                    row: 0
                 },
                 TableCellInfo {
                     header: true,
                     align: TableAlign::None,
-                    column: 3
+                    column: 3,
+                    table_id: 0,
+                    row: 0
                 },
                 TableCellInfo {
                     header: false,
                     align: TableAlign::Left,
-                    column: 0
+                    column: 0,
+                    table_id: 0,
+                    row: 1
                 },
                 TableCellInfo {
                     header: false,
                     align: TableAlign::Center,
-                    column: 1
+                    column: 1,
+                    table_id: 0,
+                    row: 1
                 },
                 TableCellInfo {
                     header: false,
                     align: TableAlign::Right,
-                    column: 2
+                    column: 2,
+                    table_id: 0,
+                    row: 1
                 },
                 TableCellInfo {
                     header: false,
                     align: TableAlign::None,
-                    column: 3
+                    column: 3,
+                    table_id: 0,
+                    row: 1
                 },
             ]
         );
@@ -324,11 +340,120 @@ mod tests {
             .blocks
             .iter()
             .filter_map(|b| match &b.kind {
-                BlockKind::BlockQuote { level } => Some((*level, b.text.as_str())),
+                BlockKind::BlockQuote { level, kind } => Some((*level, *kind, b.text.as_str())),
                 _ => None,
             })
             .collect();
-        assert_eq!(quotes, [(1, "shallow"), (2, "deep")]);
+        assert_eq!(
+            quotes,
+            [
+                (1, QuoteKind::Plain, "shallow"),
+                (2, QuoteKind::Plain, "deep")
+            ]
+        );
+    }
+
+    #[test]
+    fn gfm_alert_blockquote_kind_and_marker_suppression() {
+        // `[!NOTE]` (and the other GFM kinds) must land in
+        // `QuoteKind`, and the marker line itself must not appear
+        // in the block's plain text: pulldown-cmark 0.13.6 consumes
+        // it in firstpass (`scan_blockquote_tag`), and the
+        // adapter's defensive strip in `emit` covers any path
+        // where it surfaced as text. Grapheme sources stay a valid
+        // monotonic subset pointing past the marker.
+        for (marker, want_kind) in [
+            ("NOTE", QuoteKind::Note),
+            ("TIP", QuoteKind::Tip),
+            ("IMPORTANT", QuoteKind::Important),
+            ("WARNING", QuoteKind::Warning),
+            ("CAUTION", QuoteKind::Caution),
+        ] {
+            let source = format!("> [!{marker}]\n> Heads up\n");
+            let doc = parse(&source);
+            assert_eq!(doc.blocks.len(), 1, "{marker}: {:?}", doc.blocks);
+            let block = &doc.blocks[0];
+            assert_eq!(
+                block.kind,
+                BlockKind::BlockQuote {
+                    level: 1,
+                    kind: want_kind
+                },
+                "{marker}: {:?}",
+                doc.blocks
+            );
+            assert_eq!(block.text, "Heads up", "{marker}: {:?}", doc.blocks);
+            assert!(
+                !block.text.contains("[!"),
+                "{marker} marker must be suppressed: {:?}",
+                block.text
+            );
+            assert_eq!(
+                block.grapheme_sources.len(),
+                block.text.graphemes(true).count(),
+                "{marker}: grapheme-source invariant"
+            );
+            assert!(
+                block
+                    .grapheme_sources
+                    .windows(2)
+                    .all(|w| w[0].start <= w[1].start),
+                "{marker}: sources must stay monotonic: {:?}",
+                block.grapheme_sources
+            );
+            let first = block.grapheme_sources.first().expect("first grapheme");
+            assert_eq!(
+                &source[first.to_std_range()],
+                "H",
+                "{marker}: first grapheme source points at the content, \
+                 past the marker line"
+            );
+            assert!(
+                first.start > ByteOffset(source.find(']').expect("marker end")),
+                "{marker}: first source must lie after the marker"
+            );
+            block.validate().expect("alert block is coherent");
+        }
+
+        // A plain blockquote is unaffected by the strip.
+        let plain = parse("> just a quote\n");
+        assert_eq!(
+            plain.blocks[0].kind,
+            BlockKind::BlockQuote {
+                level: 1,
+                kind: QuoteKind::Plain
+            }
+        );
+        assert_eq!(plain.blocks[0].text, "just a quote");
+    }
+
+    #[test]
+    fn table_id_and_row_are_parse_local_ordinals() {
+        // Two tables (the second immediately following a paragraph):
+        // ids increment per table within one parse, rows are 0 for
+        // the header then increment per body row.
+        let doc = parse("| A |\n|---|\n| 1 |\n| 2 |\n\ntext\n\n| B |\n|---|\n| 3 |\n");
+        let cells: Vec<TableCellInfo> = doc
+            .blocks
+            .iter()
+            .filter(|b| b.kind == BlockKind::TableCell)
+            .map(|b| b.table_cell.expect("cell info"))
+            .collect();
+        let identity: Vec<(u32, u32, bool)> = cells
+            .iter()
+            .map(|info| (info.table_id, info.row, info.header))
+            .collect();
+        assert_eq!(
+            identity,
+            [
+                (0, 0, true),
+                (0, 1, false),
+                (0, 2, false),
+                (1, 0, true),
+                (1, 1, false),
+            ],
+            "cells: {cells:?}"
+        );
     }
 
     #[test]

@@ -28,6 +28,10 @@ pub(crate) struct StyledGrapheme {
     pub(crate) text: String,
     pub(crate) style: String,
     pub(crate) source: SourceRange,
+    /// Link/image destination for this grapheme, if any. Runs break
+    /// at destination changes even within one style (see
+    /// [`spans_from_styled`]).
+    pub(crate) destination: Option<String>,
 }
 
 /// Style of the highlighted span covering byte offset `offset` in
@@ -41,36 +45,57 @@ pub(crate) fn syntax_style_at(spans: &[HighlightedSpan], offset: ByteOffset) -> 
         .map(|span| span.style.as_str())
 }
 
-/// Groups styled graphemes into spans of consecutive equal style,
-/// expanding tabs to `tab_width` spaces (each expansion keeps the
-/// tab's style and source). An empty line yields a single empty span
-/// in `empty_style`, matching the previous single-span behaviour.
+/// Groups styled graphemes into spans of consecutive equal style
+/// and equal destination, expanding tabs to `tab_width` spaces
+/// (each expansion keeps the tab's style, destination, and source).
+/// An empty line yields a single empty span in `empty_style`,
+/// matching the previous single-span behaviour. Each span's
+/// `styles` holds the single style for now (Phase 2 composition
+/// fills it fully) and `style` is that entry.
 pub(crate) fn spans_from_styled(
     graphemes: Vec<StyledGrapheme>,
     tab_width: usize,
     empty_style: &str,
 ) -> Vec<Span> {
     let mut spans: Vec<Span> = Vec::new();
-    let push_grapheme = |spans: &mut Vec<Span>, text: &str, style: &str, source: SourceRange| {
+    let push_grapheme = |spans: &mut Vec<Span>,
+                         text: &str,
+                         style: &str,
+                         destination: &Option<String>,
+                         source: SourceRange| {
         match spans.last_mut() {
-            Some(last) if last.style == style => {
+            Some(last)
+                if last.style == style && last.destination.as_ref() == destination.as_ref() =>
+            {
                 last.text.push_str(text);
                 last.grapheme_sources.push(source);
             }
-            _ => spans.push(Span {
-                text: text.to_owned(),
-                style: style.to_owned(),
-                grapheme_sources: vec![source],
-            }),
+            _ => {
+                let mut span = Span::new(text.to_owned(), style.to_owned(), vec![source]);
+                span.destination = destination.clone();
+                spans.push(span);
+            }
         }
     };
     for entry in graphemes {
         if entry.text == "\t" {
             for _ in 0..tab_width.max(1) {
-                push_grapheme(&mut spans, " ", &entry.style, entry.source);
+                push_grapheme(
+                    &mut spans,
+                    " ",
+                    &entry.style,
+                    &entry.destination,
+                    entry.source,
+                );
             }
         } else {
-            push_grapheme(&mut spans, &entry.text, &entry.style, entry.source);
+            push_grapheme(
+                &mut spans,
+                &entry.text,
+                &entry.style,
+                &entry.destination,
+                entry.source,
+            );
         }
     }
     if spans.is_empty() {
@@ -109,11 +134,7 @@ pub(crate) fn expand_tabs(
 }
 
 pub(crate) fn make_span(text: String, style: &str, grapheme_sources: Vec<SourceRange>) -> Span {
-    Span {
-        text,
-        style: style.to_owned(),
-        grapheme_sources,
-    }
+    Span::new(text, style.to_owned(), grapheme_sources)
 }
 
 pub(crate) fn point_span(text: &str, style: &str, at: ByteOffset) -> Span {

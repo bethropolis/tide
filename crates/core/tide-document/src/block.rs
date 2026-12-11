@@ -3,6 +3,19 @@
 use tide_text::{grapheme_count, grapheme_to_byte};
 use tide_types::{ByteOffset, GraphemeIndex, SourceRange};
 
+/// Kind of a blockquote, from a GFM alert marker (`[!NOTE]` and friends)
+/// when the parser provides one; [`QuoteKind::Plain`] otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QuoteKind {
+    #[default]
+    Plain,
+    Note,
+    Tip,
+    Important,
+    Warning,
+    Caution,
+}
+
 /// The structural kind of a leaf block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BlockKind {
@@ -11,7 +24,7 @@ pub enum BlockKind {
     /// A paragraph of prose.
     Paragraph,
     /// A blockquote's inner paragraph (rendered with a `>` gutter); level >= 1.
-    BlockQuote { level: u8 },
+    BlockQuote { level: u8, kind: QuoteKind },
     /// A list item; `prefix` is the rendered marker (`- `, `1. `, ...).
     ListItem { prefix: String },
     /// A fenced or indented code block.
@@ -35,8 +48,9 @@ impl BlockKind {
             BlockKind::Heading { level } => BlockKind::Heading {
                 level: level.clamp(1, 6),
             },
-            BlockKind::BlockQuote { level } => BlockKind::BlockQuote {
+            BlockKind::BlockQuote { level, kind } => BlockKind::BlockQuote {
                 level: level.max(1),
+                kind,
             },
             other => other,
         }
@@ -86,6 +100,14 @@ pub struct TableCellInfo {
     pub header: bool,
     pub align: TableAlign,
     pub column: usize,
+    /// Ordinal of the table within one parse (0 for the first table,
+    /// incrementing per table). Parse-local and non-persistent: it
+    /// exists only so layout/query grouping can tell tables apart,
+    /// not as a stable identity across edits or saves.
+    pub table_id: u32,
+    /// Row within the table: `0` is the header row, then body rows in
+    /// document order (`1`, `2`, ...). Parse-local, like `table_id`.
+    pub row: u32,
 }
 
 /// A styled run inside a block.
@@ -188,7 +210,7 @@ impl Block {
             BlockKind::Heading { level } if !(1..=6).contains(level) => {
                 return Err(BlockInvariantError::HeadingLevel { level: *level });
             }
-            BlockKind::BlockQuote { level } if *level == 0 => {
+            BlockKind::BlockQuote { level, .. } if *level == 0 => {
                 return Err(BlockInvariantError::BlockQuoteLevel { level: *level });
             }
             _ => {}
@@ -364,12 +386,15 @@ mod tests {
         assert_eq!(block.table_cell, None);
         assert_eq!(block.footnote_label, None);
         assert_eq!(TableAlign::default(), TableAlign::None);
+        assert_eq!(QuoteKind::default(), QuoteKind::Plain);
         let info = TableCellInfo {
             header: true,
             align: TableAlign::Center,
             column: 2,
+            table_id: 3,
+            row: 4,
         };
-        assert!(info.header && info.column == 2);
+        assert!(info.header && info.column == 2 && info.table_id == 3 && info.row == 4);
     }
     #[test]
     fn empty_block_grapheme_helpers_rest_at_source_end() {
@@ -406,10 +431,19 @@ mod tests {
         );
         assert_eq!(h0.kind, BlockKind::Heading { level: 1 });
         let q = Block::new(
-            BlockKind::BlockQuote { level: 0 },
+            BlockKind::BlockQuote {
+                level: 0,
+                kind: QuoteKind::Plain,
+            },
             SourceRange::point(ByteOffset(0)),
         );
-        assert_eq!(q.kind, BlockKind::BlockQuote { level: 1 });
+        assert_eq!(
+            q.kind,
+            BlockKind::BlockQuote {
+                level: 1,
+                kind: QuoteKind::Plain
+            }
+        );
 
         let mut p = Block::new(BlockKind::Paragraph, SourceRange::point(ByteOffset(0)));
         assert!(!p.set_task(Some(TaskState::Checked)));
@@ -418,7 +452,9 @@ mod tests {
         assert!(!p.set_table_cell(Some(TableCellInfo {
             header: false,
             align: TableAlign::None,
-            column: 0
+            column: 0,
+            table_id: 0,
+            row: 0
         })));
         assert!(!p.set_footnote_label(Some("n".to_owned())));
         assert!(p.validate().is_ok());

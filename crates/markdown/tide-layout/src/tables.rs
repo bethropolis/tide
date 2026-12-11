@@ -37,35 +37,40 @@ fn rendered_text_width(block: &Block) -> usize {
 /// Per-block table column widths, parallel to `document.blocks` (`None`
 /// for non-cells).
 ///
-/// Consecutive table-cell blocks form one group; within a group each
-/// column's width is the maximum rendered display width over its cells.
-/// The existing block-per-cell line model is kept: each cell still gets
-/// its own visual line(s), padded to its column width in
-/// [`rendered_lines`].
+/// Cells group by `table_id` from [`TableCellInfo`] (identity, not
+/// adjacency, so adjacent tables never merge); the `row` field
+/// distinguishes rows within a table but a column's width is still
+/// the maximum rendered display width over every row of its table,
+/// exactly as the old consecutive-segment grouping computed it for
+/// parser-built documents. Cells without [`TableCellInfo`] fall
+/// back to table `0`, column `0`, as before. The existing
+/// block-per-cell line model is kept: each cell still gets its own
+/// visual line(s), padded to its column width in [`rendered_lines`].
+///
+/// [`TableCellInfo`]: tide_document::TableCellInfo
 pub(crate) fn table_column_widths(document: &Document) -> Vec<Option<usize>> {
     let mut widths: Vec<Option<usize>> = vec![None; document.blocks.len()];
-    let mut index = 0usize;
-    while index < document.blocks.len() {
-        if !is_table_cell(&document.blocks[index]) {
-            index += 1;
+    // (table_id, column) -> widest rendered cell in that column.
+    let mut by_table_column: std::collections::BTreeMap<(u32, usize), usize> =
+        std::collections::BTreeMap::new();
+    for block in &document.blocks {
+        if !is_table_cell(block) {
             continue;
         }
-        let start = index;
-        while index < document.blocks.len() && is_table_cell(&document.blocks[index]) {
-            index += 1;
+        let (table_id, column) = block
+            .table_cell
+            .map_or((0, 0), |info| (info.table_id, info.column));
+        let entry = by_table_column.entry((table_id, column)).or_insert(0);
+        *entry = (*entry).max(rendered_text_width(block));
+    }
+    for (i, block) in document.blocks.iter().enumerate() {
+        if !is_table_cell(block) {
+            continue;
         }
-        // Group is blocks[start..index].
-        let mut by_column: std::collections::BTreeMap<usize, usize> =
-            std::collections::BTreeMap::new();
-        for block in &document.blocks[start..index] {
-            let column = block.table_cell.map_or(0, |info| info.column);
-            let entry = by_column.entry(column).or_insert(0);
-            *entry = (*entry).max(rendered_text_width(block));
-        }
-        for (i, block) in document.blocks[start..index].iter().enumerate() {
-            let column = block.table_cell.map_or(0, |info| info.column);
-            widths[start + i] = by_column.get(&column).copied();
-        }
+        let (table_id, column) = block
+            .table_cell
+            .map_or((0, 0), |info| (info.table_id, info.column));
+        widths[i] = by_table_column.get(&(table_id, column)).copied();
     }
     widths
 }

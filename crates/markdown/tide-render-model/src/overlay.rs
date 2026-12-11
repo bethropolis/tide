@@ -41,14 +41,56 @@ impl PaletteData {
     }
 }
 
+/// One structured sidebar (explorer) row.
+///
+/// `segments` are `(text, style_name)` runs in left-to-right order;
+/// directory/active/modified styling comes from theme tokens
+/// (Phase 5), and hover/selected remain view-layer overlays applied
+/// by the renderer — they are not fields here.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SidebarRow {
+    /// `(text, style_name)` segments making up the row.
+    pub segments: Vec<(String, String)>,
+    /// Whether this row is a directory.
+    pub is_dir: bool,
+    /// Whether this row is the active (open) file.
+    pub is_active: bool,
+    /// Whether this row's file has unsaved modifications.
+    pub is_modified: bool,
+}
+
+impl SidebarRow {
+    /// Concatenated segment texts: the row's plain display text,
+    /// identical to the pre-structuring `String` rows.
+    #[must_use]
+    pub fn text(&self) -> String {
+        self.segments
+            .iter()
+            .map(|(text, _)| text.as_str())
+            .collect()
+    }
+
+    /// A plain row carrying `text` as a single `"text"` segment,
+    /// with all flags clear.
+    #[must_use]
+    pub fn plain(text: impl Into<String>) -> Self {
+        Self {
+            segments: vec![(text.into(), "text".to_owned())],
+            is_dir: false,
+            is_active: false,
+            is_modified: false,
+        }
+    }
+}
+
 /// Transient UI overlays drawn on top of (or beside) the document body.
 ///
 /// An empty `sidebar` means no sidebar is shown. `palette` is `Some`
 /// while the fuzzy file palette is open.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct OverlayData {
-    /// Sidebar lines (already indented/formatted by the application).
-    pub sidebar: Vec<String>,
+    /// Sidebar rows (already indented/formatted by the application).
+    pub sidebar: Vec<SidebarRow>,
     /// Index of the selected sidebar row.
     pub sidebar_selected: usize,
     /// Fuzzy palette, when open.
@@ -249,6 +291,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn sidebar_row_text_joins_segments_and_plain_is_unflagged() {
+        let plain = SidebarRow::plain("src/");
+        assert_eq!(plain.text(), "src/");
+        assert_eq!(plain.segments, vec![("src/".to_owned(), "text".to_owned())]);
+        assert!(!plain.is_dir && !plain.is_active && !plain.is_modified);
+
+        let row = SidebarRow {
+            segments: vec![
+                ("  ".to_owned(), "text".to_owned()),
+                ("note.md".to_owned(), "explorer_file".to_owned()),
+            ],
+            is_dir: false,
+            is_active: true,
+            is_modified: true,
+        };
+        assert_eq!(row.text(), "  note.md");
+        assert!(row.is_active && row.is_modified && !row.is_dir);
+        assert_eq!(SidebarRow::default().text(), "");
     }
 
     #[test]

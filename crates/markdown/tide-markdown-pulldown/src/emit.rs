@@ -3,10 +3,55 @@
 
 use std::ops::Range;
 
-use tide_document::{Block, BlockKind};
+use tide_document::{Block, BlockKind, QuoteKind};
 use tide_markdown_api::{ByteOffset, Document, SourceRange};
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::frame::Frame;
+
+/// Canonical `[!KIND]` marker text for an alert kind, if any.
+fn alert_marker(kind: QuoteKind) -> Option<&'static str> {
+    match kind {
+        QuoteKind::Plain => None,
+        QuoteKind::Note => Some("[!NOTE]"),
+        QuoteKind::Tip => Some("[!TIP]"),
+        QuoteKind::Important => Some("[!IMPORTANT]"),
+        QuoteKind::Warning => Some("[!WARNING]"),
+        QuoteKind::Caution => Some("[!CAUTION]"),
+    }
+}
+
+/// Strips a leading `[!KIND]` marker line from a blockquote leaf's
+/// plain text and grapheme sources, if the parser surfaced it.
+///
+/// pulldown-cmark 0.13.6 consumes the marker line itself
+/// (`scan_blockquote_tag` eats `[!NOTE]` plus the blank-line EOL in
+/// firstpass), so no text event for it normally reaches the
+/// adapter and this is a no-op guard. If a marker ever does appear
+/// as leading text, remove it (and following space/newline
+/// separator graphemes) from both `text` and `grapheme_sources`;
+/// the remaining sources stay a valid monotonic subset, and the
+/// count invariant (`len == grapheme_count(text)`) is preserved
+/// whenever it held before.
+fn strip_alert_marker(text: &mut String, grapheme_sources: &mut Vec<SourceRange>, kind: QuoteKind) {
+    let Some(marker) = alert_marker(kind) else {
+        return;
+    };
+    let Some(prefix) = text.get(..marker.len()) else {
+        return;
+    };
+    if !prefix.eq_ignore_ascii_case(marker) {
+        return;
+    }
+    let graphemes: Vec<&str> = text.graphemes(true).collect();
+    let mut remove = marker.graphemes(true).count();
+    while remove < graphemes.len() && matches!(graphemes[remove], " " | "\n" | "\r\n" | "\r") {
+        remove += 1;
+    }
+    let byte_remove: usize = graphemes[..remove].iter().map(|g| g.len()).sum();
+    text.drain(..byte_remove);
+    grapheme_sources.drain(..remove.min(grapheme_sources.len()));
+}
 
 /// Builds the leaf [`Block`] for a finished frame ending at `end_byte`.
 ///
@@ -17,9 +62,13 @@ use crate::frame::Frame;
 /// item's defensive depth 0 to the 1-based minimum), so an emitted
 /// block always satisfies [`Block::validate`] metadata invariants.
 /// `text`/`grapheme_sources`/`inlines` have no setters and are assigned
-/// directly.
+/// directly (after the alert-marker strip above).
 pub(crate) fn block_from_frame(frame: Frame, end_byte: ByteOffset) -> Option<Block> {
     let kind = frame.leaf_kind?;
+    let quote_kind = match &kind {
+        BlockKind::BlockQuote { kind, .. } => *kind,
+        _ => QuoteKind::Plain,
+    };
     let mut block = Block::new(
         kind,
         SourceRange {
@@ -27,8 +76,11 @@ pub(crate) fn block_from_frame(frame: Frame, end_byte: ByteOffset) -> Option<Blo
             end: end_byte,
         },
     );
-    block.text = frame.text;
-    block.grapheme_sources = frame.grapheme_sources;
+    let mut text = frame.text;
+    let mut grapheme_sources = frame.grapheme_sources;
+    strip_alert_marker(&mut text, &mut grapheme_sources, quote_kind);
+    block.text = text;
+    block.grapheme_sources = grapheme_sources;
     block.inlines = frame.inlines;
     let _ = block.set_list_depth(frame.list_depth);
     let _ = block.set_task(frame.task);

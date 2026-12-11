@@ -16,7 +16,8 @@ pub use query::{
     blocks_in_range, heading_level, inlines_of_kind, links_in_block, table_rows, tasks,
 };
 pub use tide_document::{
-    Block, BlockKind, Document, InlineKind, InlineSpan, TableAlign, TableCellInfo, TaskState,
+    Block, BlockKind, Document, InlineKind, InlineSpan, QuoteKind, TableAlign, TableCellInfo,
+    TaskState,
 };
 pub use tide_types::{ByteOffset, GraphemeIndex, Revision, SourceRange};
 
@@ -168,17 +169,24 @@ mod tests {
         assert!(task_b.set_list_depth(1));
         doc.blocks.push(task_b);
         doc.blocks.push(block(BlockKind::Paragraph, 6, 9));
-        for (header, align, column) in [
-            (true, TableAlign::Left, 0),
-            (true, TableAlign::Right, 1),
-            (false, TableAlign::Left, 0),
-            (false, TableAlign::Right, 1),
+        for (header, align, column, table_id, row) in [
+            (true, TableAlign::Left, 0, 0, 0),
+            (true, TableAlign::Right, 1, 0, 0),
+            (false, TableAlign::Left, 0, 0, 1),
+            (false, TableAlign::Right, 1, 0, 1),
+            // A second table immediately after the first (no
+            // intervening block): grouping by (table_id, row) must
+            // keep its header row separate from table 0's last row.
+            (true, TableAlign::Left, 0, 1, 0),
+            (true, TableAlign::Right, 1, 1, 0),
         ] {
             let mut cell = block(BlockKind::TableCell, 10, 12);
             assert!(cell.set_table_cell(Some(TableCellInfo {
                 header,
                 align,
                 column,
+                table_id,
+                row,
             })));
             doc.blocks.push(cell);
         }
@@ -190,16 +198,22 @@ mod tests {
         assert_eq!(found[0].0.list_depth, 1);
 
         let rows = table_rows(&doc);
-        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].len(), 2);
         assert_eq!(rows[1].len(), 2);
+        assert_eq!(rows[2].len(), 2);
         assert!(
             rows[0][0]
                 .table_cell
-                .is_some_and(|c| c.header && c.column == 0)
+                .is_some_and(|c| c.header && c.column == 0 && c.table_id == 0 && c.row == 0)
         );
         assert_eq!(rows[0][1].table_cell.unwrap().align, TableAlign::Right);
         assert!(!rows[1][0].table_cell.unwrap().header);
+        assert!(
+            rows[2][0]
+                .table_cell
+                .is_some_and(|c| c.header && c.table_id == 1 && c.row == 0)
+        );
     }
 
     /// Deterministic stub parser: its document is the source verbatim
@@ -393,7 +407,14 @@ mod tests {
             Some(6)
         );
         assert_eq!(
-            heading_level(&block(BlockKind::BlockQuote { level: 1 }, 0, 5)),
+            heading_level(&block(
+                BlockKind::BlockQuote {
+                    level: 1,
+                    kind: QuoteKind::Plain
+                },
+                0,
+                5
+            )),
             None,
             "a blockquote carrying a heading-like level is not a heading"
         );

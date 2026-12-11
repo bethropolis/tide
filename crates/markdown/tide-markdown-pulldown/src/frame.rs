@@ -1,7 +1,7 @@
 //! Open-tag stack frames: leaf blocks under construction, structural
 //! context frames, and the inline spans open inside a leaf.
 
-use tide_document::{BlockKind, InlineKind, InlineSpan, TableCellInfo, TaskState};
+use tide_document::{BlockKind, InlineKind, InlineSpan, QuoteKind, TableCellInfo, TaskState};
 use tide_markdown_api::{ByteOffset, SourceRange};
 
 /// One open inline span on a leaf frame's inline stack.
@@ -24,6 +24,9 @@ pub(crate) struct Frame {
     pub(crate) start: ByteOffset,
     /// Whether this frame is a blockquote ancestor (for `>` gutter).
     pub(crate) in_blockquote: bool,
+    /// GFM alert kind for blockquote frames (`[!NOTE]` etc.);
+    /// `Plain` for every other frame.
+    pub(crate) quote_kind: QuoteKind,
     pub(crate) text: String,
     pub(crate) grapheme_sources: Vec<SourceRange>,
     pub(crate) inlines: Vec<InlineSpan>,
@@ -45,6 +48,7 @@ impl Frame {
             leaf_kind,
             start,
             in_blockquote: false,
+            quote_kind: QuoteKind::Plain,
             text: String::new(),
             grapheme_sources: Vec::new(),
             inlines: Vec::new(),
@@ -67,9 +71,10 @@ impl Frame {
     }
 
     /// A blockquote context frame.
-    pub(crate) fn blockquote(start: ByteOffset) -> Self {
+    pub(crate) fn blockquote(start: ByteOffset, kind: QuoteKind) -> Self {
         Self {
             in_blockquote: true,
+            quote_kind: kind,
             ..Self::new(None, start)
         }
     }

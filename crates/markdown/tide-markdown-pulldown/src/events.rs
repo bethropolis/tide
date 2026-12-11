@@ -2,8 +2,10 @@
 //! `Start`/`End`/text events into the frame stack, list/table contexts,
 //! and finished blocks.
 
-use pulldown_cmark::{Alignment, CodeBlockKind, Event, Parser, Tag, TagEnd};
-use tide_document::{BlockKind, InlineKind, InlineSpan, TableAlign, TableCellInfo, TaskState};
+use pulldown_cmark::{Alignment, BlockQuoteKind, CodeBlockKind, Event, Parser, Tag, TagEnd};
+use tide_document::{
+    BlockKind, InlineKind, InlineSpan, QuoteKind, TableAlign, TableCellInfo, TaskState,
+};
 use tide_markdown_api::{ByteOffset, Document, Revision, SourceRange};
 
 use crate::emit;
@@ -12,10 +14,27 @@ use crate::inline;
 
 /// Open table context: column alignments from `Tag::Table`, plus the
 /// running column index and whether the head row is currently open.
+/// `table_id` is this table's ordinal within the parse; `row` is 0
+/// for the header row and increments per body `Tag::TableRow`.
 struct TableCtx {
     alignments: Vec<TableAlign>,
     in_head: bool,
     column: usize,
+    table_id: u32,
+    row: u32,
+}
+
+/// Maps pulldown's GFM alert kind onto Tide's [`QuoteKind`]
+/// (`None` — no `[!KIND]` marker, or GFM off — is `Plain`).
+fn to_quote_kind(kind: Option<BlockQuoteKind>) -> QuoteKind {
+    match kind {
+        Some(BlockQuoteKind::Note) => QuoteKind::Note,
+        Some(BlockQuoteKind::Tip) => QuoteKind::Tip,
+        Some(BlockQuoteKind::Important) => QuoteKind::Important,
+        Some(BlockQuoteKind::Warning) => QuoteKind::Warning,
+        Some(BlockQuoteKind::Caution) => QuoteKind::Caution,
+        None => QuoteKind::Plain,
+    }
 }
 
 fn to_table_align(align: Alignment) -> TableAlign {
@@ -40,6 +59,8 @@ pub(crate) fn run(source: &str, revision: Revision, options: pulldown_cmark::Opt
     let mut stack: Vec<Frame> = Vec::new();
     let mut lists: Vec<ListCtx> = Vec::new();
     let mut tables: Vec<TableCtx> = Vec::new();
+    // Next table ordinal for this parse (see `TableCtx::table_id`).
+    let mut next_table_id: u32 = 0;
 
     for (event, range) in parser.into_offset_iter() {
         match event {
@@ -60,8 +81,15 @@ pub(crate) fn run(source: &str, revision: Revision, options: pulldown_cmark::Opt
                             let level =
                                 u8::try_from(stack.iter().filter(|f| f.in_blockquote).count())
                                     .unwrap_or(u8::MAX);
+                            // The innermost enclosing blockquote's
+                            // kind applies to this leaf.
+                            let kind = stack
+                                .iter()
+                                .rev()
+                                .find(|f| f.in_blockquote)
+                                .map_or(QuoteKind::Plain, |f| f.quote_kind);
                             stack.push(Frame::leaf(
-                                BlockKind::BlockQuote { level },
+                                BlockKind::BlockQuote { level, kind },
                                 ByteOffset(range.start),
                             ));
                         } else if enclosing_container(&stack) {
@@ -137,10 +165,14 @@ pub(crate) fn run(source: &str, revision: Revision, options: pulldown_cmark::Opt
                     Tag::Table(alignments) => {
                         // pulldown 0.13: `Tag::Table(Vec<Alignment>)`
                         // carries one alignment per column, in order.
+                        let table_id = next_table_id;
+                        next_table_id = next_table_id.saturating_add(1);
                         tables.push(TableCtx {
                             alignments: alignments.into_iter().map(to_table_align).collect(),
                             in_head: false,
                             column: 0,
+                            table_id,
+                            row: 0,
                         });
                         stack.push(Frame::structural(ByteOffset(range.start)));
                     }
@@ -153,12 +185,14 @@ pub(crate) fn run(source: &str, revision: Revision, options: pulldown_cmark::Opt
                         if let Some(ctx) = tables.last_mut() {
                             ctx.in_head = true;
                             ctx.column = 0;
+                            ctx.row = 0;
                         }
                         stack.push(Frame::structural(ByteOffset(range.start)));
                     }
                     Tag::TableRow => {
                         if let Some(ctx) = tables.last_mut() {
                             ctx.column = 0;
+                            ctx.row = ctx.row.saturating_add(1);
                         }
                         stack.push(Frame::structural(ByteOffset(range.start)));
                     }
@@ -171,15 +205,20 @@ pub(crate) fn run(source: &str, revision: Revision, options: pulldown_cmark::Opt
                                 header: ctx.in_head,
                                 align: ctx.alignments.get(column).copied().unwrap_or_default(),
                                 column,
+                                table_id: ctx.table_id,
+                                row: ctx.row,
                             });
                         } else {
                             // Cell outside any `Tag::Table` (should not
                             // happen): still a table cell, at column 0
-                            // with no declared alignment.
+                            // with no declared alignment and the
+                            // defensive (0, 0) identity.
                             frame.table_cell = Some(TableCellInfo {
                                 header: false,
                                 align: TableAlign::None,
                                 column: 0,
+                                table_id: 0,
+                                row: 0,
                             });
                         }
                         stack.push(frame);
@@ -187,7 +226,10 @@ pub(crate) fn run(source: &str, revision: Revision, options: pulldown_cmark::Opt
                     Tag::HtmlBlock => {
                         stack.push(Frame::leaf(BlockKind::HtmlBlock, ByteOffset(range.start)));
                     }
-                    Tag::BlockQuote(_) => stack.push(Frame::blockquote(ByteOffset(range.start))),
+                    Tag::BlockQuote(kind) => stack.push(Frame::blockquote(
+                        ByteOffset(range.start),
+                        to_quote_kind(kind),
+                    )),
                     Tag::List(start) => {
                         lists.push(ListCtx {
                             ordered: start.is_some(),

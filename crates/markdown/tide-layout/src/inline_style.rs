@@ -32,6 +32,25 @@ fn is_task_marker_grapheme(
                 && (block.text.starts_with("[x] ") || block.text.starts_with("[ ] "))))
 }
 
+/// Link/image destination for one grapheme of a rendered block: the
+/// destination of the first destined Link/Image inline span whose
+/// source contains the grapheme's source, else `None`. Mirrors the
+/// containment test in [`grapheme_render_style`] (footnote
+/// references carry no destination, so they never contribute one).
+pub(crate) fn grapheme_destination(block: &Block, source: Option<SourceRange>) -> Option<String> {
+    let source = source?;
+    block
+        .inlines
+        .iter()
+        .find(|span| {
+            matches!(span.kind, InlineKind::Link | InlineKind::Image)
+                && span.destination.is_some()
+                && span.source.start <= source.start
+                && source.end <= span.source.end
+        })
+        .and_then(|span| span.destination.clone())
+}
+
 /// Render style for one grapheme of a rendered block: task markers,
 /// footnote references and destined links/images override the block's
 /// body style; header table cells use `"table_header"`.

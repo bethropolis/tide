@@ -116,6 +116,7 @@ pub(crate) fn revealed_code_lines(
                 text: grapheme.to_owned(),
                 style: style.to_owned(),
                 source: source_range,
+                destination: None,
             });
             cursor = end;
         }
@@ -166,6 +167,7 @@ pub(crate) fn code_lines(
                 .get(i)
                 .copied()
                 .unwrap_or(SourceRange::point(ByteOffset::ZERO)),
+            destination: None,
         });
     }
     if !current.is_empty() || lines.is_empty() {
