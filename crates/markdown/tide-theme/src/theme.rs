@@ -47,7 +47,7 @@ fn build(name: &str, p: &Palette) -> Theme {
     let bold = Attributes::BOLD;
     let italic = Attributes::ITALIC;
     let dim = Attributes::DIM;
-    let entries: [(&str, Style); 65] = [
+    let entries: [(&str, Style); 66] = [
         (n::TEXT, fg(p.text)),
         (n::HEADING1, fga(p.blue, bold)),
         (n::HEADING2, fga(p.blue, bold)),
@@ -103,6 +103,7 @@ fn build(name: &str, p: &Palette) -> Theme {
         (n::DETAILS_SUMMARY, fga(p.text, bold)),
         (n::DETAILS_BORDER, fg(p.muted)),
         (n::KBD, fga(p.blue, bold).with_background(p.code_bg)),
+        (n::UNDERLINE, fga(p.text, Attributes::UNDERLINED)),
         (n::PANE_BORDER, fg(p.muted)),
         (n::PANE_BORDER_ACTIVE, fga(p.blue, bold)),
         (n::MODE_NORMAL, fga(p.blue, bold)),
@@ -347,8 +348,9 @@ mod tests {
         let light = Theme::light();
         assert_eq!(dark.style_names(), light.style_names());
         // Set equality against the full expected vocabulary:
-        // 20 original UI tokens + 38 guide §5.1 tokens + 11 syntax
-        // tokens = 69 names in each built-in.
+        // 20 original UI tokens + 39 guide §5.1 tokens (the Phase 3
+        // `UNDERLINE` token joins the earlier 38) + 11 syntax
+        // tokens = 70 names in each built-in.
         let mut expected: Vec<&str> = vec![
             sn::TEXT,
             sn::HEADING1,
@@ -388,6 +390,7 @@ mod tests {
             sn::DETAILS_SUMMARY,
             sn::DETAILS_BORDER,
             sn::KBD,
+            sn::UNDERLINE,
             sn::PANE_BORDER,
             sn::PANE_BORDER_ACTIVE,
             sn::MODE_NORMAL,
@@ -411,9 +414,9 @@ mod tests {
         ];
         expected.extend(sn::SYNTAX.iter().copied());
         expected.sort_unstable();
-        assert_eq!(expected.len(), 69);
+        assert_eq!(expected.len(), 70);
         assert_eq!(dark.style_names(), expected);
-        assert_eq!(dark.style_names().len(), 69);
+        assert_eq!(dark.style_names().len(), 70);
         assert!(
             dark.style(sn::LINK)
                 .attributes
@@ -425,6 +428,21 @@ mod tests {
                 .attributes
                 .contains(Attributes::UNDERLINED)
         );
+        // UNDERLINE mirrors LINK's treatment: text fg + UNDERLINED.
+        for theme in [&dark, &light] {
+            let underline = theme.style(sn::UNDERLINE);
+            assert!(
+                underline.attributes.contains(Attributes::UNDERLINED),
+                "{} UNDERLINE: {underline:?}",
+                theme.name()
+            );
+            assert_eq!(
+                underline.foreground,
+                theme.style(sn::TEXT).foreground,
+                "{} UNDERLINE takes the text foreground",
+                theme.name()
+            );
+        }
         assert!(
             dark.style(sn::TABLE_HEADER)
                 .attributes
@@ -454,7 +472,7 @@ mod tests {
         let theme = Theme::dark().with_style(sn::TEXT, custom);
         assert_eq!(theme.style(sn::TEXT), custom);
         let added = Theme::dark().with_style("brand_new", custom);
-        assert_eq!(added.style_names().len(), 70);
+        assert_eq!(added.style_names().len(), 71);
         assert!(added.style_names().windows(2).all(|w| w[0] < w[1]));
     }
 
@@ -476,6 +494,8 @@ mod tests {
         assert_eq!(sn::EXPLORER_ACTIVE_FILE, "explorer_active_file");
         assert_eq!(sn::ICON_RUST, "icon_rust");
         assert_eq!(sn::ALERT_CAUTION, "alert_caution");
+        assert_eq!(sn::UNDERLINE, "underline");
+        assert_eq!(sn::KBD, "kbd");
     }
 
     #[test]

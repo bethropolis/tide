@@ -4,6 +4,7 @@
 //! `palette`, `explorer`, `session`, `edit`, `view`); this module holds
 //! the struct definition, construction, accessors and wiring builders.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -63,6 +64,14 @@ pub struct App<B: TextBuffer, P: MarkdownParser> {
     /// cached layout computed under a different highlighter is never
     /// reused. `LayoutCache` cannot hash an opaque `&dyn` highlighter.
     pub(crate) syntax_epoch: u64,
+    /// Parse-local `<details>` ids currently collapsed (folded).
+    /// Session-volatile view state only: toggling never edits the
+    /// buffer, and the ids are re-derived from each parse (they are
+    /// ordinals within one parse, not persisted identities), so an
+    /// edit that renumbers `<details>` elements can make a stored
+    /// id point at a different element. Copied into
+    /// `LayoutOptions.collapsed_details` by `refresh`.
+    pub(crate) collapsed_details: HashSet<u64>,
     /// Open-document session state: paths opened (this app is
     /// single-document, so this is the initial file plus any file
     /// opened via palette/explorer), the active path, and per-document
@@ -147,6 +156,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             syntax: None,
             layout_cache: LayoutCache::new(),
             syntax_epoch: 0,
+            collapsed_details: HashSet::new(),
             session,
             workspace: Workspace::new(),
             matcher: None,
@@ -261,6 +271,15 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         self.syntax_epoch = self.syntax_epoch.saturating_add(1);
         let _ = self.refresh();
         self
+    }
+
+    /// Parse-local `<details>` ids currently collapsed (folded) in
+    /// the rendered view. Toggling membership (Normal-mode
+    /// Enter/Space on a summary, or on an Open line) never edits
+    /// the buffer.
+    #[must_use]
+    pub fn collapsed_details(&self) -> &HashSet<u64> {
+        &self.collapsed_details
     }
 
     /// Cumulative layout-cache hit/miss evidence (for tests/diagnostics).

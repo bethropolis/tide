@@ -2833,6 +2833,109 @@ fn normal_enter_on_task_toggles_and_plain_text_enters_insert() {
     assert_eq!(app.buffer_text(), "Xplain text\n", "no space inserted");
 }
 
+fn details_view_texts(app: &App<CropBuffer, PulldownParser>) -> Vec<String> {
+    app.view()
+        .model
+        .lines
+        .iter()
+        .map(|line| line.text())
+        .collect()
+}
+
+const DETAILS_APP_SOURCE: &str =
+    "<details>\n<summary>Title</summary>\n\nBody text.\n\n</details>\n\nAfter.\n";
+
+#[test]
+fn normal_enter_on_details_summary_toggles_fold_without_editing() {
+    let mut app = make_named_app(DETAILS_APP_SOURCE); // Normal mode
+    assert_eq!(app.mode(), EditorMode::Normal);
+    assert!(app.collapsed_details().is_empty());
+    let expanded = details_view_texts(&app);
+    assert!(
+        expanded.iter().any(|line| line == "▾ Title")
+            && expanded.iter().any(|line| line == "Body text."),
+        "expanded by default: {expanded:?}"
+    );
+
+    // Move onto the summary title (inside the Summary block).
+    let title_at = DETAILS_APP_SOURCE.find("Title").expect("title offset");
+    for _ in 0..title_at {
+        app.handle_event(key(KC::Right)).expect("right to title");
+    }
+    assert_eq!(app.cursor_byte(), title_at);
+    app.handle_event(key(KC::Enter)).expect("enter folds");
+    assert!(
+        app.collapsed_details().contains(&1),
+        "summary Enter must collapse details id 1: {:?}",
+        app.collapsed_details()
+    );
+    assert_eq!(app.mode(), EditorMode::Normal, "toggle keeps Normal mode");
+    assert_eq!(
+        app.buffer_text(),
+        DETAILS_APP_SOURCE,
+        "toggle must preserve the buffer exactly"
+    );
+    let collapsed = details_view_texts(&app);
+    assert!(
+        collapsed.iter().any(|line| line == "▸ Title")
+            && !collapsed.iter().any(|line| line.contains("Body text.")),
+        "collapsed projection: {collapsed:?}"
+    );
+
+    // Enter again on the same summary unfolds.
+    app.handle_event(key(KC::Enter)).expect("enter unfolds");
+    assert!(app.collapsed_details().is_empty());
+    assert_eq!(app.mode(), EditorMode::Normal);
+    assert_eq!(app.buffer_text(), DETAILS_APP_SOURCE);
+    let reexpanded = details_view_texts(&app);
+    assert!(
+        reexpanded.iter().any(|line| line == "▾ Title")
+            && reexpanded.iter().any(|line| line == "Body text."),
+        "re-expanded: {reexpanded:?}"
+    );
+
+    // The Open line (document start) toggles too: `g` jumps to 0,
+    // which is inside the `<details>` Open block.
+    app.handle_event(key(KC::Char('g'))).expect("g to start");
+    assert_eq!(app.cursor_byte(), 0);
+    app.handle_event(key(KC::Char(' ')))
+        .expect("space on open folds");
+    assert!(app.collapsed_details().contains(&1));
+    assert_eq!(app.mode(), EditorMode::Normal);
+    assert_eq!(app.buffer_text(), DETAILS_APP_SOURCE);
+    assert!(
+        !details_view_texts(&app)
+            .iter()
+            .any(|line| line.contains("Body text."))
+    );
+}
+
+#[test]
+fn normal_enter_on_details_body_does_not_toggle() {
+    let mut app = make_named_app(DETAILS_APP_SOURCE); // Normal mode
+    // Move onto the body text (a Body block, not Summary/Open).
+    let body_at = DETAILS_APP_SOURCE.find("Body").expect("body offset");
+    for _ in 0..body_at {
+        app.handle_event(key(KC::Right)).expect("right to body");
+    }
+    assert_eq!(app.cursor_byte(), body_at);
+    app.handle_event(key(KC::Enter)).expect("enter on body");
+    // No task, no summary fold, no link under the cursor: the
+    // contextual fallback enters Insert and nothing is folded.
+    assert!(
+        app.collapsed_details().is_empty(),
+        "body Enter must not fold"
+    );
+    assert_eq!(app.mode(), EditorMode::Insert);
+    assert_eq!(app.buffer_text(), DETAILS_APP_SOURCE);
+    assert!(
+        details_view_texts(&app)
+            .iter()
+            .any(|line| line == "▾ Title"),
+        "details stays expanded"
+    );
+}
+
 #[test]
 fn normal_enter_on_local_link_opens_fragment_heading() {
     let dir = unique_temp_dir("link-local");

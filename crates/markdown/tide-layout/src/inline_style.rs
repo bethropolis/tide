@@ -57,7 +57,8 @@ pub(crate) fn grapheme_destination(block: &Block, source: Option<SourceRange>) -
 /// `[body_style] + [kind styles for every covering inline, in
 /// `block.inlines` order]`, where Emphasis→`"emphasis"`,
 /// Strong→`"strong"`, Strikethrough→`"strikethrough"`,
-/// Code→`"inline_code"`, Image→`"image"`, Link→`"link"`, and
+/// Code→`"inline_code"`, Image→`"image"`, Link→`"link"`,
+/// Underline→`"underline"`, Kbd→`"kbd"`, and
 /// FootnoteReference→`"footnote"`. Link/footnote styles are deferred
 /// after every other covering inline's style (keeping their relative
 /// order) so a link inside strong text still ends strongest.
@@ -92,6 +93,8 @@ pub(crate) fn grapheme_render_styles(
                     InlineKind::Image => styles.push("image".to_owned()),
                     InlineKind::Link => deferred.push("link"),
                     InlineKind::FootnoteReference => deferred.push("footnote"),
+                    InlineKind::Underline => styles.push("underline".to_owned()),
+                    InlineKind::Kbd => styles.push("kbd".to_owned()),
                 }
             }
         }

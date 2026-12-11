@@ -17,6 +17,35 @@ use crate::{LayoutOptions, layout_with_syntax};
 /// Default number of recent layout results a [`LayoutCache`] retains.
 pub const DEFAULT_LAYOUT_CACHE_CAPACITY: usize = 4;
 
+/// Deterministic hash of a collapsed-details id set: the ids are
+/// sorted ascending (so set iteration order cannot affect the
+/// result) and fed, length-prefixed so `{1, 23}` and `{12, 3}`
+/// cannot alias by concatenation, through FNV-1a 64 over their
+/// little-endian bytes. This is deliberately not
+/// `DefaultHasher`/SipHash, whose per-instance keys are not stable
+/// across calls. Like every hash in the cache key, it carries the
+/// documented collision risk (see [`LayoutCache`]'s staleness
+/// contract); the set is tiny in practice, and a miss on a
+/// collision-free change is always safe.
+fn collapsed_details_hash(collapsed: &std::collections::HashSet<u64>) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut ids: Vec<u64> = collapsed.iter().copied().collect();
+    ids.sort_unstable();
+    let mut hash = FNV_OFFSET;
+    let mut mix = |bytes: &[u8]| {
+        for &byte in bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+    };
+    mix(&(ids.len() as u64).to_le_bytes());
+    for id in &ids {
+        mix(&id.to_le_bytes());
+    }
+    hash
+}
+
 /// Hit/miss evidence counters for a [`LayoutCache`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CacheStats {
@@ -42,6 +71,9 @@ struct LayoutCacheKey {
     tab_width: usize,
     /// Whether cursor-inside blocks reveal their raw source.
     reveal_active_block: bool,
+    /// Deterministic hash of the sorted collapsed-details ids (see
+    /// [`collapsed_details_hash`]).
+    collapsed_details: u64,
     selection: Option<SourceRange>,
     syntax_present: bool,
     syntax_epoch: u64,
@@ -155,6 +187,7 @@ impl LayoutCache {
             width: opts.width.max(1),
             tab_width: opts.tab_width.max(1),
             reveal_active_block: opts.reveal_active_block,
+            collapsed_details: collapsed_details_hash(&opts.collapsed_details),
             selection: opts.selection,
             syntax_present: highlighter.is_some(),
             syntax_epoch,

@@ -88,6 +88,8 @@ pub const DETAILS_SUMMARY: &str = "details_summary";
 pub const DETAILS_BORDER: &str = "details_border";
 /// Keyboard-key hint (`<kbd>`).
 pub const KBD: &str = "kbd";
+/// Underlined inline text (`<u>`).
+pub const UNDERLINE: &str = "underline";
 /// Inactive pane border.
 pub const PANE_BORDER: &str = "pane_border";
 /// Active pane border.

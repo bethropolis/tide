@@ -284,7 +284,7 @@ fn cell_physical_lines(
     width: usize,
     source: &str,
     cursor: Option<ByteOffset>,
-    opts: LayoutOptions,
+    opts: &LayoutOptions,
 ) -> Vec<Line> {
     let align = block.table_cell.map_or(TableAlign::None, |info| info.align);
     let inside = cursor.is_some_and(|c| block.source.contains(c));
@@ -293,9 +293,9 @@ fn cell_physical_lines(
         let revealed = source_lines(block, source, &style, opts.tab_width);
         wrap_source_lines(revealed, width, block, opts.tab_width, &style)
     } else {
-        let mut cell_opts = opts;
+        let mut cell_opts = opts.clone();
         cell_opts.width = width.max(1);
-        rendered_lines(block, cell_opts, None, true)
+        rendered_lines(block, &cell_opts, None, true)
     };
     let pad_style = pad_style_for(block);
     raw_lines
@@ -351,7 +351,7 @@ pub(crate) fn table_grid_lines(
     blocks: &[&Block],
     source: &str,
     cursor: Option<ByteOffset>,
-    opts: LayoutOptions,
+    opts: &LayoutOptions,
 ) -> Option<Vec<Line>> {
     if blocks.is_empty() || blocks.iter().any(|block| block.table_cell.is_none()) {
         return None;

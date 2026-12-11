@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 
 use tide_buffer_api::{SourceRange, TextBuffer};
-use tide_document::{Block, BlockKind, InlineKind, TaskState};
+use tide_document::{Block, BlockKind, DetailsPart, InlineKind, TaskState};
 use tide_history::History;
 use tide_hit_test::{CellPosition, position_of_source_snapped, source_at};
 use tide_markdown_api::MarkdownParser;
@@ -240,6 +240,48 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             TaskState::Unchecked => "Task checked".to_owned(),
         };
         Ok(Action::Redraw)
+    }
+
+    /// Toggles the collapsed state of the `<details>` element whose
+    /// Summary (or, for a details with no summary, whose Open line)
+    /// contains the cursor: the parse-local `details_id` is inserted
+    /// into / removed from `collapsed_details`. Returns `true` when
+    /// a toggle happened (the key is consumed), `false` otherwise —
+    /// including an orphan summary with no id, which falls through
+    /// to the next contextual action.
+    ///
+    /// Toggling is view state only: the buffer text is never edited,
+    /// no history entry is created, and the mode is untouched. Like
+    /// the task toggle, it re-lays out and keeps the cursor visible
+    /// afterwards; the `bool` consumed contract cannot report a
+    /// refresh failure, so a (practically unreachable, since the
+    /// unchanged buffer just parsed) refresh error is dropped here
+    /// and the next refresh surfaces any real problem.
+    pub(crate) fn toggle_details_at_cursor(&mut self) -> bool {
+        let Some(id) = self
+            .command_block_at_cursor()
+            .and_then(|block| match block.details_part {
+                Some(DetailsPart::Summary | DetailsPart::Open) => block.details_id,
+                _ => None,
+            })
+        else {
+            return false;
+        };
+        let collapsed = if self.collapsed_details.contains(&id) {
+            self.collapsed_details.remove(&id);
+            false
+        } else {
+            self.collapsed_details.insert(id);
+            true
+        };
+        let _ = self.refresh();
+        self.ensure_cursor_visible();
+        self.status = if collapsed {
+            "Details collapsed".to_owned()
+        } else {
+            "Details expanded".to_owned()
+        };
+        true
     }
 
     /// Destination of the link/image span under the cursor, if any:

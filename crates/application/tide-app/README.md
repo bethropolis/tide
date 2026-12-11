@@ -106,7 +106,7 @@ offsets, excluding the line terminator).
 | `O` | Insert `"\n"` at line start, cursor on the new blank line above, then Insert |
 | `u` | Undo |
 | `y` | Yank: the selection if any; else, with no selection and the cursor inside a fenced/indented code block, that block's exact source slice; else a "Nothing selected" status hint |
-| `Enter` / `Space` | Contextual, in order: toggle task under cursor → activate link under cursor → enter Insert (inserting nothing) |
+| `Enter` / `Space` | Contextual, in order: toggle task under cursor → fold/unfold `<details>` under cursor → activate link under cursor → enter Insert (inserting nothing) |
 | `Esc` | Clear the selection |
 | `Tab` / `BackTab` | Focus the explorer if the sidebar is shown, else a status hint (no-op) |
 | Other printable keys (incl. `q`, `x`, `:`, `/`, `n`, `N`) | Ignored (no edit); find is a later phase |
@@ -171,6 +171,24 @@ notch. Clicks on blank sidebar rows or the status row are ignored.
   hyphen collapsing. The first heading whose slug matches wins and
   the cursor moves to its source start; no match is a warning
   status. An absent/empty fragment is a plain open/jump-less success.
+
+### Details folding (Normal-mode Enter/Space)
+
+- With the cursor on a `<summary>` line — or on the `<details>`
+  open line when there is no summary — Enter/Space folds or unfolds
+  that element: the summary stays visible with a `▸`/`▾` indicator
+  and the body lines appear/disappear. Folding is pure view state
+  (`App::collapsed_details`, copied into layout on every refresh):
+  the buffer text is preserved exactly, no history entry is made,
+  and the mode stays Normal. Enter on body text does not fold (it
+  falls through to link activation, then Insert). In Insert mode the
+  summary/body under the cursor likewise reveals its raw source, so
+  hidden content stays editable.
+- The safe inline-HTML subset renders with composed styles:
+  `<b>`/`<strong>`, `<i>`/`<em>`, `<s>`/`<del>`, `<code>`,
+  `<a>`/`<img>`, plus `<u>` (the `underline` style) and `<kbd>`
+  (the `kbd` style). Tags outside the subset are ignored and their
+  inner text kept plain; nothing is ever executed or fetched.
 
 ## Explorer sidebar rendering
 

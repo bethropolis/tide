@@ -167,7 +167,9 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     ///
     /// The app's selection reaches layout through
     /// `LayoutOptions.selection` (layout splits the spans), the
-    /// configured tab width through `LayoutOptions.tab_width`, and the
+    /// configured tab width through `LayoutOptions.tab_width`, the
+    /// collapsed `<details>` ids through
+    /// `LayoutOptions.collapsed_details`, and the
     /// optional syntax highlighter through the layout cache
     /// (`LayoutCache::layout_cached`, keyed also on `syntax_epoch`).
     pub(crate) fn refresh(&mut self) -> Result<(), AppError> {
@@ -183,6 +185,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         // Hybrid reveal follows the mode: Insert reveals the active
         // block's source, Normal renders every block.
         options.reveal_active_block = self.mode == EditorMode::Insert;
+        options.collapsed_details = self.collapsed_details.clone();
         options.selection = self.selection();
         self.model = self.layout_cache.layout_cached(
             &self.document,

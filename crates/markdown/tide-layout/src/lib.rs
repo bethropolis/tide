@@ -12,6 +12,14 @@
 //! always show their literal contents; fences appear only while the
 //! cursor is inside the block and reveal is enabled, and otherwise
 //! (fenced or indented, width permitting) they render as cards.
+//!
+//! `<details>` blocks are the one HTML exception in rendered mode:
+//! Open/Close emit nothing (an Open without a Summary sibling emits
+//! a synthetic `▾ Details`/`▸ Details` label), a Summary renders its
+//! inner text with a fold indicator, and bodies of details whose
+//! parse-local id is in [`LayoutOptions::collapsed_details`] emit
+//! no lines at all. Revealing the block under the cursor always
+//! shows its verbatim source instead.
 
 mod cache;
 mod inline_style;
@@ -23,7 +31,7 @@ mod tables;
 
 pub use cache::{CacheStats, DEFAULT_LAYOUT_CACHE_CAPACITY, LayoutCache};
 
-use tide_document::{Block, BlockKind, Document};
+use tide_document::{Block, BlockKind, DetailsPart, Document};
 use tide_render_model::{Line, RenderModel, Span};
 use tide_syntax_api::SyntaxHighlighter;
 use tide_types::{ByteOffset, SourceRange};
@@ -32,11 +40,11 @@ use unicode_segmentation::UnicodeSegmentation;
 use rendered::rendered_lines;
 use selection::apply_selection;
 use source_lines::{code_card_lines, code_lines, revealed_code_lines, source_lines};
-use spans::style_name;
+use spans::{grapheme_width, point_span, style_name};
 use tables::{is_table_cell, table_column_widths, table_grid_lines};
 
 /// Options controlling layout.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LayoutOptions {
     /// Available terminal width in cells.
     pub width: usize,
@@ -56,6 +64,14 @@ pub struct LayoutOptions {
     /// either way: revealed fenced-code *fences* are gated by this
     /// flag, code contents and HTML source are not.
     pub reveal_active_block: bool,
+    /// Parse-local `<details>` ids (see
+    /// [`tide_document::DetailsPart`]) whose bodies are collapsed:
+    /// their Body blocks (and, via nesting, anything inside a
+    /// collapsed ancestor) emit no lines. Empty (the default) shows
+    /// every details body. Ids are parser-local (`1`, `2`, … per
+    /// parse), so a caller must re-derive them from the current
+    /// document after an edit that renumbers details elements.
+    pub collapsed_details: std::collections::HashSet<u64>,
 }
 
 impl LayoutOptions {
@@ -68,6 +84,7 @@ impl LayoutOptions {
             tab_width: 4,
             selection: None,
             reveal_active_block: false,
+            collapsed_details: std::collections::HashSet::new(),
         }
     }
 }
@@ -117,6 +134,22 @@ pub fn layout_with_syntax(
     let width = opts.width.max(1);
     let mut model = RenderModel::new(document.revision, width);
     let table_widths = table_column_widths(document, opts.tab_width);
+    // `<details>` projection: hidden block indexes (collapsed bodies,
+    // including anything nested inside a collapsed ancestor) and the
+    // set of details ids that have a Summary sibling anywhere (an
+    // Open without one renders a synthetic label instead of nothing).
+    let hidden_details = hidden_details_blocks(
+        document,
+        &opts.collapsed_details,
+        cursor,
+        opts.reveal_active_block,
+    );
+    let details_summary_ids = document
+        .blocks
+        .iter()
+        .filter(|block| block.details_part == Some(DetailsPart::Summary))
+        .filter_map(|block| block.details_id)
+        .collect::<std::collections::HashSet<u64>>();
     // Lay out block by block, consuming each consecutive table-cell
     // run as bordered grids (one per `table_id` segment) instead of
     // one block per cell. The blank separator precedes every layout
@@ -128,7 +161,12 @@ pub fn layout_with_syntax(
     let mut index = 0;
     let mut first_unit = true;
     while index < document.blocks.len() {
-        let (mut lines, next_index) = if is_table_cell(&document.blocks[index]) {
+        // `emit_unit == false` covers hidden (collapsed-projection)
+        // units and rendered-mode details Open/Close units that
+        // produce nothing: neither lines nor a blank separator, and
+        // `first_unit` stays set so the next emitted unit is not
+        // preceded by a separator either.
+        let (mut lines, next_index, emit_unit) = if is_table_cell(&document.blocks[index]) {
             let mut run_end = index + 1;
             while run_end < document.blocks.len() && is_table_cell(&document.blocks[run_end]) {
                 run_end += 1;
@@ -137,19 +175,26 @@ pub fn layout_with_syntax(
                 .iter()
                 .any(|block| block.table_cell.is_none())
             {
-                (
-                    fallback_cell_lines(
-                        document,
-                        index,
+                // A table run whose first cell is hidden is skipped
+                // as a unit (hidden is evaluated by block index).
+                if hidden_details[index] {
+                    (Vec::new(), run_end, false)
+                } else {
+                    (
+                        fallback_cell_lines(
+                            document,
+                            index,
+                            run_end,
+                            source,
+                            cursor,
+                            &opts,
+                            highlighter,
+                            &table_widths,
+                        ),
                         run_end,
-                        source,
-                        cursor,
-                        opts,
-                        highlighter,
-                        &table_widths,
-                    ),
-                    run_end,
-                )
+                        true,
+                    )
+                }
             } else {
                 let table_id = document.blocks[index]
                     .table_cell
@@ -163,37 +208,89 @@ pub fn layout_with_syntax(
                 {
                     segment_end += 1;
                 }
-                let segment: Vec<&Block> = document.blocks[index..segment_end].iter().collect();
-                match table_grid_lines(&segment, source, cursor, opts) {
-                    Some(lines) => (lines, segment_end),
-                    None => (
-                        fallback_cell_lines(
-                            document,
-                            index,
+                if hidden_details[index] {
+                    (Vec::new(), segment_end, false)
+                } else {
+                    let segment: Vec<&Block> = document.blocks[index..segment_end].iter().collect();
+                    match table_grid_lines(&segment, source, cursor, &opts) {
+                        Some(lines) => (lines, segment_end, true),
+                        None => (
+                            fallback_cell_lines(
+                                document,
+                                index,
+                                segment_end,
+                                source,
+                                cursor,
+                                &opts,
+                                highlighter,
+                                &table_widths,
+                            ),
                             segment_end,
-                            source,
-                            cursor,
-                            opts,
-                            highlighter,
-                            &table_widths,
+                            true,
                         ),
-                        segment_end,
-                    ),
+                    }
                 }
             }
+        } else if hidden_details[index] {
+            (Vec::new(), index + 1, false)
         } else {
-            (
-                block_lines(
-                    &document.blocks[index],
-                    source,
-                    cursor,
-                    opts,
-                    highlighter,
-                    table_widths[index],
+            let block = &document.blocks[index];
+            let revealed = opts.reveal_active_block
+                && cursor.is_some_and(|position| block.source.contains(position));
+            let (lines, emit_unit) = match block.details_part {
+                // Rendered-mode structural tags emit nothing; in
+                // reveal mode (cursor inside, reveal on) they keep
+                // today's verbatim source lines via `block_lines`.
+                Some(DetailsPart::Close) if !revealed => (Vec::new(), false),
+                Some(DetailsPart::Open) if !revealed => {
+                    let has_summary_sibling = block
+                        .details_id
+                        .is_some_and(|id| details_summary_ids.contains(&id));
+                    if has_summary_sibling {
+                        (Vec::new(), false)
+                    } else {
+                        (
+                            vec![synthetic_details_line(block, &opts.collapsed_details)],
+                            true,
+                        )
+                    }
+                }
+                Some(DetailsPart::Summary) if !revealed => {
+                    match summary_lines(block, &opts) {
+                        Some(lines) => (lines, true),
+                        // Stripping failed to parse: fall back to the
+                        // block's current (verbatim-source) path.
+                        None => (
+                            block_lines(
+                                block,
+                                source,
+                                cursor,
+                                &opts,
+                                highlighter,
+                                table_widths[index],
+                            ),
+                            true,
+                        ),
+                    }
+                }
+                _ => (
+                    block_lines(
+                        block,
+                        source,
+                        cursor,
+                        &opts,
+                        highlighter,
+                        table_widths[index],
+                    ),
+                    true,
                 ),
-                index + 1,
-            )
+            };
+            (lines, index + 1, emit_unit)
         };
+        if !emit_unit {
+            index = next_index;
+            continue;
+        }
         if !first_unit {
             model.lines.push(Line::new());
         }
@@ -220,7 +317,7 @@ fn fallback_cell_lines(
     end: usize,
     source: &str,
     cursor: Option<ByteOffset>,
-    opts: LayoutOptions,
+    opts: &LayoutOptions,
     highlighter: Option<&dyn SyntaxHighlighter>,
     table_widths: &[Option<usize>],
 ) -> Vec<Line> {
@@ -245,7 +342,7 @@ fn block_lines(
     block: &Block,
     source: &str,
     cursor: Option<ByteOffset>,
-    opts: LayoutOptions,
+    opts: &LayoutOptions,
     highlighter: Option<&dyn SyntaxHighlighter>,
     table_column_width: Option<usize>,
 ) -> Vec<Line> {
@@ -290,6 +387,258 @@ fn block_lines(
         }
         _ => rendered_lines(block, opts, table_column_width, false),
     }
+}
+
+/// Whether any entry of `stack` is collapsed.
+fn stack_has_collapsed(stack: &[u64], collapsed: &std::collections::HashSet<u64>) -> bool {
+    stack.iter().any(|id| collapsed.contains(id))
+}
+
+/// Precomputes, per block index, whether the block is hidden by the
+/// collapsed-`<details>` projection.
+///
+/// The document is scanned once in document order with an explicit
+/// stack of open `details_id`s, reconstructing nesting the parser
+/// only stamps directly on each block (glued leaves and nested
+/// details arrive as Open/Summary/Body/Close segments in order):
+///
+/// - **Open**: hidden iff any id already on the stack (an ancestor)
+///   is collapsed; its own id is then pushed even when hidden, so
+///   nesting stays aligned for everything it encloses.
+/// - **Summary**: hidden iff a collapsed id is on the stack other
+///   than its own id. The summary belongs to the innermost open id
+///   (the stack top in well-formed documents), and its own collapsed
+///   state must not hide it — it is the toggle handle that stays on
+///   screen (`▸ Title`). An orphan summary (`details_id None`) has
+///   no own id to exclude, so any collapsed ancestor hides it.
+/// - **Body** (and unstamped blocks, which only occur between
+///   Open/Close when the parser did not stamp them): hidden iff any
+///   id on the stack is collapsed. A Body block whose own id is
+///   collapsed is hidden even if the stack lost sync (defensive).
+/// - **Close**: never renders in rendered mode, so hidden is
+///   irrelevant; the innermost id is popped after evaluation
+///   (mirroring the parser), restoring the enclosing details.
+///
+/// Exception: with `reveal_active_block` set, a block containing
+/// the cursor is never hidden — its source lines stay shown so
+/// editing hidden content remains possible.
+fn hidden_details_blocks(
+    document: &Document,
+    collapsed: &std::collections::HashSet<u64>,
+    cursor: Option<ByteOffset>,
+    reveal_active_block: bool,
+) -> Vec<bool> {
+    let mut hidden = vec![false; document.blocks.len()];
+    if collapsed.is_empty() {
+        return hidden;
+    }
+    let mut stack: Vec<u64> = Vec::new();
+    for (index, block) in document.blocks.iter().enumerate() {
+        let mut is_hidden = match block.details_part {
+            Some(DetailsPart::Open) => {
+                let any_collapsed_ancestor = stack_has_collapsed(&stack, collapsed);
+                if let Some(id) = block.details_id {
+                    stack.push(id);
+                }
+                any_collapsed_ancestor
+            }
+            Some(DetailsPart::Summary) => {
+                // Exclude the summary's own id (ids are unique per
+                // parse, so this is the stack top in a well-formed
+                // document); collapsed ancestors still hide it.
+                stack
+                    .iter()
+                    .any(|id| collapsed.contains(id) && Some(*id) != block.details_id)
+            }
+            Some(DetailsPart::Close) => stack_has_collapsed(&stack, collapsed),
+            Some(DetailsPart::Body) | None => {
+                stack_has_collapsed(&stack, collapsed)
+                    || (block.details_part == Some(DetailsPart::Body)
+                        && block.details_id.is_some_and(|id| collapsed.contains(&id)))
+            }
+        };
+        if is_hidden
+            && reveal_active_block
+            && cursor.is_some_and(|position| block.source.contains(position))
+        {
+            is_hidden = false;
+        }
+        hidden[index] = is_hidden;
+        if block.details_part == Some(DetailsPart::Close) {
+            // Pop after evaluating (a no-op on an empty stack).
+            let _ = stack.pop();
+        }
+    }
+    hidden
+}
+
+/// Fold indicator for a details id: collapsed `▸ `, expanded `▾ `,
+/// and nothing for an orphan (`None`).
+fn details_indicator(
+    details_id: Option<u64>,
+    collapsed: &std::collections::HashSet<u64>,
+) -> &'static str {
+    match details_id {
+        None => "",
+        Some(id) if collapsed.contains(&id) => "▸ ",
+        Some(_) => "▾ ",
+    }
+}
+
+/// The synthetic label line for an `<details>` Open with no Summary
+/// sibling anywhere in the document: indicator + `"Details"`, one
+/// `details_summary` span whose graphemes are point sources at the
+/// block start.
+fn synthetic_details_line(block: &Block, collapsed: &std::collections::HashSet<u64>) -> Line {
+    let indicator = details_indicator(block.details_id, collapsed);
+    Line::with_spans(vec![point_span(
+        &format!("{indicator}Details"),
+        "details_summary",
+        block.source.start,
+    )])
+}
+
+/// Byte index of the `>` ending the tag that starts at or before
+/// `from`, skipping `>` bytes inside single/double quotes (quoted
+/// attribute values). `None` when the tag never closes.
+fn find_tag_end(bytes: &[u8], from: usize) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    for (offset, &byte) in bytes.iter().enumerate().skip(from) {
+        match quote {
+            Some(active) if byte == active => quote = None,
+            Some(_) => {}
+            None if byte == b'"' || byte == b'\'' => quote = Some(byte),
+            None if byte == b'>' => return Some(offset),
+            None => {}
+        }
+    }
+    None
+}
+
+/// First byte position at or after `from` holding an ASCII
+/// case-insensitive occurrence of `needle` (lowercase ASCII).
+fn find_ascii_ci(bytes: &[u8], needle: &str, from: usize) -> Option<usize> {
+    let needle = needle.as_bytes();
+    if needle.is_empty() || bytes.len() < needle.len() || from > bytes.len() - needle.len() {
+        return None;
+    }
+    (from..=bytes.len() - needle.len())
+        .find(|&index| bytes[index..index + needle.len()].eq_ignore_ascii_case(needle))
+}
+
+/// True when `bytes` starts with the ASCII `prefix` (lowercase),
+/// case-insensitively.
+fn starts_with_ascii_ci(bytes: &[u8], prefix: &str) -> bool {
+    let prefix = prefix.as_bytes();
+    bytes.len() >= prefix.len() && bytes[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+/// Strips the `<summary …>` opening tag (through its `>`) and the
+/// trailing `</summary>` tag from a Summary block's text, returning
+/// the inner text and the matching slice of `grapheme_sources`.
+///
+/// Grapheme alignment: the prefix (optional leading whitespace plus
+/// the opening tag) and suffix (`</summary>` plus trailing
+/// whitespace, which the parser attaches to the segment) are each
+/// counted in graphemes of their own byte slices — safe because both
+/// cuts fall on ASCII `<`/`>` boundaries, so no grapheme cluster
+/// crosses a cut — and the inner sources are the corresponding
+/// slice of `block.grapheme_sources`. Fails (returns `None`, and the
+/// caller falls back to the block's verbatim source path) when the
+/// text does not start with a `<summary` tag, has no closing tag,
+/// has non-whitespace content after `</summary>`, or when the
+/// grapheme-source invariant (`len == grapheme_count(text)`) does
+/// not hold.
+fn stripped_summary(block: &Block) -> Option<(String, Vec<SourceRange>)> {
+    let text = &block.text;
+    let bytes = text.as_bytes();
+    let mut lead = 0usize;
+    while lead < bytes.len() && bytes[lead].is_ascii_whitespace() {
+        lead += 1;
+    }
+    if lead >= bytes.len() || !starts_with_ascii_ci(&bytes[lead..], "<summary") {
+        return None;
+    }
+    // The tag name must be followed by whitespace, `>` or `/`.
+    match bytes.get(lead + "<summary".len()) {
+        Some(&byte) if byte.is_ascii_whitespace() || byte == b'>' || byte == b'/' => {}
+        _ => return None,
+    }
+    let open_end = find_tag_end(bytes, lead)? + 1;
+    let close_start = find_ascii_ci(bytes, "</summary", open_end)?;
+    let close_end = find_tag_end(bytes, close_start)? + 1;
+    if !text[close_end..].chars().all(|ch| ch.is_whitespace()) {
+        return None;
+    }
+    let total_graphemes = text.graphemes(true).count();
+    if block.grapheme_sources.len() != total_graphemes {
+        return None;
+    }
+    let prefix_graphemes = text[..open_end].graphemes(true).count();
+    let suffix_graphemes = text[close_start..].graphemes(true).count();
+    let inner_count = total_graphemes.checked_sub(prefix_graphemes + suffix_graphemes)?;
+    let sources = block
+        .grapheme_sources
+        .get(prefix_graphemes..prefix_graphemes + inner_count)?
+        .to_vec();
+    Some((text[open_end..close_start].to_owned(), sources))
+}
+
+/// Whether `style` belongs to a synthetic prefix segment (quote
+/// bars, list markers, alert labels) rather than body text, in
+/// [`summary_lines`].
+fn is_prefix_style(style: &str) -> bool {
+    style == "quote_bar" || style == "list_marker" || style.starts_with("alert_")
+}
+
+/// Rendered-mode lines for a Summary block: the inner text of
+/// `<summary>…</summary>` (see [`stripped_summary`]) laid out as a
+/// paragraph, prefixed with the fold indicator (`▸ `/`▾ `, omitted
+/// for an orphan summary), every body grapheme keeping its existing
+/// composed styles with `"details_summary"` appended last
+/// (strongest) — so plain summary text is `["text",
+/// "details_summary"]` and inner inline styles (strong, links, …)
+/// compose underneath it — and the indicator span styled
+/// `details_summary` with point sources at the block start. Prefix
+/// segments (quote bars etc.) keep their own styles; the indicator
+/// follows them. Returns `None` when stripping fails to parse.
+fn summary_lines(block: &Block, opts: &LayoutOptions) -> Option<Vec<Line>> {
+    let (inner_text, inner_sources) = stripped_summary(block)?;
+    let indicator = details_indicator(block.details_id, &opts.collapsed_details);
+    let indicator_width: usize = indicator.graphemes(true).map(grapheme_width).sum();
+    let mut stripped = block.clone();
+    stripped.kind = BlockKind::Paragraph;
+    stripped.text = inner_text;
+    stripped.grapheme_sources = inner_sources;
+    stripped.task = None;
+    stripped.table_cell = None;
+    stripped.footnote_label = None;
+    let mut inner_opts = opts.clone();
+    inner_opts.width = opts.width.max(1).saturating_sub(indicator_width).max(1);
+    let mut lines = rendered_lines(&stripped, &inner_opts, None, false);
+    for line in &mut lines {
+        for span in &mut line.spans {
+            if is_prefix_style(&span.style) {
+                continue;
+            }
+            span.styles.push("details_summary".to_owned());
+            span.style = "details_summary".to_owned();
+        }
+    }
+    if !indicator.is_empty() {
+        if let Some(first) = lines.first_mut() {
+            let insert_at = first
+                .spans
+                .iter()
+                .position(|span| !is_prefix_style(&span.style))
+                .unwrap_or(first.spans.len());
+            first.spans.insert(
+                insert_at,
+                point_span(indicator, "details_summary", block.source.start),
+            );
+        }
+    }
+    Some(lines)
 }
 
 #[cfg(test)]
@@ -665,12 +1014,19 @@ mod tests {
         document: &tide_document::Document,
         source: &str,
         cursor: Option<usize>,
-        opts: LayoutOptions,
+        opts: &LayoutOptions,
         highlighter: Option<&dyn SyntaxHighlighter>,
         syntax_epoch: u64,
     ) -> RenderModel {
-        let cached = cache.layout_cached(document, source, cursor, opts, highlighter, syntax_epoch);
-        let direct = layout_with_syntax(document, source, cursor, opts, highlighter);
+        let cached = cache.layout_cached(
+            document,
+            source,
+            cursor,
+            opts.clone(),
+            highlighter,
+            syntax_epoch,
+        );
+        let direct = layout_with_syntax(document, source, cursor, opts.clone(), highlighter);
         assert_eq!(cached, direct);
         cached
     }
@@ -695,13 +1051,13 @@ mod tests {
         assert_eq!(cache.capacity(), DEFAULT_LAYOUT_CACHE_CAPACITY);
         assert_counters(&cache, 0, 0, 0);
 
-        let _ = cached_model(&mut cache, &doc, source, Some(8), opts, None, 0);
+        let _ = cached_model(&mut cache, &doc, source, Some(8), &opts, None, 0);
         assert_counters(&cache, 0, 1, 1);
-        let _ = cached_model(&mut cache, &doc, source, Some(8), opts, None, 0);
+        let _ = cached_model(&mut cache, &doc, source, Some(8), &opts, None, 0);
         assert_counters(&cache, 1, 1, 1);
 
         // The no-syntax convenience (epoch 0) hits the same entry.
-        let via_helper = cache.layout_cached_without_syntax(&doc, source, Some(8), opts);
+        let via_helper = cache.layout_cached_without_syntax(&doc, source, Some(8), opts.clone());
         assert_eq!(via_helper, layout(&doc, source, Some(8), opts));
         assert_counters(&cache, 2, 1, 1);
     }
@@ -720,9 +1076,9 @@ mod tests {
         let mut cache = LayoutCache::new();
 
         // Base inputs: miss, then hit.
-        let _ = cached_model(&mut cache, &doc, source, None, base, None, 0);
+        let _ = cached_model(&mut cache, &doc, source, None, &base, None, 0);
         assert_counters(&cache, 0, 1, 1);
-        let _ = cached_model(&mut cache, &doc, source, None, base, None, 0);
+        let _ = cached_model(&mut cache, &doc, source, None, &base, None, 0);
         assert_counters(&cache, 1, 1, 1);
 
         // Width change.
@@ -731,50 +1087,50 @@ mod tests {
             &doc,
             source,
             None,
-            LayoutOptions::new(20),
+            &LayoutOptions::new(20),
             None,
             0,
         );
         assert_counters(&cache, 1, 2, 2);
 
         // Cursor change (reveals the bold source, changing output).
-        let _ = cached_model(&mut cache, &doc, source, Some(8), base, None, 0);
+        let _ = cached_model(&mut cache, &doc, source, Some(8), &base, None, 0);
         assert_counters(&cache, 1, 3, 3);
 
         // Selection change.
-        let mut with_selection = base;
+        let mut with_selection = base.clone();
         with_selection.selection = Some(selection);
-        let _ = cached_model(&mut cache, &doc, source, None, with_selection, None, 0);
+        let _ = cached_model(&mut cache, &doc, source, None, &with_selection, None, 0);
         assert_counters(&cache, 1, 4, 4);
 
         // Tab-width change.
-        let mut wide_tabs = base;
+        let mut wide_tabs = base.clone();
         wide_tabs.tab_width = 8;
-        let _ = cached_model(&mut cache, &doc, source, None, wide_tabs, None, 0);
+        let _ = cached_model(&mut cache, &doc, source, None, &wide_tabs, None, 0);
         assert_counters(&cache, 1, 5, 4);
 
         // Source change (and its document), everything else at base.
         let other_source = "Hello brave new world";
         let other_doc = parse_doc(other_source, Revision::INITIAL);
-        let _ = cached_model(&mut cache, &other_doc, other_source, None, base, None, 0);
+        let _ = cached_model(&mut cache, &other_doc, other_source, None, &base, None, 0);
         assert_counters(&cache, 1, 6, 4);
 
         // Revision change only: same source, same blocks.
         let rev_doc = parse_doc(source, Revision(9));
-        let revised = cached_model(&mut cache, &rev_doc, source, None, base, None, 0);
+        let revised = cached_model(&mut cache, &rev_doc, source, None, &base, None, 0);
         assert_eq!(revised.revision, Revision(9));
         assert_counters(&cache, 1, 7, 4);
 
         // Syntax presence + epoch: highlighting the code block.
-        let _ = cached_model(&mut cache, &doc, source, None, base, Some(&highlighter), 1);
+        let _ = cached_model(&mut cache, &doc, source, None, &base, Some(&highlighter), 1);
         assert_counters(&cache, 1, 8, 4);
 
         // Epoch bump alone must miss even though output is unchanged.
-        let _ = cached_model(&mut cache, &doc, source, None, base, Some(&highlighter), 2);
+        let _ = cached_model(&mut cache, &doc, source, None, &base, Some(&highlighter), 2);
         assert_counters(&cache, 1, 9, 4);
 
         // Presence toggle at the same epoch must also miss.
-        let _ = cached_model(&mut cache, &doc, source, None, base, None, 2);
+        let _ = cached_model(&mut cache, &doc, source, None, &base, None, 2);
         assert_counters(&cache, 1, 10, 4);
     }
 
@@ -788,7 +1144,7 @@ mod tests {
         let base = LayoutOptions::new(40);
         let mut cache = LayoutCache::new();
 
-        let rendered = cached_model(&mut cache, &doc, source, Some(8), base, None, 0);
+        let rendered = cached_model(&mut cache, &doc, source, Some(8), &base, None, 0);
         assert_counters(&cache, 0, 1, 1);
         let joined = rendered
             .lines
@@ -797,12 +1153,12 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(!joined.contains("**"), "rendered: {joined:?}");
-        let _ = cached_model(&mut cache, &doc, source, Some(8), base, None, 0);
+        let _ = cached_model(&mut cache, &doc, source, Some(8), &base, None, 0);
         assert_counters(&cache, 1, 1, 1);
 
-        let mut revealed_opts = base;
+        let mut revealed_opts = base.clone();
         revealed_opts.reveal_active_block = true;
-        let revealed = cached_model(&mut cache, &doc, source, Some(8), revealed_opts, None, 0);
+        let revealed = cached_model(&mut cache, &doc, source, Some(8), &revealed_opts, None, 0);
         assert_counters(&cache, 1, 2, 2);
         let joined = revealed
             .lines
@@ -821,14 +1177,14 @@ mod tests {
         let opts = LayoutOptions::new(40);
         let mut cache = LayoutCache::new();
 
-        let _ = cached_model(&mut cache, &doc, source, None, opts, None, 0);
-        let _ = cached_model(&mut cache, &doc, source, None, opts, None, 0);
+        let _ = cached_model(&mut cache, &doc, source, None, &opts, None, 0);
+        let _ = cached_model(&mut cache, &doc, source, None, &opts, None, 0);
         assert_counters(&cache, 1, 1, 1);
 
         // Same source/revision/block count, different block text:
         // the document fingerprint must force a recompute.
         let original = parse_doc(source, Revision::INITIAL);
-        let restored = cached_model(&mut cache, &original, source, None, opts, None, 0);
+        let restored = cached_model(&mut cache, &original, source, None, &opts, None, 0);
         assert_counters(&cache, 1, 2, 2);
         let joined = restored
             .lines
@@ -847,18 +1203,18 @@ mod tests {
         assert_eq!(cache.capacity(), 2);
         let at = |width: usize| LayoutOptions::new(width);
 
-        let _ = cached_model(&mut cache, &doc, source, None, at(40), None, 0);
-        let _ = cached_model(&mut cache, &doc, source, None, at(41), None, 0);
+        let _ = cached_model(&mut cache, &doc, source, None, &at(40), None, 0);
+        let _ = cached_model(&mut cache, &doc, source, None, &at(41), None, 0);
         // Touching width 40 makes width 41 the LRU entry.
-        let _ = cached_model(&mut cache, &doc, source, None, at(40), None, 0);
+        let _ = cached_model(&mut cache, &doc, source, None, &at(40), None, 0);
         assert_counters(&cache, 1, 2, 2);
 
         // Inserting width 42 evicts width 41, not the just-touched 40.
-        let _ = cached_model(&mut cache, &doc, source, None, at(42), None, 0);
+        let _ = cached_model(&mut cache, &doc, source, None, &at(42), None, 0);
         assert_counters(&cache, 1, 3, 2);
-        let _ = cached_model(&mut cache, &doc, source, None, at(40), None, 0);
+        let _ = cached_model(&mut cache, &doc, source, None, &at(40), None, 0);
         assert_counters(&cache, 2, 3, 2);
-        let _ = cached_model(&mut cache, &doc, source, None, at(41), None, 0);
+        let _ = cached_model(&mut cache, &doc, source, None, &at(41), None, 0);
         assert_counters(&cache, 2, 4, 2);
     }
 
@@ -869,15 +1225,15 @@ mod tests {
         let opts = LayoutOptions::new(40);
         let mut cache = LayoutCache::new();
 
-        let _ = cached_model(&mut cache, &doc, source, None, opts, None, 0);
-        let _ = cached_model(&mut cache, &doc, source, None, opts, None, 0);
+        let _ = cached_model(&mut cache, &doc, source, None, &opts, None, 0);
+        let _ = cached_model(&mut cache, &doc, source, None, &opts, None, 0);
         assert_counters(&cache, 1, 1, 1);
 
         cache.clear();
         assert_counters(&cache, 0, 0, 0);
         assert_eq!(cache.capacity(), DEFAULT_LAYOUT_CACHE_CAPACITY);
 
-        let _ = cached_model(&mut cache, &doc, source, None, opts, None, 0);
+        let _ = cached_model(&mut cache, &doc, source, None, &opts, None, 0);
         assert_counters(&cache, 0, 1, 1);
     }
 
@@ -888,8 +1244,8 @@ mod tests {
         let opts = LayoutOptions::new(40);
         let mut cache = LayoutCache::with_capacity(0);
 
-        let _ = cached_model(&mut cache, &doc, source, None, opts, None, 0);
-        let _ = cached_model(&mut cache, &doc, source, None, opts, None, 0);
+        let _ = cached_model(&mut cache, &doc, source, None, &opts, None, 0);
+        let _ = cached_model(&mut cache, &doc, source, None, &opts, None, 0);
         assert_counters(&cache, 0, 2, 0);
     }
 
@@ -1838,5 +2194,241 @@ mod tests {
                 "icon {icon:?} range {range:?} in {sources:?}"
             );
         }
+    }
+
+    fn model_texts(model: &RenderModel) -> Vec<String> {
+        model.lines.iter().map(|line| line.text()).collect()
+    }
+
+    fn lay_details(source: &str, collapsed: &[u64]) -> RenderModel {
+        let doc = parse_doc(source, Revision::INITIAL);
+        let mut opts = LayoutOptions::new(80);
+        opts.collapsed_details = collapsed.iter().copied().collect();
+        layout(&doc, source, None, opts)
+    }
+
+    const DETAILS_SOURCE: &str =
+        "<details>\n<summary>Title</summary>\n\nBody text.\n\n</details>\n\nAfter.\n";
+
+    #[test]
+    fn details_expanded_and_collapsed_render_summary_without_tags() {
+        let expanded = lay_details(DETAILS_SOURCE, &[]);
+        assert_eq!(
+            model_texts(&expanded),
+            vec![
+                "▾ Title".to_owned(),
+                String::new(),
+                "Body text.".to_owned(),
+                String::new(),
+                "After.".to_owned(),
+            ],
+            "{expanded:?}"
+        );
+        // The summary body graphemes keep their exact inner sources
+        // (the tag graphemes are stripped, alignment preserved) and
+        // compose [text, details_summary].
+        let title = spans_with_style(&expanded, "details_summary")
+            .into_iter()
+            .find(|span| span.text == "Title")
+            .unwrap_or_else(|| panic!("summary span: {expanded:?}"));
+        assert_eq!(
+            title.styles,
+            vec!["text".to_owned(), "details_summary".to_owned()]
+        );
+        let title_start = DETAILS_SOURCE.find("Title").expect("title offset");
+        assert_eq!(title.grapheme_sources, byte_ranges(title_start, "Title"));
+
+        let collapsed = lay_details(DETAILS_SOURCE, &[1]);
+        assert_eq!(
+            model_texts(&collapsed),
+            vec!["▸ Title".to_owned(), String::new(), "After.".to_owned(),],
+            "collapsed body and tags emit nothing: {collapsed:?}"
+        );
+        for model in [&expanded, &collapsed] {
+            let joined = model_texts(model).concat();
+            assert!(!joined.contains("<details>"), "{joined:?}");
+            assert!(!joined.contains("</details>"), "{joined:?}");
+            assert!(!joined.contains("<summary>"), "{joined:?}");
+        }
+    }
+
+    #[test]
+    fn details_nested_collapse_outer_hides_inner_collapse_inner_hides_body() {
+        let source = "<details>\n<summary>Outer</summary>\n\n<details>\n<summary>Inner</summary>\n\n\
+                      Inner body.\n\n</details>\n\nOuter body.\n\n</details>\n\nAfter.\n";
+        assert_eq!(
+            model_texts(&lay_details(source, &[])),
+            vec![
+                "▾ Outer".to_owned(),
+                String::new(),
+                "▾ Inner".to_owned(),
+                String::new(),
+                "Inner body.".to_owned(),
+                String::new(),
+                "Outer body.".to_owned(),
+                String::new(),
+                "After.".to_owned(),
+            ]
+        );
+        // Collapsing the outer details (id 1) hides the inner
+        // summary and both bodies; only its own summary remains.
+        assert_eq!(
+            model_texts(&lay_details(source, &[1])),
+            vec!["▸ Outer".to_owned(), String::new(), "After.".to_owned()]
+        );
+        // Collapsing only the inner details (id 2) hides its body
+        // but leaves the outer body and both summaries visible.
+        assert_eq!(
+            model_texts(&lay_details(source, &[2])),
+            vec![
+                "▾ Outer".to_owned(),
+                String::new(),
+                "▸ Inner".to_owned(),
+                String::new(),
+                "Outer body.".to_owned(),
+                String::new(),
+                "After.".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn details_open_without_summary_renders_synthetic_label() {
+        // Glued-leaf form (no blank lines): the parser splits this
+        // into Open/Body/Close segments with no Summary sibling.
+        let source = "<details>\nBody text.\n</details>\n\nAfter.\n";
+        let expanded = lay_details(source, &[]);
+        assert_eq!(
+            model_texts(&expanded),
+            vec![
+                "▾ Details".to_owned(),
+                String::new(),
+                "Body text.".to_owned(),
+                String::new(),
+                "After.".to_owned(),
+            ],
+            "{expanded:?}"
+        );
+        assert!(!spans_with_style(&expanded, "details_summary").is_empty());
+        assert_eq!(
+            model_texts(&lay_details(source, &[1])),
+            vec!["▸ Details".to_owned(), String::new(), "After.".to_owned()]
+        );
+    }
+
+    #[test]
+    fn orphan_summary_renders_inner_text_without_indicator() {
+        let model = lay_details("<summary>Only</summary>\n", &[]);
+        assert_eq!(model_texts(&model), vec!["Only".to_owned()], "{model:?}");
+        assert!(!spans_with_style(&model, "details_summary").is_empty());
+    }
+
+    #[test]
+    fn reveal_cursor_in_collapsed_body_shows_source_lines() {
+        let source = "<details>\n<summary>Title</summary>\n\nBody **bold** text.\n\n</details>\n";
+        let doc = parse_doc(source, Revision::INITIAL);
+        let mut opts = LayoutOptions::new(80);
+        opts.collapsed_details = [1].into_iter().collect();
+        opts.reveal_active_block = true;
+        let cursor = source.find("bold").expect("body offset");
+        let model = layout(&doc, source, Some(cursor), opts);
+        assert_eq!(
+            model_texts(&model),
+            vec![
+                "▸ Title".to_owned(),
+                String::new(),
+                "Body **bold** text.".to_owned(),
+            ],
+            "revealed collapsed body shows its source: {model:?}"
+        );
+    }
+
+    #[test]
+    fn inline_underline_and_kbd_styles_compose() {
+        let model = lay("a <u>under</u> <kbd>Key</kbd> end\n", None, 80);
+        let under = spans_with_style(&model, "underline");
+        assert_eq!(under.len(), 1, "model: {model:?}");
+        assert_eq!(under[0].text, "under");
+        assert_eq!(
+            under[0].styles,
+            vec!["text".to_owned(), "underline".to_owned()]
+        );
+        let key = spans_with_style(&model, "kbd");
+        assert_eq!(key.len(), 1, "model: {model:?}");
+        assert_eq!(key[0].text, "Key");
+        assert_eq!(key[0].styles, vec!["text".to_owned(), "kbd".to_owned()]);
+    }
+
+    #[test]
+    fn details_glued_leaf_segments_render_and_collapse() {
+        // No blank lines: pulldown emits one glued HTML leaf and the
+        // parser splits it into Open/Summary/Body/Close segments
+        // (plus a trailing unstamped segment) with exact ranges.
+        let source = "<details>\n<summary>Title</summary>\nBody text.\n</details>\nAfter.\n";
+        assert_eq!(
+            model_texts(&lay_details(source, &[])),
+            vec![
+                "▾ Title".to_owned(),
+                String::new(),
+                "Body text.".to_owned(),
+                String::new(),
+                "After.".to_owned(),
+            ]
+        );
+        assert_eq!(
+            model_texts(&lay_details(source, &[1])),
+            vec!["▸ Title".to_owned(), String::new(), "After.".to_owned()]
+        );
+    }
+
+    #[test]
+    fn details_collapsed_hides_table_run_as_unit() {
+        let source = "<details>\n<summary>T</summary>\n\n| A |\n|---|\n| 1 |\n\n</details>\n";
+        let expanded = model_texts(&lay_details(source, &[]));
+        assert!(
+            expanded.iter().any(|line| line == "│ A │"),
+            "expanded table grid: {expanded:?}"
+        );
+        // The whole table run (first cell hidden) emits no lines and
+        // no separator.
+        assert_eq!(
+            model_texts(&lay_details(source, &[1])),
+            vec!["▸ T".to_owned()]
+        );
+    }
+
+    #[test]
+    fn cache_collapsed_details_change_misses_and_hash_is_set_order_stable() {
+        let doc = parse_doc(DETAILS_SOURCE, Revision::INITIAL);
+        let mut cache = LayoutCache::new();
+        let opts_with = |ids: &[u64]| {
+            let mut opts = LayoutOptions::new(80);
+            opts.collapsed_details = ids.iter().copied().collect();
+            opts
+        };
+        let expanded = opts_with(&[]);
+        let _ = cached_model(&mut cache, &doc, DETAILS_SOURCE, None, &expanded, None, 0);
+        assert_counters(&cache, 0, 1, 1);
+        // Insertion order differs; the sorted-id hash is identical,
+        // so this is a different key from expanded (miss) …
+        let both = opts_with(&[2, 1]);
+        let _ = cached_model(&mut cache, &doc, DETAILS_SOURCE, None, &both, None, 0);
+        assert_counters(&cache, 0, 2, 2);
+        // … and the same set built in the other order hits it.
+        let both_reordered = opts_with(&[1, 2]);
+        let _ = cached_model(
+            &mut cache,
+            &doc,
+            DETAILS_SOURCE,
+            None,
+            &both_reordered,
+            None,
+            0,
+        );
+        assert_counters(&cache, 1, 2, 2);
+        // A different collapsed set misses again.
+        let only_first = opts_with(&[1]);
+        let _ = cached_model(&mut cache, &doc, DETAILS_SOURCE, None, &only_first, None, 0);
+        assert_counters(&cache, 1, 3, 3);
     }
 }

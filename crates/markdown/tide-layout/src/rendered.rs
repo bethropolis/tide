@@ -118,7 +118,7 @@ fn segments_width(segments: &[(String, String)]) -> usize {
 
 pub(crate) fn rendered_lines(
     block: &Block,
-    opts: LayoutOptions,
+    opts: &LayoutOptions,
     table_column_width: Option<usize>,
     suppress_quote_prefix: bool,
 ) -> Vec<Line> {

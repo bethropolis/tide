@@ -267,8 +267,8 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// then `Ctrl+D`/`Ctrl+U` (half page) and `Ctrl+Home`/`Ctrl+End`
     /// (document start/end); `Esc` clears the selection; `Tab`/
     /// `BackTab` switch focus to the explorer when it is shown;
-    /// Enter/Space are contextual (task toggle, link activation,
-    /// else enter Insert); arrows/Home/End/Page keys move (Shift
+    /// Enter/Space are contextual (task toggle, details fold, link
+    /// activation, else enter Insert); arrows/Home/End/Page keys move (Shift
     /// extends); `hjkl` move like the arrows (Shift extends);
     /// `g` jumps to the document start (single key), `G` to the
     /// end; `i`/`a`/`I`/`A`/`o`/`O` enter Insert at the computed
@@ -343,15 +343,20 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         Ok(Action::None)
     }
 
-    /// Contextual Enter/Space in Normal mode: toggle the task under
-    /// the cursor, else activate the link under the cursor, else
-    /// enter Insert mode at the cursor (inserting nothing).
+    /// Contextual Enter/Space in Normal mode, in order: toggle the
+    /// task under the cursor, fold/unfold the `<details>` whose
+    /// summary (or Open line) is under the cursor, activate the
+    /// link under the cursor, else enter Insert mode at the cursor
+    /// (inserting nothing).
     fn handle_normal_enter_or_space(&mut self) -> Result<Action, AppError> {
         if self
             .command_block_at_cursor()
             .is_some_and(|block| block.task.is_some())
         {
             return self.toggle_task_at_cursor();
+        }
+        if self.toggle_details_at_cursor() {
+            return Ok(Action::Redraw);
         }
         if let Some(destination) = self.activatable_link_destination_at_cursor() {
             return self.activate_link_destination(&destination);
