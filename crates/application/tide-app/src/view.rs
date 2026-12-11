@@ -4,7 +4,7 @@
 //! (explorer sidebar lines + palette data).
 
 use tide_buffer_api::TextBuffer;
-use tide_hit_test::position_of_source;
+use tide_hit_test::position_of_source_snapped;
 use tide_layout::LayoutOptions;
 use tide_markdown_api::MarkdownParser;
 use tide_render_model::{OverlayData, PaletteData, RenderModel, SidebarRow};
@@ -30,7 +30,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         let cursor = if document_cursor_hidden {
             None
         } else {
-            position_of_source(&self.model, self.cursor).map(|p| (p.line, p.column))
+            position_of_source_snapped(&self.model, self.cursor).map(|p| (p.line, p.column))
         };
         let cursor_shape = if document_cursor_hidden {
             None
@@ -141,7 +141,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// so a margin near the end of the document never overscrolls into
     /// blank rows past the last line.
     pub(crate) fn ensure_cursor_visible(&mut self) {
-        let Some(pos) = position_of_source(&self.model, self.cursor) else {
+        let Some(pos) = position_of_source_snapped(&self.model, self.cursor) else {
             return;
         };
         let rows = self.body_rows();

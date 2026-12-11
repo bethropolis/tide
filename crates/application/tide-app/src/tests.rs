@@ -2983,12 +2983,14 @@ fn normal_y_copies_selection_or_code_block() {
     app.handle_event(key(KC::Char('y'))).expect("y noop");
     assert_eq!(app.yanked_text(), "");
     assert_eq!(app.status(), "Nothing selected");
-    // Move into the code block (next visual paragraph line).
+    // Move into the code block: in Normal mode the first visual line is
+    // the code card's top border, whose graphemes point at the block
+    // start (the opening fence) — inside the block's source range.
     app.handle_event(key(KC::Down)).expect("down into code");
     assert_eq!(
         app.cursor_byte(),
-        source.find("code line").expect("code line"),
-        "cursor inside the fenced code block"
+        source.find("```").expect("fence"),
+        "cursor on the code card border (block start)"
     );
     app.handle_event(key(KC::Char('y')))
         .expect("y copies code block");

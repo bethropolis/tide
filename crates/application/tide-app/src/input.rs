@@ -18,7 +18,7 @@
 //! key from the document.
 
 use tide_buffer_api::{SourceRange, TextBuffer};
-use tide_hit_test::{CellPosition, position_of_source, source_at};
+use tide_hit_test::{CellPosition, position_of_source_snapped, source_at};
 use tide_markdown_api::MarkdownParser;
 use tide_terminal_api::{KeyCode, KeyEvent, TerminalEvent};
 use tide_text::{next_grapheme_boundary, prev_grapheme_boundary};
@@ -574,7 +574,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             }
             EditorAction::MoveHome(extend) => {
                 self.prepare_move(extend);
-                if let Some(pos) = position_of_source(&self.model, self.cursor)
+                if let Some(pos) = position_of_source_snapped(&self.model, self.cursor)
                     && let Some(byte) = source_at(
                         &self.model,
                         CellPosition {
@@ -590,7 +590,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             EditorAction::MoveEnd(extend) => {
                 self.prepare_move(extend);
                 let end = self.buffer.byte_len();
-                if let Some(pos) = position_of_source(&self.model, self.cursor) {
+                if let Some(pos) = position_of_source_snapped(&self.model, self.cursor) {
                     let col = self.model.width;
                     self.cursor = source_at(
                         &self.model,

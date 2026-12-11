@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use tide_buffer_api::{SourceRange, TextBuffer};
 use tide_document::{Block, BlockKind, InlineKind, TaskState};
 use tide_history::History;
-use tide_hit_test::{CellPosition, position_of_source, source_at};
+use tide_hit_test::{CellPosition, position_of_source_snapped, source_at};
 use tide_markdown_api::MarkdownParser;
 use tide_types::ByteOffset;
 
@@ -450,7 +450,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     }
 
     pub(crate) fn move_visual(&mut self, delta_lines: isize) {
-        let Some(pos) = position_of_source(&self.model, self.cursor) else {
+        let Some(pos) = position_of_source_snapped(&self.model, self.cursor) else {
             return;
         };
         // Skip lines with no source coverage (e.g. blank separator lines
