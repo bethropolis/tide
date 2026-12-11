@@ -10,6 +10,92 @@ pub use events::{
     KeyCode, KeyEvent, KeyKind, Modifiers, MouseButton, MouseEvent, MouseEventKind, TerminalEvent,
 };
 
+/// Whether a terminal capability is supported.
+///
+/// Detection/probing is Phase 4 work; this slice lands the types only,
+/// so freshly built values are [`Support::Unknown`] until an adapter
+/// (or config override) fills them in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Support {
+    /// The capability is present.
+    Yes,
+    /// The capability is absent.
+    No,
+    /// Support has not been determined yet.
+    #[default]
+    Unknown,
+}
+
+/// Which grapheme-width semantics the terminal uses.
+///
+/// Reserved for now and refined in Phase 4 (see the grapheme-width
+/// acceptance battery): [`UnicodeWidthProfile::Unknown`] means no
+/// profile has been selected/detected yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UnicodeWidthProfile {
+    /// No width profile selected or detected yet.
+    #[default]
+    Unknown,
+    /// Standard width semantics (to be pinned by the Phase 4 battery).
+    Standard,
+}
+
+/// Backend-neutral record of what the terminal can do.
+///
+/// Pure data with no provider types. Detection is adapter-owned and
+/// lands in Phase 4; until then every field is
+/// [`Support::Unknown`] / [`UnicodeWidthProfile::Unknown`] (the
+/// [`Default`] impl), which consumers must treat as "fall back to the
+/// safe behaviour", never as support.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TerminalCapabilities {
+    /// 24-bit colour (`COLORTERM=truecolor` / direct colour escapes).
+    pub true_color: Support,
+    /// Styled (coloured / shaped) underlines.
+    pub styled_underlines: Support,
+    /// Synchronized output (DEC mode 2026 framing).
+    pub synchronized_output: Support,
+    /// Kitty keyboard protocol (progressive key enhancement).
+    pub kitty_keyboard: Support,
+    /// Programmable cursor styles (DECSCUSR).
+    pub cursor_style: Support,
+    /// OSC 8 hyperlinks.
+    pub osc8_hyperlinks: Support,
+    /// OSC 52 clipboard access.
+    pub osc52_clipboard: Support,
+    /// Kitty graphics protocol.
+    pub kitty_graphics: Support,
+    /// Sixel graphics.
+    pub sixel: Support,
+    /// SGR-encoded mouse reporting.
+    pub mouse_sgr: Support,
+    /// Terminal focus gained/lost events.
+    pub focus_events: Support,
+    /// Bracketed paste.
+    pub bracketed_paste: Support,
+    /// Grapheme-width profile in effect (reserved; see
+    /// [`UnicodeWidthProfile`]).
+    pub unicode_width_profile: UnicodeWidthProfile,
+}
+
+/// The shape the terminal cursor should take, backend-neutral.
+///
+/// Requested via [`Terminal::set_cursor_shape`]; backends degrade to
+/// the terminal-default cursor when `cursor_style` support is absent
+/// (capability gating is Phase 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TerminalCursorShape {
+    /// Solid block.
+    #[default]
+    Block,
+    /// Vertical bar.
+    Bar,
+    /// Underline.
+    Underline,
+    /// No cursor drawn.
+    Hidden,
+}
+
 /// Terminal backend errors.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TerminalError {
@@ -38,6 +124,20 @@ pub trait Terminal: Send {
     /// Current terminal size in cells `(width, height)`. May be
     /// queried before `start`.
     fn size(&self) -> Result<(u16, u16), TerminalError>;
+
+    /// Requests a cursor shape.
+    ///
+    /// The default implementation is a no-op returning `Ok(())`, so
+    /// existing backends/fakes keep compiling unchanged; backends
+    /// with programmable cursors override it (capability gating via
+    /// [`TerminalCapabilities::cursor_style`] is Phase 4 — shapes
+    /// degrade to the default cursor when unsupported). `Hidden`
+    /// asks the backend not to draw a cursor. Like drawing, this
+    /// writes to the terminal, so backends may require `start`ed
+    /// and return [`TerminalError::NotStarted`] otherwise.
+    fn set_cursor_shape(&mut self, _shape: TerminalCursorShape) -> Result<(), TerminalError> {
+        Ok(())
+    }
 
     /// Blocks until the next terminal event. Requires `start`ed.
     fn next_event(&mut self) -> Result<TerminalEvent, TerminalError>;
@@ -73,6 +173,45 @@ mod tests {
             TerminalError::NotStarted.to_string(),
             "terminal not started"
         );
+    }
+
+    #[test]
+    fn capabilities_default_to_unknown() {
+        let caps = TerminalCapabilities::default();
+        assert_eq!(caps.true_color, Support::Unknown);
+        assert_eq!(caps.styled_underlines, Support::Unknown);
+        assert_eq!(caps.synchronized_output, Support::Unknown);
+        assert_eq!(caps.kitty_keyboard, Support::Unknown);
+        assert_eq!(caps.cursor_style, Support::Unknown);
+        assert_eq!(caps.osc8_hyperlinks, Support::Unknown);
+        assert_eq!(caps.osc52_clipboard, Support::Unknown);
+        assert_eq!(caps.kitty_graphics, Support::Unknown);
+        assert_eq!(caps.sixel, Support::Unknown);
+        assert_eq!(caps.mouse_sgr, Support::Unknown);
+        assert_eq!(caps.focus_events, Support::Unknown);
+        assert_eq!(caps.bracketed_paste, Support::Unknown);
+        assert_eq!(caps.unicode_width_profile, UnicodeWidthProfile::Unknown);
+        assert_eq!(Support::default(), Support::Unknown);
+        assert_eq!(UnicodeWidthProfile::default(), UnicodeWidthProfile::Unknown);
+        // Copy + explicit values round-trip.
+        let known = TerminalCapabilities {
+            true_color: Support::Yes,
+            unicode_width_profile: UnicodeWidthProfile::Standard,
+            ..caps
+        };
+        assert_eq!(known.true_color, Support::Yes);
+        assert_eq!(
+            caps.true_color,
+            Support::Unknown,
+            "original unchanged (Copy)"
+        );
+    }
+
+    #[test]
+    fn cursor_shape_defaults_to_block() {
+        assert_eq!(TerminalCursorShape::default(), TerminalCursorShape::Block);
+        assert_ne!(TerminalCursorShape::Bar, TerminalCursorShape::Underline);
+        assert_ne!(TerminalCursorShape::Hidden, TerminalCursorShape::Block);
     }
 
     #[test]
@@ -116,5 +255,9 @@ mod tests {
         stub.start().expect("start");
         assert!(stub.next_event().is_ok());
         assert_eq!(stub.next_event_timeout(Duration::ZERO), Ok(None));
+        // set_cursor_shape has a default no-op: impls that do not
+        // override it keep compiling and succeed.
+        assert_eq!(stub.set_cursor_shape(TerminalCursorShape::Bar), Ok(()));
+        assert_eq!(stub.set_cursor_shape(TerminalCursorShape::Hidden), Ok(()));
     }
 }

@@ -2,8 +2,10 @@
 
 Theme and visual-style definitions. A `Style` is a framework-independent
 description: `Style { foreground: Option<Rgb>, background: Option<Rgb>,
-attributes: Attributes }` (true-colour `Rgb` triples, `None` = terminal
-default; `Attributes` is a bold/italic/dim/underlined bitflags set).
+attributes: Attributes, underline_color: Option<Rgb>,
+underline_style: UnderlineStyle }` (true-colour `Rgb` triples, `None` =
+terminal default; `Attributes` is a
+bold/italic/dim/underlined/strikethrough bitflags set).
 There is deliberately no `reversed` flag: selection is the `selection`
 style with an explicit foreground/background pair. A `Theme` maps
 semantic style names to `Style`s (`Theme::dark()` / `Theme::light()` are

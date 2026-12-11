@@ -3,13 +3,20 @@
 //! are dropped (`None`); everything else is preserved verbatim
 //! (including degenerate resize sizes and empty paste payloads).
 
+use crossterm::cursor::SetCursorStyle;
 use crossterm::event::{
     Event as CrosstermEvent, KeyCode as CrosstermKeyCode, KeyEventKind, KeyModifiers,
     MouseButton as CrosstermMouseButton, MouseEventKind as CrosstermMouseKind,
 };
 use tide_terminal_api::{
-    KeyCode, KeyEvent, KeyKind, Modifiers, MouseButton, MouseEvent, MouseEventKind, TerminalEvent,
+    KeyCode, KeyEvent, KeyKind, Modifiers, MouseButton, MouseEvent, MouseEventKind,
+    TerminalCursorShape, TerminalEvent,
 };
+
+/// Crossterm 0.29 names this type `SetCursorStyle` (there is no
+/// `CursorStyle` type); the alias keeps the mapping vocabulary
+/// (`cursor_style_for`) aligned with the Tide-side shape names.
+type CursorStyle = SetCursorStyle;
 
 pub(crate) fn map_event(event: CrosstermEvent) -> Option<TerminalEvent> {
     match event {
@@ -76,6 +83,21 @@ fn map_modifiers(m: KeyModifiers) -> Modifiers {
         out = out.union(Modifiers::SUPER);
     }
     out
+}
+
+/// Maps a Tide cursor shape to the matching steady crossterm style.
+///
+/// `None` means [`TerminalCursorShape::Hidden`]: visibility is a
+/// separate command (`Hide`), not a style, so the caller executes
+/// `Hide` for that shape. Note crossterm spells the underline
+/// variant `SteadyUnderScore`.
+pub(crate) fn cursor_style_for(shape: TerminalCursorShape) -> Option<CursorStyle> {
+    match shape {
+        TerminalCursorShape::Block => Some(CursorStyle::SteadyBlock),
+        TerminalCursorShape::Bar => Some(CursorStyle::SteadyBar),
+        TerminalCursorShape::Underline => Some(CursorStyle::SteadyUnderScore),
+        TerminalCursorShape::Hidden => None,
+    }
 }
 
 fn map_key_code(code: CrosstermKeyCode) -> KeyCode {
@@ -276,6 +298,25 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         });
         assert_eq!(map_event(right), None);
+    }
+
+    #[test]
+    fn cursor_shapes_map_to_steady_styles_hidden_is_none() {
+        assert_eq!(
+            cursor_style_for(TerminalCursorShape::Block),
+            Some(CursorStyle::SteadyBlock)
+        );
+        assert_eq!(
+            cursor_style_for(TerminalCursorShape::Bar),
+            Some(CursorStyle::SteadyBar)
+        );
+        assert_eq!(
+            cursor_style_for(TerminalCursorShape::Underline),
+            Some(CursorStyle::SteadyUnderScore)
+        );
+        // Hidden is visibility (`Hide`), not a style: the caller
+        // executes `Hide` when this returns `None`.
+        assert_eq!(cursor_style_for(TerminalCursorShape::Hidden), None);
     }
 
     #[test]

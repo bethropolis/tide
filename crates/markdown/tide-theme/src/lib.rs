@@ -14,5 +14,5 @@
 mod style;
 pub mod style_name;
 mod theme;
-pub use style::{Attributes, Rgb, Style};
+pub use style::{Attributes, Rgb, Style, UnderlineStyle};
 pub use theme::Theme;
