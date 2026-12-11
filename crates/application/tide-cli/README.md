@@ -12,4 +12,8 @@ the explorer there and opens an empty, unbound buffer; with no
 argument the explorer roots at the current directory. It resolves the
 configuration, builds the terminal and application via
 `tide-bootstrap`, runs the event loop, and saves the session and the
-multi-root workspace on clean exit (warnings only on failure).
+multi-root workspace on clean exit (warnings only on failure). After
+each frame it applies the view's cursor shape (`Hidden` when none).
+Startup opens an existing file in Normal mode and starts in Insert
+mode with no file; Esc no longer quits (Ctrl+Q quits). External links
+open via `xdg-open` on Unix.

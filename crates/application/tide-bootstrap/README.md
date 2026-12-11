@@ -34,3 +34,9 @@ startup explorer root to the front as primary (`resolve_workspace`);
 the explorer tree itself still builds from the startup root alone.
 `Workspace`/`default_workspace_path` are re-exported for the CLI,
 which saves via `App::save_workspace_to` on clean exit.
+
+On Unix, `build_app_with_config` wires an external-link opener that
+spawns `xdg-open` with the URL as a single argv entry (never via a
+shell); non-Unix targets leave the opener unset. Startup mode is
+Normal for an existing file and Insert with no file; Esc no longer
+quits (Ctrl+Q quits).
