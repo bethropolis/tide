@@ -26,3 +26,11 @@ roots it at the file's parent (the current directory for a bare
 relative filename); with no argument it roots at the current
 directory, even if a restored document elsewhere opens in the buffer.
 Watcher-driven refreshes preserve the startup tree root.
+
+Workspace restore/save (`workspace.toml`, same config-dir rules as the
+session): `build_app_with_config` loads it non-fatally (even with an
+explicit path), prunes roots that no longer exist, and moves the
+startup explorer root to the front as primary (`resolve_workspace`);
+the explorer tree itself still builds from the startup root alone.
+`Workspace`/`default_workspace_path` are re-exported for the CLI,
+which saves via `App::save_workspace_to` on clean exit.

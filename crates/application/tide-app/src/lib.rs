@@ -18,6 +18,7 @@
 //! - `palette` — fuzzy palette filtering, paging, modal keys/clicks.
 //! - `explorer` — explorer sidebar tree, navigation, refresh.
 //! - `session` — per-document view-state restore/save.
+//! - `workspace` — multi-root workspace state restore/save.
 //! - `edit` — editing operations (insert/delete/clipboard/tasks/save/open).
 //! - `view` — render-model building, cursor visibility, status, overlay.
 //! - `types` — [`AppError`], [`Action`], and palette state.
@@ -31,6 +32,7 @@ mod palette;
 mod session;
 mod types;
 mod view;
+mod workspace;
 
 #[cfg(test)]
 mod tests;

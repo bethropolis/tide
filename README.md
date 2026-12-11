@@ -50,11 +50,14 @@ bash scripts/check-dependency-boundaries.sh
 tide --config <path> [file]
 ```
 
-Without `--config`, Tide loads `$XDG_CONFIG_HOME/tide/config.toml` when
-`XDG_CONFIG_HOME` is set and non-empty, else `$HOME/.config/tide/config.toml`,
-when that file exists; otherwise it uses defaults. A missing `--config` file
-yields defaults (via `tide_config_toml::load`); invalid TOML or invalid
-values are errors.
+Configuration is layered, lowest precedence first: built-in defaults,
+then the per-user file (`$XDG_CONFIG_HOME/tide/config.toml` when
+`XDG_CONFIG_HOME` is set and non-empty, else `$HOME/.config/tide/config.toml`)
+when it exists, then the `--config` file as an overlay. Keys a layer
+sets replace the lower layers'; keys it omits keep their values. A
+missing `--config` file contributes no layer (the per-user config stays
+in effect). Invalid TOML or invalid values in any layer are errors
+naming that layer's file.
 
 Known keys (all optional, missing keys take defaults):
 

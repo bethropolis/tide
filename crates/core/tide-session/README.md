@@ -7,6 +7,14 @@ state (`DocumentViewState`). The `store` module persists it as
 `session.toml` (`load_session` / `save_session`, `snapshot()` /
 `Session::restore`) under the config directory.
 
+Writes (`save_session`) are atomic-ish (temporary sibling file in the
+same directory, renamed over the target), but there is no lock, so
+concurrent saves are last-writer-wins. A symlinked target path is
+written through to its target (the link is preserved) and an existing
+file's Unix permissions are carried over to the replacement; other
+hard links to the old file are not updated (the rename replaces the
+directory entry, as with any atomic-write-by-rename).
+
 ## View-state coordinates and on-disk compatibility
 
 `DocumentViewState::cursor_byte` / `anchor_byte` are

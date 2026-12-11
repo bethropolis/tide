@@ -29,6 +29,12 @@ instead, opt out in the configuration:
 file_icons = false
 ```
 
+Multi-root workspace state (`tide_workspace::Workspace`) is held by the
+app (`workspace()` / `with_workspace` / `add_workspace_root` /
+`save_workspace_to`, persisted pruned of missing roots like the
+session). It is restored and saved by the composition root/CLI; the
+explorer tree still builds from the single startup root alone.
+
 Wave-2 notes (typed coordinates & shared geometry):
 
 - Source positions crossing into `tide-text`, `tide-history`,

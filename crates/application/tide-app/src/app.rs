@@ -20,6 +20,7 @@ use tide_search_api::FuzzyMatcher;
 use tide_session::Session;
 use tide_syntax_api::SyntaxHighlighter;
 use tide_types::{ByteOffset, Revision};
+use tide_workspace::Workspace;
 
 use crate::types::{AppError, PaletteState};
 
@@ -68,6 +69,12 @@ pub struct App<B: TextBuffer, P: MarkdownParser> {
     /// view states (cursor/selection-anchor/scroll) used to restore
     /// the editor exactly where it was left.
     pub(crate) session: Session,
+    /// Multi-root workspace state: ordered project roots restored by
+    /// the composition root and persisted on clean exit (see the
+    /// `workspace` module). The explorer tree still roots at the
+    /// single startup root, so this is the persistence half of
+    /// multiple roots, not a multi-tree UI.
+    pub(crate) workspace: Workspace,
     /// Optional fuzzy matcher for the palette; `None` falls back to
     /// substring filtering.
     pub(crate) matcher: Option<Arc<dyn FuzzyMatcher>>,
@@ -125,6 +132,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             layout_cache: LayoutCache::new(),
             syntax_epoch: 0,
             session,
+            workspace: Workspace::new(),
             matcher: None,
             show_explorer: false,
             explorer: None,

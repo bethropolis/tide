@@ -17,8 +17,9 @@ struct TideCli {
     #[usage(arg, value_hint = usage_rs::ValueHint::FilePath)]
     file: Option<PathBuf>,
 
-    /// Configuration file to load (default: $XDG_CONFIG_HOME/tide/config.toml
-    /// or ~/.config/tide/config.toml when present).
+    /// Configuration file to load as an overlay over the per-user config
+    /// ($XDG_CONFIG_HOME/tide/config.toml or ~/.config/tide/config.toml
+    /// when present) and the built-in defaults.
     #[usage(long, value_hint = usage_rs::ValueHint::FilePath)]
     config: Option<PathBuf>,
 }
@@ -56,21 +57,46 @@ fn report_cli_error(err: &usage_rs::Error<'_, '_>, argv: &[&std::ffi::OsStr]) ->
     }
 }
 
-/// Resolves the effective configuration: the `--config` path when given
-/// (a missing file yields defaults via `tide_config_toml::load`), else
-/// the per-user config file when it exists
-/// (`$XDG_CONFIG_HOME/tide/config.toml`, or `~/.config/tide/config.toml`),
-/// else defaults.
-fn resolve_config(flag: Option<PathBuf>) -> anyhow::Result<tide_config_toml::Config> {
-    // An explicit `--config` path always loads (missing = defaults via
-    // `tide_config_toml::load`); otherwise the per-user config loads
-    // only when it exists.
-    let path = flag.or_else(|| default_config_path().filter(|p| p.exists()));
-    match path {
-        Some(path) => tide_config_toml::load(&path)
+/// Resolves the effective configuration as layered overlays, lowest
+/// precedence first:
+///
+/// 1. the built-in defaults,
+/// 2. the per-user config file (`user`) when present,
+/// 3. the explicit `--config` file (`flag`) when given.
+///
+/// Keys a layer sets replace the lower layers'; keys it omits keep the
+/// lower layers' values. The per-user layer loads via
+/// `tide_config_toml::load` (a missing file yields the defaults), the
+/// `--config` layer via `tide_config_toml::load_merged_over` (a missing
+/// file contributes no layer, leaving the per-user config in effect —
+/// unlike the pre-layering behaviour, where an explicit `--config`
+/// path replaced the per-user config entirely). An unreadable,
+/// malformed, or invalid file in any layer is an error naming that
+/// layer's path, so a broken per-user config surfaces even when
+/// `--config` is given.
+fn layered_config(
+    flag: Option<&Path>,
+    user: Option<&Path>,
+) -> anyhow::Result<tide_config_toml::Config> {
+    let base = match user {
+        Some(path) => tide_config_toml::load(path)
+            .with_context(|| format!("failed to load config {}", path.display()))?,
+        None => tide_config_toml::Config::default(),
+    };
+    match flag {
+        Some(path) => tide_config_toml::load_merged_over(path, &base)
             .with_context(|| format!("failed to load config {}", path.display())),
-        None => Ok(tide_config_toml::Config::default()),
+        None => Ok(base),
     }
+}
+
+/// Resolves the effective configuration for startup: [`layered_config`]
+/// with the `--config` flag over the per-user config file when it
+/// exists (`$XDG_CONFIG_HOME/tide/config.toml`, or
+/// `~/.config/tide/config.toml`), else over the defaults alone.
+fn resolve_config(flag: Option<PathBuf>) -> anyhow::Result<tide_config_toml::Config> {
+    let user = default_config_path().filter(|p| p.exists());
+    layered_config(flag.as_deref(), user.as_deref())
 }
 
 /// `$XDG_CONFIG_HOME/tide/config.toml` when `XDG_CONFIG_HOME` is set and
@@ -174,24 +200,27 @@ fn main() -> anyhow::Result<()> {
     let stop_result = terminal.stop().context("failed to restore terminal");
 
     // Clean exit (the run loop returned the app via Ctrl+Q/Esc):
-    // persist the session once the terminal stop has been attempted.
-    // A failed save is a warning on stderr only — it must never fail
-    // the exit code — and a failed stop must not lose the session
-    // either: `finish_after_stop` saves first, then propagates the
-    // stop error. An editor error from `run` itself still propagates
-    // first (no session save on failure, as before).
+    // persist the session and workspace once the terminal stop has
+    // been attempted. A failed save is a warning on stderr only — it
+    // must never fail the exit code — and a failed stop must not lose
+    // either either: `finish_after_stop` saves first, then propagates
+    // the stop error. An editor error from `run` itself still
+    // propagates first (no save on failure, as before).
     let app = result?;
     finish_after_stop(stop_result, app, |app| {
         if let Err(err) = app.save_session_to(&tide_bootstrap::default_session_path()) {
             eprintln!("warning: failed to save session: {err}");
         }
+        if let Err(err) = app.save_workspace_to(&tide_bootstrap::default_workspace_path()) {
+            eprintln!("warning: failed to save workspace: {err}");
+        }
     })
 }
 
-/// Saves the session (via `save`) when the run loop exited cleanly,
-/// then propagates the terminal-stop result: a stop failure is
-/// reported to the caller but never prevents the session save that
-/// precedes it.
+/// Saves the session and workspace (via `save`) when the run loop
+/// exited cleanly, then propagates the terminal-stop result: a stop
+/// failure is reported to the caller but never prevents the saves
+/// that precede it.
 fn finish_after_stop<F>(
     stop_result: anyhow::Result<()>,
     app: Option<tide_bootstrap::EditorApp>,
@@ -434,6 +463,129 @@ mod tests {
         assert!(
             session_path.exists(),
             "session must be persisted despite the stop failure"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn config_temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tide-cli-test-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        dir
+    }
+
+    fn write_config(dir: &Path, name: &str, text: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, text).expect("write config fixture");
+        path
+    }
+
+    #[test]
+    fn layered_flag_overrides_user_which_overrides_defaults() {
+        let dir = config_temp_dir("layered");
+        let user = write_config(
+            &dir,
+            "user.toml",
+            "theme = \"light\"\n[editor]\ntab_width = 2\nscroll_off = 9\n",
+        );
+        let flag = write_config(&dir, "flag.toml", "[editor]\ntab_width = 8\n");
+
+        let config = layered_config(Some(&flag), Some(&user)).expect("layered config");
+        // Set by the flag layer, by the user layer, and by neither.
+        assert_eq!(config.editor.tab_width, 8, "flag layer wins");
+        assert_eq!(config.editor.scroll_off, 9, "user layer kept");
+        assert_eq!(config.theme, "light", "user layer kept");
+        assert!(config.editor.file_icons, "falls back to the default");
+        assert_eq!(config.log_level, "info", "falls back to the default");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn layered_without_flag_uses_user_over_defaults() {
+        let dir = config_temp_dir("layered-no-flag");
+        let user = write_config(&dir, "user.toml", "theme = \"light\"\n");
+
+        let config = layered_config(None, Some(&user)).expect("layered config");
+        assert_eq!(config.theme, "light");
+        assert_eq!(config.editor.tab_width, 4, "missing keys keep defaults");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn layered_missing_flag_file_keeps_user_layer() {
+        let dir = config_temp_dir("layered-missing-flag");
+        let user = write_config(&dir, "user.toml", "theme = \"light\"\n");
+
+        // A missing `--config` file contributes no layer (it does not
+        // reset the configuration to the defaults).
+        let config =
+            layered_config(Some(&dir.join("nope.toml")), Some(&user)).expect("layered config");
+        assert_eq!(config.theme, "light");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn layered_flag_over_defaults_when_no_user_layer() {
+        let dir = config_temp_dir("layered-no-user");
+        let flag = write_config(&dir, "flag.toml", "[editor]\ntab_width = 7\n");
+
+        let config = layered_config(Some(&flag), None).expect("layered config");
+        assert_eq!(config.editor.tab_width, 7);
+        assert_eq!(config.theme, "default");
+        assert_eq!(
+            layered_config(None, None).expect("defaults only"),
+            tide_config_toml::Config::default()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn layered_invalid_flag_errors_naming_flag_path() {
+        let dir = config_temp_dir("layered-bad-flag");
+        let flag = write_config(&dir, "flag.toml", "theme = [\n");
+
+        let err = layered_config(Some(&flag), None).expect_err("malformed flag must fail");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains(&flag.display().to_string()),
+            "error must name the flag path: {message}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn layered_invalid_user_errors_even_with_valid_flag() {
+        let dir = config_temp_dir("layered-bad-user");
+        let user = write_config(&dir, "user.toml", "theme = [\n");
+        let flag = write_config(&dir, "flag.toml", "[editor]\ntab_width = 8\n");
+
+        // The user layer loads first, so its failure surfaces even
+        // though the flag layer is fine.
+        let err = layered_config(Some(&flag), Some(&user)).expect_err("malformed user must fail");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains(&user.display().to_string()),
+            "error must name the user path: {message}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn layered_invalid_overlay_value_errors() {
+        let dir = config_temp_dir("layered-bad-value");
+        let user = write_config(&dir, "user.toml", "theme = \"light\"\n");
+        let flag = write_config(&dir, "flag.toml", "[editor]\ntab_width = 0\n");
+
+        let err = layered_config(Some(&flag), Some(&user)).expect_err("tab_width 0 must fail");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("tab_width"),
+            "error must name the field: {message}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

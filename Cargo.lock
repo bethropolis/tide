@@ -1411,6 +1411,7 @@ dependencies = [
  "tide-terminal-api",
  "tide-text",
  "tide-types",
+ "tide-workspace",
 ]
 
 [[package]]
@@ -1438,6 +1439,7 @@ dependencies = [
  "tide-walker-ignore",
  "tide-watch-api",
  "tide-watch-notify",
+ "tide-workspace",
  "tracing",
  "tracing-subscriber",
 ]

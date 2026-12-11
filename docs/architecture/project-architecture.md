@@ -423,9 +423,10 @@ update it when wiring changes, and keep claims greppable in source.
 | Mouse click/drag/wheel | `tide-terminal-crossterm` (`EnableMouseCapture`, event mapping) → `tide-app::handle_mouse` |
 | System clipboard with internal-yank fallback | `tide-clipboard-arboard` via `tide-bootstrap::build_app_with_config` (`ArboardClipboard::new()` as the probe + `choose_clipboard`, in-memory fallback); `tide-app::{copy_or_cut, paste_source}` |
 | Syntax highlighting (code blocks) | `tide-syntax-syntect` → `tide-layout::layout_with_syntax` in `App::refresh` |
-| Config load (`--config`, else XDG/`~/.config` path if present) | `tide-cli::resolve_config`; `editor.tab_width` reaches `LayoutOptions` |
+| Config load, layered (defaults < per-user XDG/`~/.config` file when present < `--config` overlay; missing flag file contributes no layer; a broken layer errors naming its path) | `tide-cli::layered_config` (via `resolve_config`) over `tide-config-toml::{load, load_merged_over}` / `ConfigOverlay::apply_to`; `editor.tab_width` reaches `LayoutOptions` |
 | Watch reload + list refresh (non-recursive parent dir, re-aimed on file change, bursts coalesced) | `tide-watch-notify` via `tide-bootstrap::watcher()`; loop in `tide-cli::run` rebuilds explorer/palette lists on any burst and reloads via `App::handle_external_change` on a current-file match (never clobbers a modified buffer) |
 | Session restore/save (`tide-session`, `session.toml` under the config dir, `./.tide/session.toml` fallback) | `tide-bootstrap` restores the active existing document (explicit CLI path wins, deleted files filtered, view state snapped/clamped); `tide-cli` saves on clean exit after terminal restore; save errors warn without affecting exit code; `App::save_session_to` persists a snapshot pruned of paths that no longer exist (`SessionSnapshot::pruned`), leaving the live session untouched |
+| Workspace restore/save (`tide-workspace`, `workspace.toml`, same path rules) | `tide-bootstrap` restores non-fatally (even with an explicit path), prunes missing roots, and moves the startup explorer root to the front as primary (`resolve_workspace`); `App` holds the `Workspace` (`with_workspace`/`add_workspace_root`); `tide-cli` saves on clean exit via `App::save_workspace_to` (pruned, live workspace untouched, warn-only on failure). Limitation: the explorer tree still builds from the single startup root alone — multi-root persistence, not yet a multi-tree UI |
 | `LayoutCache` (`tide-layout`) | Wired into `App::refresh` with a caller-supplied syntax epoch (bumped when the highlighter setter runs); `App::layout_cache_stats()` exposes hit/miss counters |
 | Parse cache (`tide-markdown-api::CachingParser`) | Wired into `App::refresh`, keyed by (revision, source hash, length), capacity 2; `App::parse_cache_stats()` exposes hit/miss counters. Any source change still reparses the full document — there is no incremental parse |
 | Clipboard fallback | `tide-bootstrap` probes arboard and falls back to in-memory `MemoryClipboard` when headless |
@@ -435,8 +436,6 @@ update it when wiring changes, and keep claims greppable in source.
 
 | Feature | State |
 |---|---|
-| Workspace persistence (`tide-workspace`, `workspace.toml`, same path rules) | Ordered root model + atomic TOML store exist; the app has no multi-root concept and does not load or save it. |
-| Config overlay/merge (`ConfigOverlay::apply_to`, `load_merged_over`) | Implemented and tested in `tide-config-model`/`tide-config-toml`. The CLI loads one file over defaults; no layered startup merge. |
 | Plugins (`tide-plugin-api`, `tide-plugin-host`) | Manifest/contribution types and a capability grant-checking in-process registry (`register`, `resolve_command`, `ensure_subscribed`). **No plugin code is executed** — there is no runtime, loader, or I/O, and the app does not construct a host. |
 | `tide-vfs-std` beyond startup | Used by `tide-bootstrap` for the walker fallback listing; the app itself does not hold a `VirtualFileSystem`. |
 

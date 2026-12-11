@@ -1,8 +1,9 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use tide_buffer_api::{ByteOffset, SourceRange};
 use tide_session::{DocumentViewState, Session};
 use tide_terminal_api::TerminalEvent;
+use tide_workspace::Workspace;
 
 use crate::{Action, App};
 use tide_buffer_crop::CropBuffer;
@@ -1400,6 +1401,49 @@ fn session_save_prunes_paths_that_no_longer_exist() {
     );
     // The live session is untouched by persisting a pruned snapshot.
     assert!(app.session().is_open(&ghost), "{:?}", app.session());
+}
+
+#[test]
+fn workspace_defaults_empty_and_add_root_dedupes() {
+    let mut app = make_app("hi");
+    assert!(app.workspace().is_empty(), "fresh app has no roots yet");
+    assert!(app.add_workspace_root("/work/a"));
+    assert!(!app.add_workspace_root("/work/a/"), "trailing-slash dup");
+    assert!(app.add_workspace_root("/work/b"));
+    assert_eq!(
+        app.workspace().roots(),
+        [PathBuf::from("/work/a"), PathBuf::from("/work/b")].as_slice()
+    );
+    // Builder wiring replaces the workspace wholesale.
+    let app = make_app("hi").with_workspace(Workspace::with_roots(["/only"]));
+    assert_eq!(app.workspace().primary_root(), Some(Path::new("/only")));
+}
+
+#[test]
+fn workspace_save_prunes_missing_roots_and_round_trips() {
+    let dir = unique_temp_dir("workspace-prune");
+    let real = dir.join("real-root");
+    let ghost = dir.join("ghost-root");
+    std::fs::create_dir_all(&real).expect("mkdir real root");
+    let workspace_path = dir.join("workspace.toml");
+
+    let app = make_app("hi").with_workspace(Workspace::with_roots([ghost.clone(), real.clone()]));
+
+    app.save_workspace_to(&workspace_path)
+        .expect("save workspace");
+    let loaded = tide_workspace::load_workspace_snapshot(&workspace_path)
+        .expect("load workspace")
+        .expect("workspace present");
+    assert_eq!(loaded.roots, vec![real.clone()], "{loaded:?}");
+    assert_eq!(
+        tide_workspace::load_restored_workspace(&workspace_path)
+            .expect("load restored")
+            .expect("workspace present"),
+        Workspace::with_roots([real.clone()])
+    );
+    // The live workspace is untouched by persisting a pruned snapshot.
+    assert!(app.workspace().contains(&ghost), "{:?}", app.workspace());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

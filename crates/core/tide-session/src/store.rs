@@ -14,9 +14,13 @@
 //!
 //! Writes go to a temporary sibling file in the same directory and are
 //! then renamed over the target, so a crash mid-write cannot leave a
-//! truncated session file behind (same-filesystem rename).
+//! truncated session file behind (same-filesystem rename). A symlinked
+//! `path` is written through to its target (the link is preserved) and
+//! an existing file's Unix permissions are carried over to the
+//! replacement, mirroring `tide-config-toml`'s writer.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::{Session, SessionSnapshot};
@@ -85,7 +89,11 @@ impl SessionSnapshot {
 
 /// Saves `snapshot` to `path` atomically-ish: the parent directory is
 /// created if needed, the TOML is written to a temporary sibling
-/// file, then renamed over `path`.
+/// file, then renamed over `path`. A symlinked `path` is written
+/// through to its target (the link itself is preserved), and an
+/// existing file's Unix permissions are carried over to the
+/// replacement. There is no lock, so concurrent saves are
+/// last-writer-wins.
 ///
 /// # Errors
 ///
@@ -174,12 +182,33 @@ pub fn default_session_path() -> PathBuf {
     session_path_with_config_dir(config_dir.as_deref())
 }
 
+/// Process-local counter making temporary names unique even for
+/// concurrent saves that land on the same nanosecond timestamp.
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Writes `contents` to a temporary sibling of `path` in the same
+/// directory, then renames it over `path` (mirrors the `atomic_write`
+/// helper in `tide-config-toml`, except that — per this store's
+/// contract — a missing parent directory is created rather than an
+/// error). The temporary name carries the process id, a nanosecond
+/// timestamp, and a process-local counter so concurrent saves do not
+/// collide on the temp path (the rename itself is still
+/// last-writer-wins). On failure the temporary file is removed
+/// best-effort.
+///
+/// `path` is first resolved through any symlink chain: the rename
+/// must land on the link *target*, not replace the link itself, so a
+/// symlinked session file (a common dotfiles setup) keeps working as
+/// a link. An existing target's Unix permissions are copied onto the
+/// temporary file before the rename, preserving the mode a plain
+/// truncating write would have kept.
 fn atomic_write(path: &Path, contents: &str) -> std::io::Result<()> {
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    let target = resolve_symlink(path);
+    let parent = target.parent().filter(|p| !p.as_os_str().is_empty());
     if let Some(parent) = parent {
         std::fs::create_dir_all(parent)?;
     }
-    let file_name = path
+    let file_name = target
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| SESSION_FILE_NAME.to_owned());
@@ -187,19 +216,72 @@ fn atomic_write(path: &Path, contents: &str) -> std::io::Result<()> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let temp_name = format!(".{file_name}.tmp-{}-{nanos}", std::process::id());
+    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temp_name = format!(".{file_name}.tmp-{}-{nanos}-{counter}", std::process::id());
     let temp_path = match parent {
         Some(parent) => parent.join(&temp_name),
         None => PathBuf::from(&temp_name),
     };
     let result = (|| -> std::io::Result<()> {
         std::fs::write(&temp_path, contents)?;
-        std::fs::rename(&temp_path, path)
+        copy_permissions(&target, &temp_path)?;
+        std::fs::rename(&temp_path, &target)
     })();
     if result.is_err() {
+        // Best-effort cleanup: the original error is the useful one.
         let _ = std::fs::remove_file(&temp_path);
     }
     result
+}
+
+/// Follows the symlink chain at `path` hop by hop, returning the final
+/// (possibly non-existent) target. Relative link targets resolve
+/// against the directory containing the link. The hop count is
+/// bounded so a symlink loop terminates (returning the last hop)
+/// instead of spinning.
+fn resolve_symlink(path: &Path) -> PathBuf {
+    let mut target = path.to_path_buf();
+    for _ in 0..40 {
+        let Ok(metadata) = std::fs::symlink_metadata(&target) else {
+            break;
+        };
+        if !metadata.file_type().is_symlink() {
+            break;
+        }
+        let Ok(link) = std::fs::read_link(&target) else {
+            break;
+        };
+        target = if link.is_absolute() {
+            link
+        } else {
+            match target.parent().filter(|p| !p.as_os_str().is_empty()) {
+                Some(parent) => parent.join(link),
+                None => link,
+            }
+        };
+    }
+    target
+}
+
+/// Copies `target`'s Unix permission bits onto the temporary file so
+/// the rename does not widen (or narrow) the replaced file's mode.
+/// A missing target (first save) keeps the default mode.
+#[cfg(unix)]
+fn copy_permissions(target: &Path, temp_path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Ok(metadata) = std::fs::metadata(target) else {
+        return Ok(());
+    };
+    let mode = metadata.permissions().mode() & 0o7777;
+    std::fs::set_permissions(temp_path, std::fs::Permissions::from_mode(mode))
+}
+
+/// Permission preservation is a Unix-only concern here; other
+/// platforms keep the temporary file's default permissions.
+#[cfg(not(unix))]
+fn copy_permissions(_target: &Path, _temp_path: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 #[cfg(test)]
@@ -376,6 +458,93 @@ mod tests {
             .collect();
         assert_eq!(entries, ["session.toml"], "no temp files left: {entries:?}");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    fn sorted_dir_entries(dir: &Path) -> Vec<String> {
+        let mut entries: Vec<String> = std::fs::read_dir(dir)
+            .expect("read dir")
+            .map(|entry| {
+                entry
+                    .expect("dir entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        entries.sort();
+        entries
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn save_through_symlink_preserves_link_and_updates_target() {
+        let dir = unique_temp_dir("save-symlink");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let target = dir.join("real-session.toml");
+        let link = dir.join("session.toml");
+        save_session(&target, &SessionSnapshot::default()).expect("save target");
+
+        // Absolute symlink: the rename must land on the target, not
+        // replace the link with a regular file (the dotfiles case).
+        std::os::unix::fs::symlink(&target, &link).expect("create absolute symlink");
+        let updated = rich_snapshot();
+        save_session(&link, &updated).expect("save through absolute symlink");
+        let metadata = std::fs::symlink_metadata(&link).expect("link metadata");
+        assert!(
+            metadata.file_type().is_symlink(),
+            "save replaced the symlink with a regular file"
+        );
+        assert_eq!(std::fs::read_link(&link).expect("read link"), target);
+        assert_eq!(
+            load_session(&target).expect("load target"),
+            Some(updated.clone())
+        );
+        assert_eq!(load_session(&link).expect("load via link"), Some(updated));
+
+        // Relative symlink: resolves against the link's directory.
+        std::fs::remove_file(&link).expect("remove absolute link");
+        std::os::unix::fs::symlink("real-session.toml", &link).expect("create relative symlink");
+        let updated = SessionSnapshot::default();
+        save_session(&link, &updated).expect("save through relative symlink");
+        let metadata = std::fs::symlink_metadata(&link).expect("link metadata");
+        assert!(
+            metadata.file_type().is_symlink(),
+            "save replaced the relative symlink with a regular file"
+        );
+        assert_eq!(load_session(&target).expect("load target"), Some(updated));
+
+        // The temporary sibling is created next to the *target*, so
+        // neither view of the directory may retain one.
+        assert_eq!(
+            sorted_dir_entries(&dir),
+            ["real-session.toml", "session.toml"],
+            "no temp files left"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn save_preserves_existing_file_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = unique_temp_dir("save-permissions");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("session.toml");
+        save_session(&path, &SessionSnapshot::default()).expect("save fixture");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod fixture");
+
+        save_session(&path, &rich_snapshot()).expect("save over 0600 file");
+
+        let mode = std::fs::metadata(&path)
+            .expect("metadata after save")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "save must not change the file's mode");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

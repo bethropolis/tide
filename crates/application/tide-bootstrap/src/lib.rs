@@ -3,12 +3,12 @@
 //! Domain crates depend only on Tide-owned contracts; this crate is where
 //! `crop`, `pulldown-cmark`, `crossterm`, and `ratatui` implementations are
 //! chosen. Feature providers (search, syntax, vfs/walker, config, watch,
-//! clipboard, session) are likewise selected and wired here.
+//! clipboard, session, workspace) are likewise selected and wired here.
 //!
 //! Only the types callers need to name are re-exported: the concrete
 //! terminal and theme (named in `build_terminal` / `draw_frame`
-//! signatures), the app error/action types, and the session path
-//! helper the CLI persists through. Other concrete providers
+//! signatures), the app error/action types, and the session/workspace
+//! path helpers the CLI persists through. Other concrete providers
 //! (clipboard, search, syntax, vfs, walker, watcher) stay private
 //! wiring details selected inside `build_app_with_config`.
 
@@ -16,6 +16,7 @@ pub use tide_app::{Action, AppError};
 pub use tide_session::{Session, default_session_path};
 pub use tide_terminal_crossterm::CrosstermTerminal;
 pub use tide_theme::Theme;
+pub use tide_workspace::{Workspace, default_workspace_path};
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -57,7 +58,10 @@ pub fn build_app(path: Option<PathBuf>, width: u16, height: u16) -> Result<Edito
 /// (empty, unbound buffer; session restore is suppressed), an explicit
 /// file roots it at that file's parent, and with no argument it is the
 /// current directory — even when a restored document elsewhere opens
-/// in the buffer.
+/// in the buffer. The multi-root workspace is restored alongside the
+/// session (see `resolve_workspace`): restored roots that still exist
+/// are kept, and that same startup root becomes the primary root. The
+/// explorer tree still builds from the startup root alone.
 pub fn build_app_with_config(
     path: Option<PathBuf>,
     config: tide_config_model::Config,
@@ -88,6 +92,16 @@ pub fn build_app_with_config(
     } else {
         None
     };
+    // Workspace restore (non-fatal, like the session): roots are not
+    // a document, so unlike the session this loads even with an
+    // explicit path — the startup root is then simply moved to the
+    // front (see `resolve_workspace`). A missing/unreadable/malformed
+    // workspace file means "start from the startup root alone".
+    let restored_workspace =
+        tide_workspace::load_restored_workspace(&tide_workspace::default_workspace_path())
+            .ok()
+            .flatten();
+    let workspace = resolve_workspace(restored_workspace, &root, |p| p.exists());
     let path = if explicit_is_dir {
         None
     } else {
@@ -106,6 +120,7 @@ pub fn build_app_with_config(
     let buffer = CropBuffer::from_text(text);
     let app = TideApp::new(buffer, PulldownParser::new(), path, width, height)?
         .with_config(config)
+        .with_workspace(workspace)
         .with_syntax_highlighter(Arc::new(syntax_highlighter()))
         .with_fuzzy_matcher(Arc::new(fuzzy_matcher()));
     let app = match rebuild_explorer_and_files(&root) {
@@ -172,6 +187,28 @@ fn choose_initial_path(
                 .find(|path| path_exists(path))
                 .cloned()
         })
+}
+
+/// Combines a restored workspace with this launch's startup root:
+///
+/// * restored roots that no longer exist (`exists` is false) are
+///   pruned, mirroring how restored session paths are filtered;
+/// * `startup_root` (the [`initial_explorer_root`] for this launch)
+///   is moved to the front — inserted there when new — so it becomes
+///   the primary root while previously known roots keep their
+///   relative order behind it. It is kept even when it does not exist
+///   (an explicit missing file's parent may be creatable later); the
+///   save path prunes it then if it is still missing.
+/// * with no restored workspace the result is just `startup_root`.
+fn resolve_workspace(
+    restored: Option<Workspace>,
+    startup_root: &Path,
+    exists: impl Fn(&Path) -> bool,
+) -> Workspace {
+    let mut workspace = restored.unwrap_or_default();
+    workspace.prune_missing(exists);
+    workspace.move_to_front(startup_root.to_path_buf());
+    workspace
 }
 
 /// Which clipboard backend the composition root wires, decided by
@@ -535,6 +572,34 @@ mod tests {
         // A missing root rebuilds to None (callers keep old lists).
         assert!(rebuild_explorer_and_files(&dir.join("missing")).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_workspace_prunes_missing_and_moves_startup_root_to_front() {
+        let restored = Workspace::with_roots(["/old/a", "/gone", "/current"]);
+        let workspace = resolve_workspace(Some(restored), Path::new("/current"), |p| {
+            p != Path::new("/gone")
+        });
+        assert_eq!(
+            workspace.roots(),
+            [PathBuf::from("/current"), PathBuf::from("/old/a")].as_slice()
+        );
+
+        // New startup root is inserted at the front; missing startup
+        // root is still kept (the save path prunes it if still gone).
+        let workspace = resolve_workspace(
+            Some(Workspace::with_roots(["/old"])),
+            Path::new("/new"),
+            |_| true,
+        );
+        assert_eq!(
+            workspace.roots(),
+            [PathBuf::from("/new"), PathBuf::from("/old")].as_slice()
+        );
+
+        // No restored workspace: just the startup root.
+        let workspace = resolve_workspace(None, Path::new("/only"), |_| false);
+        assert_eq!(workspace.roots(), [PathBuf::from("/only")].as_slice());
     }
 
     #[test]

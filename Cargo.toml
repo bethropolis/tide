@@ -76,6 +76,7 @@ tide_buffer_crop = { package = "tide-buffer-crop", path = "crates/core/tide-buff
 tide_history = { package = "tide-history", path = "crates/core/tide-history" }
 tide_document = { package = "tide-document", path = "crates/core/tide-document" }
 tide_session = { package = "tide-session", path = "crates/core/tide-session" }
+tide_workspace = { package = "tide-workspace", path = "crates/core/tide-workspace" }
 tide_markdown_api = { package = "tide-markdown-api", path = "crates/markdown/tide-markdown-api" }
 tide_markdown_pulldown = { package = "tide-markdown-pulldown", path = "crates/markdown/tide-markdown-pulldown" }
 tide_layout = { package = "tide-layout", path = "crates/markdown/tide-layout" }

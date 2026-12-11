@@ -24,8 +24,17 @@ Errors are one taxonomy, `ConfigTomlError`: `Io { path, source }`,
 `Parse { path: Option<PathBuf>, source }` (`None` for in-memory strings),
 `ExistingDocumentParse { source }` (render-only), `Invalid(ConfigError)`, and the
 defensive `ValueOutOfRange { field, value }`. Inspect via `path()`, `is_invalid()`,
-and `is_parse()`. The CLI load path (`load`, missing file = defaults) is unchanged.
+and `is_parse()`. The CLI layers the per-user file (`load`, missing
+file = defaults) under an optional `--config` overlay
+(`load_merged_over`); see `tide-cli::layered_config`.
 
-Limitations: writes are plain truncating writes (no atomic rename, no lock);
-parent directory of `path` must exist. Unknown keys survive saves but are not
-visible through the typed `Config` model.
+Limitations: writes are atomic-ish (temporary sibling file in the same
+directory, renamed over the target — the same pattern `tide-session` and
+`tide-workspace` use), but there is no lock, so concurrent saves are
+last-writer-wins; parent directory of `path` must exist (unlike the
+session/workspace stores, `save` does not create it). Unknown keys survive
+saves but are not visible through the typed `Config` model. A symlinked
+`path` is written through to its target (the link is preserved) and an
+existing file's Unix permissions are carried over to the replacement;
+other hard links to the old file are not updated (the rename replaces
+the directory entry, as with any atomic-write-by-rename).

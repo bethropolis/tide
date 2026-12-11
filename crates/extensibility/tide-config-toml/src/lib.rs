@@ -15,13 +15,18 @@
 //!   only the known keys. An existing file that does not parse is an error
 //!   and is left untouched.
 //!
-//! Writes are a plain truncating write, not an atomic rename; see the
-//! crate README for limitations.
+//! Writes are atomic-ish: the rendered document goes to a temporary
+//! sibling file in the same directory and is then renamed over the
+//! target (same-filesystem rename), so a crash mid-write cannot leave
+//! a truncated config behind — the pattern `tide-session` and
+//! `tide-workspace` already use for their stores. There is no lock,
+//! so concurrent saves are last-writer-wins; see the crate README.
 
 #![forbid(unsafe_code)]
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use tide_config_model::{
     Config, ConfigError, ConfigOverlay, DEFAULT_FILE_ICONS, DEFAULT_LOG_LEVEL, DEFAULT_SCROLL_OFF,
@@ -201,8 +206,15 @@ pub fn load_str_merged_over(text: &str, base: &Config) -> Result<Config, ConfigT
 /// Saves `config` to `path`, preserving unknown keys (and comments) already
 /// present in the file.
 ///
-/// The parent directory must exist. If the file exists but does not parse,
-/// saving fails and the file is left untouched.
+/// The parent directory must exist (unlike the session/workspace stores,
+/// `save` does not create it). If the file exists but does not parse,
+/// saving fails and the file is left untouched. The write itself is
+/// atomic-ish: the rendered document is written to a temporary sibling
+/// file in the same directory and renamed over `path`, so on failure
+/// the previous file (if any) is left untouched and no temporary file
+/// is left behind. A symlinked `path` is written through to its target
+/// (the link itself is preserved), and an existing file's Unix
+/// permissions are carried over to the replacement.
 ///
 /// # Errors
 ///
@@ -215,7 +227,106 @@ pub fn save(path: &Path, config: &Config) -> Result<(), ConfigTomlError> {
         Err(source) => return Err(ConfigTomlError::io(path, source)),
     };
     let rendered = render(config, existing.as_deref())?;
-    std::fs::write(path, rendered).map_err(|source| ConfigTomlError::io(path, source))
+    atomic_write(path, &rendered).map_err(|source| ConfigTomlError::io(path, source))
+}
+
+/// Process-local counter making temporary names unique even for
+/// concurrent saves that land on the same nanosecond timestamp.
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Writes `contents` to a temporary sibling of `path` in the same
+/// directory, then renames it over `path` (mirrors the `atomic_write`
+/// helpers in `tide-session`/`tide-workspace`, except that — per this
+/// crate's existing contract — a missing parent directory is an error
+/// rather than being created). The temporary name carries the process
+/// id, a nanosecond timestamp, and a process-local counter so
+/// concurrent saves do not collide on the temp path (the rename
+/// itself is still last-writer-wins). On failure the temporary file
+/// is removed best-effort.
+///
+/// `path` is first resolved through any symlink chain: the rename
+/// must land on the link *target*, not replace the link itself, so a
+/// symlinked config (a common dotfiles setup) keeps working as a
+/// link. An existing target's Unix permissions are copied onto the
+/// temporary file before the rename, preserving the mode the previous
+/// plain truncating write used to keep by rewriting in place.
+fn atomic_write(path: &Path, contents: &str) -> io::Result<()> {
+    let target = resolve_symlink(path);
+    let parent = target.parent().filter(|p| !p.as_os_str().is_empty());
+    let file_name = target
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "config.toml".to_owned());
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temp_name = format!(".{file_name}.tmp-{}-{nanos}-{counter}", std::process::id());
+    let temp_path = match parent {
+        Some(parent) => parent.join(&temp_name),
+        None => PathBuf::from(&temp_name),
+    };
+    let result = (|| -> io::Result<()> {
+        std::fs::write(&temp_path, contents)?;
+        copy_permissions(&target, &temp_path)?;
+        std::fs::rename(&temp_path, &target)
+    })();
+    if result.is_err() {
+        // Best-effort cleanup: the original error is the useful one.
+        let _ = std::fs::remove_file(&temp_path);
+    }
+    result
+}
+
+/// Follows the symlink chain at `path` hop by hop, returning the final
+/// (possibly non-existent) target. Relative link targets resolve
+/// against the directory containing the link. The hop count is
+/// bounded so a symlink loop terminates (returning the last hop)
+/// instead of spinning.
+fn resolve_symlink(path: &Path) -> PathBuf {
+    let mut target = path.to_path_buf();
+    for _ in 0..40 {
+        let Ok(metadata) = std::fs::symlink_metadata(&target) else {
+            break;
+        };
+        if !metadata.file_type().is_symlink() {
+            break;
+        }
+        let Ok(link) = std::fs::read_link(&target) else {
+            break;
+        };
+        target = if link.is_absolute() {
+            link
+        } else {
+            match target.parent().filter(|p| !p.as_os_str().is_empty()) {
+                Some(parent) => parent.join(link),
+                None => link,
+            }
+        };
+    }
+    target
+}
+
+/// Copies `target`'s Unix permission bits onto the temporary file so
+/// the rename does not widen (or narrow) the replaced file's mode.
+/// A missing target (first save) keeps the default mode.
+#[cfg(unix)]
+fn copy_permissions(target: &Path, temp_path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Ok(metadata) = std::fs::metadata(target) else {
+        return Ok(());
+    };
+    let mode = metadata.permissions().mode() & 0o7777;
+    std::fs::set_permissions(temp_path, std::fs::Permissions::from_mode(mode))
+}
+
+/// Permission preservation is a Unix-only concern here; other
+/// platforms keep the temporary file's default permissions.
+#[cfg(not(unix))]
+fn copy_permissions(_target: &Path, _temp_path: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 /// Renders `config` as TOML text, starting from `existing` (if any) so
@@ -273,6 +384,22 @@ mod tests {
             "tide-config-toml-test-{label}-{}-{nanos}",
             std::process::id()
         ))
+    }
+
+    #[cfg(unix)]
+    fn sorted_dir_entries(dir: &Path) -> Vec<String> {
+        let mut entries: Vec<String> = std::fs::read_dir(dir)
+            .expect("read dir")
+            .map(|entry| {
+                entry
+                    .expect("dir entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        entries.sort();
+        entries
     }
 
     fn custom_config() -> Config {
@@ -485,6 +612,21 @@ mod tests {
         assert!(text.contains("flag = true"), "unknown key lost:\n{text}");
         assert_eq!(load(&path).expect("load updated"), updated);
 
+        // The atomic write renames its temporary sibling over the
+        // target, so no temp files are left behind on success.
+        let mut entries: Vec<String> = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .map(|entry| {
+                entry
+                    .expect("dir entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        entries.sort();
+        assert_eq!(entries, ["config.toml"], "no temp files left: {entries:?}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -500,6 +642,19 @@ mod tests {
             std::fs::read_to_string(&path).expect("read fixture back"),
             garbage
         );
+        // The refusal happens before any write, so no temporary
+        // sibling is left behind either.
+        let entries: Vec<String> = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .map(|entry| {
+                entry
+                    .expect("dir entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(entries, ["config.toml"], "no temp files left: {entries:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -634,5 +789,120 @@ mod tests {
             "{err:?}"
         );
         assert!(!path.exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn save_through_symlink_preserves_link_and_updates_target() {
+        let dir = unique_temp_dir("save-symlink");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let target = dir.join("real-config.toml");
+        let link = dir.join("config.toml");
+        std::fs::write(&target, "theme = \"old\"\n").expect("write target");
+
+        // Absolute symlink: the rename must land on the target, not
+        // replace the link with a regular file (the dotfiles case).
+        std::os::unix::fs::symlink(&target, &link).expect("create absolute symlink");
+        save(&link, &custom_config()).expect("save through absolute symlink");
+        let metadata = std::fs::symlink_metadata(&link).expect("link metadata");
+        assert!(
+            metadata.file_type().is_symlink(),
+            "save replaced the symlink with a regular file"
+        );
+        assert_eq!(std::fs::read_link(&link).expect("read link"), target);
+        assert_eq!(load(&target).expect("load target"), custom_config());
+        assert_eq!(load(&link).expect("load via link"), custom_config());
+
+        // Relative symlink: resolves against the link's directory.
+        std::fs::remove_file(&link).expect("remove absolute link");
+        std::os::unix::fs::symlink("real-config.toml", &link).expect("create relative symlink");
+        let updated = Config {
+            theme: "nord".to_owned(),
+            ..custom_config()
+        };
+        save(&link, &updated).expect("save through relative symlink");
+        let metadata = std::fs::symlink_metadata(&link).expect("link metadata");
+        assert!(
+            metadata.file_type().is_symlink(),
+            "save replaced the relative symlink with a regular file"
+        );
+        assert_eq!(load(&target).expect("load target"), updated);
+
+        // The temporary sibling is created next to the *target*, so
+        // neither directory view may retain one.
+        assert_eq!(
+            sorted_dir_entries(&dir),
+            ["config.toml", "real-config.toml"],
+            "no temp files left"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn save_preserves_existing_file_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = unique_temp_dir("save-permissions");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "theme = \"old\"\n").expect("write fixture");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod fixture");
+
+        save(&path, &custom_config()).expect("save over 0600 file");
+
+        let mode = std::fs::metadata(&path)
+            .expect("metadata after save")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "save must not change the file's mode");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn failed_save_in_readonly_dir_leaves_original_and_no_temp() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = unique_temp_dir("save-readonly");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("config.toml");
+        let original = "theme = \"old\"\n";
+        std::fs::write(&path, original).expect("write fixture");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555))
+            .expect("chmod dir read-only");
+
+        // Root ignores directory write permission; probe so the test
+        // does not assert an impossible failure there.
+        if std::fs::File::create(dir.join(".probe")).is_ok() {
+            let _ = std::fs::remove_file(dir.join(".probe"));
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755));
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let result = save(&path, &custom_config());
+        // Restore writability before asserting/cleaning up.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))
+            .expect("restore dir permissions");
+
+        let err = result.expect_err("save into read-only dir must fail");
+        assert!(
+            matches!(&err, ConfigTomlError::Io { path: p, .. } if *p == path),
+            "{err:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read original back"),
+            original,
+            "failed save must leave the previous file untouched"
+        );
+        assert_eq!(
+            sorted_dir_entries(&dir),
+            ["config.toml"],
+            "failed save must not leave its temporary sibling behind"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

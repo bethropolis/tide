@@ -23,6 +23,7 @@ tide_walker_ignore = { workspace = true }
 tide_watch_api = { workspace = true }
 tide_watch_notify = { workspace = true }
 tide_session = { workspace = true }
+tide_workspace = { workspace = true }
 tide_clipboard_api = { workspace = true }
 tide_clipboard_arboard = { workspace = true }
 tide_config_model = { workspace = true }
