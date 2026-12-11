@@ -33,7 +33,7 @@ use rendered::rendered_lines;
 use selection::apply_selection;
 use source_lines::{code_card_lines, code_lines, revealed_code_lines, source_lines};
 use spans::style_name;
-use tables::table_column_widths;
+use tables::{is_table_cell, table_column_widths, table_grid_lines};
 
 /// Options controlling layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,20 +116,129 @@ pub fn layout_with_syntax(
     let cursor = cursor.map(ByteOffset);
     let width = opts.width.max(1);
     let mut model = RenderModel::new(document.revision, width);
-    let table_widths = table_column_widths(document);
-    for (i, block) in document.blocks.iter().enumerate() {
-        if i > 0 {
+    let table_widths = table_column_widths(document, opts.tab_width);
+    // Lay out block by block, consuming each consecutive table-cell
+    // run as bordered grids (one per `table_id` segment) instead of
+    // one block per cell. The blank separator precedes every layout
+    // unit except the first — inside a grid there are no blanks, and
+    // a table is followed by exactly the usual separator before the
+    // next block. Runs whose cells lack `TableCellInfo`, and grids
+    // that do not fit even at minimum column width, degrade to the
+    // legacy cell-per-line rendering for their segment.
+    let mut index = 0;
+    let mut first_unit = true;
+    while index < document.blocks.len() {
+        let (mut lines, next_index) = if is_table_cell(&document.blocks[index]) {
+            let mut run_end = index + 1;
+            while run_end < document.blocks.len() && is_table_cell(&document.blocks[run_end]) {
+                run_end += 1;
+            }
+            if document.blocks[index..run_end]
+                .iter()
+                .any(|block| block.table_cell.is_none())
+            {
+                (
+                    fallback_cell_lines(
+                        document,
+                        index,
+                        run_end,
+                        source,
+                        cursor,
+                        opts,
+                        highlighter,
+                        &table_widths,
+                    ),
+                    run_end,
+                )
+            } else {
+                let table_id = document.blocks[index]
+                    .table_cell
+                    .expect("checked above")
+                    .table_id;
+                let mut segment_end = index + 1;
+                while segment_end < run_end
+                    && document.blocks[segment_end]
+                        .table_cell
+                        .is_some_and(|info| info.table_id == table_id)
+                {
+                    segment_end += 1;
+                }
+                let segment: Vec<&Block> = document.blocks[index..segment_end].iter().collect();
+                match table_grid_lines(&segment, source, cursor, opts) {
+                    Some(lines) => (lines, segment_end),
+                    None => (
+                        fallback_cell_lines(
+                            document,
+                            index,
+                            segment_end,
+                            source,
+                            cursor,
+                            opts,
+                            highlighter,
+                            &table_widths,
+                        ),
+                        segment_end,
+                    ),
+                }
+            }
+        } else {
+            (
+                block_lines(
+                    &document.blocks[index],
+                    source,
+                    cursor,
+                    opts,
+                    highlighter,
+                    table_widths[index],
+                ),
+                index + 1,
+            )
+        };
+        if !first_unit {
             model.lines.push(Line::new());
         }
-        let mut lines = block_lines(block, source, cursor, opts, highlighter, table_widths[i]);
+        first_unit = false;
         if let Some(selection) = opts.selection {
             for line in &mut lines {
                 apply_selection(line, selection);
             }
         }
         model.lines.extend(lines);
+        index = next_index;
     }
     model
+}
+
+/// Legacy cell-per-line layout for `document.blocks[start..end]`
+/// (consecutive table cells): each cell rendered on its own lines,
+/// padded to its column width, with the usual blank separator
+/// between cells (the caller emits the separator before the run).
+#[allow(clippy::too_many_arguments)]
+fn fallback_cell_lines(
+    document: &Document,
+    start: usize,
+    end: usize,
+    source: &str,
+    cursor: Option<ByteOffset>,
+    opts: LayoutOptions,
+    highlighter: Option<&dyn SyntaxHighlighter>,
+    table_widths: &[Option<usize>],
+) -> Vec<Line> {
+    let mut lines = Vec::new();
+    for (offset, idx) in (start..end).enumerate() {
+        if offset > 0 {
+            lines.push(Line::new());
+        }
+        lines.extend(block_lines(
+            &document.blocks[idx],
+            source,
+            cursor,
+            opts,
+            highlighter,
+            table_widths[idx],
+        ));
+    }
+    lines
 }
 
 fn block_lines(
@@ -179,7 +288,7 @@ fn block_lines(
         _ if inside && opts.reveal_active_block => {
             source_lines(block, source, &style_name(&block.kind), opts.tab_width)
         }
-        _ => rendered_lines(block, opts, table_column_width),
+        _ => rendered_lines(block, opts, table_column_width, false),
     }
 }
 
@@ -961,24 +1070,40 @@ mod tests {
         let doc = parse_doc(source, Revision::INITIAL);
         let model = layout(&doc, source, None, LayoutOptions::new(80));
         let texts: Vec<String> = model.lines.iter().map(|l| l.text()).collect();
-        // Column 0 width 9 ("Alexander"), column 1 width 3 ("Age"/"123");
-        // blocks keep the existing blank separator lines.
+        // Column 0 width 9 ("Alexander"), column 1 width 3 ("Age"/"123"):
+        // a bordered grid with a header separator and no blank lines
+        // between rows.
         assert_eq!(
             texts,
             vec![
-                "Name     ".to_owned(),
-                String::new(),
-                "Age".to_owned(),
-                String::new(),
-                "Bo       ".to_owned(),
-                String::new(),
-                "  7".to_owned(),
-                String::new(),
-                "Alexander".to_owned(),
-                String::new(),
-                "123".to_owned(),
+                format!("┌{}┬{}┐", "─".repeat(11), "─".repeat(5)),
+                format!("│ {:<9} │ {:<3} │", "Name", "Age"),
+                format!("├{}┼{}┤", "─".repeat(11), "─".repeat(5)),
+                format!("│ {:<9} │ {:>3} │", "Bo", "7"),
+                format!("│ {:<9} │ {:>3} │", "Alexander", "123"),
+                format!("└{}┴{}┘", "─".repeat(11), "─".repeat(5)),
             ]
         );
+        // Every grapheme of every span (borders included) has a source.
+        for line in &model.lines {
+            for span in &line.spans {
+                assert_eq!(
+                    span.grapheme_sources.len(),
+                    span.text.graphemes(true).count(),
+                    "{line:?}"
+                );
+            }
+        }
+        // Border graphemes are points at the first cell's source start.
+        let first_start = doc.blocks[0].source.start;
+        for span in spans_with_style(&model, "table_border") {
+            assert!(
+                span.grapheme_sources
+                    .iter()
+                    .all(|range| *range == SourceRange::point(first_start)),
+                "border span {span:?}"
+            );
+        }
 
         // Header cells (only) carry the table_header style.
         let header_texts: Vec<String> = spans_with_style(&model, "table_header")
@@ -1000,37 +1125,31 @@ mod tests {
             "{header_texts:?}"
         );
 
-        // Right-aligned "7": synthetic left padding points (zero-length)
-        // at the cell's source start; the digit keeps its exact source.
-        let seven_block = doc
-            .blocks
-            .iter()
-            .find(|block| {
-                block.text == "7"
-                    && block
-                        .table_cell
-                        .is_some_and(|info| info.column == 1 && !info.header)
-            })
-            .expect("seven cell");
+        // Right-aligned "7": the synthetic left padding points
+        // (zero-length) at the cell line's end source; the digit
+        // keeps its exact source byte (the click round-trip a
+        // hit-test would map back to this offset).
         let seven_line = model
             .lines
             .iter()
-            .find(|line| line.text() == "  7")
+            .find(|line| line.text() == texts[3])
             .expect("seven line");
-        assert_eq!(seven_line.spans.len(), 2, "{seven_line:?}");
-        assert_eq!(seven_line.spans[0].text, "  ");
-        assert_eq!(
-            seven_line.spans[0].grapheme_sources,
-            vec![
-                SourceRange::point(seven_block.source.start),
-                SourceRange::point(seven_block.source.start),
-            ]
-        );
-        assert_eq!(seven_line.spans[1].text, "7");
+        let seven_idx = seven_line
+            .spans
+            .iter()
+            .position(|span| span.text == "7")
+            .expect("seven span");
         let seven_pos = source.find('7').expect("seven offset");
         assert_eq!(
-            seven_line.spans[1].grapheme_sources,
+            seven_line.spans[seven_idx].grapheme_sources,
             byte_ranges(seven_pos, "7")
+        );
+        let pad = &seven_line.spans[seven_idx - 1];
+        assert_eq!(pad.text, "  ");
+        assert_eq!(pad.style, "table");
+        assert_eq!(
+            pad.grapheme_sources,
+            vec![SourceRange::point(ByteOffset(seven_pos + 1)); 2]
         );
     }
 
@@ -1044,11 +1163,109 @@ mod tests {
         assert_eq!(
             texts,
             vec![
-                " H  ".to_owned(),
+                format!("┌{}┐", "─".repeat(6)),
+                format!("│ {:^4} │", "H"),
+                format!("├{}┤", "─".repeat(6)),
+                format!("│ {:^4} │", "a"),
+                format!("│ {:^4} │", "abcd"),
+                format!("└{}┘", "─".repeat(6)),
+            ]
+        );
+    }
+
+    #[test]
+    fn table_too_narrow_for_min_columns_falls_back_to_cell_per_line() {
+        let source = "| Name | Age |\n|:-----|----:|\n| Bo | 7 |\n| Alexander | 123 |\n";
+        // Minimum grid for two columns is 1 + 6 + 6 = 13 cells;
+        // width 12 cannot fit even at MIN_COL, so the table
+        // degrades to the legacy cell-per-line rendering.
+        let model = lay(source, None, 12);
+        let texts: Vec<String> = model.lines.iter().map(|l| l.text()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "Name     ".to_owned(),
                 String::new(),
-                " a  ".to_owned(),
+                "Age".to_owned(),
                 String::new(),
-                "abcd".to_owned(),
+                "Bo       ".to_owned(),
+                String::new(),
+                "  7".to_owned(),
+                String::new(),
+                "Alexander".to_owned(),
+                String::new(),
+                "123".to_owned(),
+            ]
+        );
+        assert!(
+            texts
+                .iter()
+                .all(|t| !t.contains('┌') && !t.contains('├') && !t.contains('│')),
+            "{texts:?}"
+        );
+    }
+
+    #[test]
+    fn table_shrink_to_fit_wraps_long_cell_and_pads_sibling() {
+        let source = "| A | B |\n|---|---|\n| longcelltext | x |\n";
+        // Natural widths [12, 1] total 20 cells; at width 14 the
+        // widest column shrinks to 6 so the grid fits, the long word
+        // wraps to two physical lines, and the `x` cell is padded
+        // with a blank content line to the same row height.
+        let model = lay(source, None, 14);
+        let texts: Vec<String> = model.lines.iter().map(|l| l.text()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                format!("┌{}┬{}┐", "─".repeat(8), "─".repeat(3)),
+                format!("│ {:<6} │ {:<1} │", "A", "B"),
+                format!("├{}┼{}┤", "─".repeat(8), "─".repeat(3)),
+                format!("│ {:<6} │ {:<1} │", "longce", "x"),
+                format!("│ {:<6} │ {:<1} │", "lltext", ""),
+                format!("└{}┴{}┘", "─".repeat(8), "─".repeat(3)),
+            ]
+        );
+        for line in &model.lines {
+            assert_eq!(line.text().graphemes(true).count(), 14, "{line:?}");
+            for span in &line.spans {
+                assert_eq!(
+                    span.grapheme_sources.len(),
+                    span.text.graphemes(true).count(),
+                    "{line:?}"
+                );
+            }
+        }
+        // The wrapped second chunk keeps the exact source bytes of
+        // the corresponding slice of the long word.
+        let cell_start = source.find("longcelltext").expect("cell offset");
+        let chunk = model.lines[4]
+            .spans
+            .iter()
+            .find(|span| span.text == "lltext")
+            .expect("second chunk");
+        assert_eq!(
+            chunk.grapheme_sources,
+            byte_ranges(cell_start + 6, "lltext")
+        );
+    }
+
+    #[test]
+    fn table_grid_has_no_internal_blanks_and_one_separator_around_it() {
+        let source = "Intro\n\n| A |\n|---|\n| 1 |\n\nOutro\n";
+        let model = lay(source, None, 40);
+        let texts: Vec<String> = model.lines.iter().map(|l| l.text()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "Intro".to_owned(),
+                String::new(),
+                format!("┌{}┐", "─".repeat(3)),
+                "│ A │".to_owned(),
+                format!("├{}┤", "─".repeat(3)),
+                "│ 1 │".to_owned(),
+                format!("└{}┘", "─".repeat(3)),
+                String::new(),
+                "Outro".to_owned(),
             ]
         );
     }

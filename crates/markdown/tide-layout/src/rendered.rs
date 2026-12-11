@@ -120,6 +120,7 @@ pub(crate) fn rendered_lines(
     block: &Block,
     opts: LayoutOptions,
     table_column_width: Option<usize>,
+    suppress_quote_prefix: bool,
 ) -> Vec<Line> {
     let width = opts.width.max(1);
     // Base body style: headings keep headingN even inside a quote,
@@ -146,7 +147,15 @@ pub(crate) fn rendered_lines(
     // quoted (blockquote paragraphs and any stamped block); alerts
     // add their label to the first line only. List markers follow
     // the bars. Headings have no marker prefix.
-    let (quote_level, quote_kind) = effective_quote_context(block);
+    // Table-grid cells suppress the quote prefix (and any alert
+    // label): the grid draws the quote bars itself, once, outside
+    // the bordered table, so wrapping at the column width must not
+    // also reserve cells for per-cell bars.
+    let (quote_level, quote_kind) = if suppress_quote_prefix {
+        (0, QuoteKind::Plain)
+    } else {
+        effective_quote_context(block)
+    };
     let bars = "│ ".repeat(usize::from(quote_level));
     let bars_width = bars.graphemes(true).map(grapheme_width).sum::<usize>();
     let mut first_segments: Vec<(String, String)> = Vec::new();
