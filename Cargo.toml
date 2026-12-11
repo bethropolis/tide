@@ -34,6 +34,7 @@ members = [
     "crates/platform/tide-watch-notify",
     "crates/platform/tide-clipboard-api",
     "crates/platform/tide-clipboard-arboard",
+    "crates/platform/tide-image",
     "crates/extensibility/tide-config-model",
     "crates/extensibility/tide-config-toml",
     "crates/extensibility/tide-plugin-api",
@@ -67,6 +68,7 @@ arboard = "3"
 usage_rs = { package = "usage-rs", version = "7" }
 unicode_segmentation = { package = "unicode-segmentation", version = "1.14" }
 unicode_width = { package = "unicode-width", version = "0.2" }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 tide_app = { package = "tide-app", path = "crates/application/tide-app" }
 tide_bootstrap = { package = "tide-bootstrap", path = "crates/application/tide-bootstrap" }
 tide_types = { package = "tide-types", path = "crates/core/tide-types" }
@@ -99,6 +101,7 @@ tide_watch_api = { package = "tide-watch-api", path = "crates/platform/tide-watc
 tide_watch_notify = { package = "tide-watch-notify", path = "crates/platform/tide-watch-notify" }
 tide_clipboard_api = { package = "tide-clipboard-api", path = "crates/platform/tide-clipboard-api" }
 tide_clipboard_arboard = { package = "tide-clipboard-arboard", path = "crates/platform/tide-clipboard-arboard" }
+tide_image = { package = "tide-image", path = "crates/platform/tide-image" }
 tide_config_model = { package = "tide-config-model", path = "crates/extensibility/tide-config-model" }
 tide_config_toml = { package = "tide-config-toml", path = "crates/extensibility/tide-config-toml" }
 tide_plugin_api = { package = "tide-plugin-api", path = "crates/extensibility/tide-plugin-api" }
