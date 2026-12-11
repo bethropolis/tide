@@ -12,6 +12,7 @@ path = "src/lib.rs"
 [dependencies]
 tide_buffer_api = { workspace = true }
 crop = { workspace = true }
+unicode_segmentation = { workspace = true }
 
 [lints]
 workspace = true

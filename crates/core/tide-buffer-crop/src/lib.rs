@@ -9,6 +9,7 @@
 
 use crop::Rope;
 use tide_buffer_api::{BufferError, ByteOffset, EditOutcome, Revision, SourceRange, TextBuffer};
+use unicode_segmentation::UnicodeSegmentation;
 
 pub mod lines;
 
@@ -49,6 +50,16 @@ impl CropBuffer {
     fn check_point(&self, at: ByteOffset) -> Result<(), BufferError> {
         self.check(SourceRange::point(at))
     }
+}
+
+/// Clamps `at` to `text`'s byte length and snaps it down to the
+/// nearest char boundary (the snap step of the `grapheme_*` contract).
+fn snap_down_to_char_boundary(text: &str, at: ByteOffset) -> usize {
+    let mut at = at.get().min(text.len());
+    while at > 0 && !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
 }
 
 impl Default for CropBuffer {
@@ -117,6 +128,60 @@ impl TextBuffer for CropBuffer {
             range,
             deleted,
             inserted_len: text.len(),
+        })
+    }
+
+    fn line_count(&self) -> usize {
+        self.line_len()
+    }
+
+    fn line_range(&self, line: usize) -> Option<SourceRange> {
+        // Inherent rope helper (preferred over this trait method).
+        self.line_range(line)
+    }
+
+    fn slice_around(&self, at: ByteOffset, radius: usize) -> SourceRange {
+        // Rope-native alignment: char-boundary probes only, no text clone.
+        let len = self.byte_len();
+        let mut start = at.get().saturating_sub(radius).min(len);
+        let mut end = at.get().saturating_add(radius).min(len);
+        while start > 0 && !self.rope.is_char_boundary(start) {
+            start -= 1;
+        }
+        while end < len && !self.rope.is_char_boundary(end) {
+            end += 1;
+        }
+        SourceRange {
+            start: ByteOffset(start),
+            end: ByteOffset(end.max(start)),
+        }
+    }
+
+    // Correctness-first full scan over a text snapshot. A windowed
+    // rope-native segmentation must prove its window edges are real
+    // grapheme boundaries before it can replace this; deferred.
+    fn grapheme_before(&self, at: ByteOffset) -> Option<ByteOffset> {
+        let text = self.text();
+        let snapped = snap_down_to_char_boundary(&text, at);
+        if snapped == 0 {
+            return None;
+        }
+        text.grapheme_indices(true)
+            .map(|(start, _)| start)
+            .filter(|&start| start < snapped)
+            .last()
+            .map(ByteOffset)
+    }
+
+    fn grapheme_after(&self, at: ByteOffset) -> Option<ByteOffset> {
+        let text = self.text();
+        let snapped = snap_down_to_char_boundary(&text, at);
+        if snapped >= text.len() {
+            return None;
+        }
+        text.grapheme_indices(true).find_map(|(start, cluster)| {
+            let end = start + cluster.len();
+            (end > snapped).then_some(ByteOffset(end))
         })
     }
 }
@@ -266,5 +331,155 @@ mod tests {
         assert!(out.is_noop());
         assert_eq!(out.len_delta(), 0);
         assert_eq!(buf.text(), "hi!");
+    }
+    #[test]
+    fn trait_line_accessors_mirror_rope_helpers() {
+        // Trait entry points (fully qualified, bypassing the inherent
+        // helpers) must agree with the rope helpers pinned in lines.rs.
+        for text in ["", "abc", "a\n", "a\nb\n", "foo\nbär\r\nbaz", "\n"] {
+            let buf = CropBuffer::from_text(text);
+            assert_eq!(
+                <CropBuffer as TextBuffer>::line_count(&buf),
+                buf.line_len(),
+                "line_count for {text:?}"
+            );
+            for line in 0..=buf.line_len() + 1 {
+                assert_eq!(
+                    <CropBuffer as TextBuffer>::line_range(&buf, line),
+                    buf.line_range(line),
+                    "line_range({line}) for {text:?}"
+                );
+            }
+            assert_eq!(
+                <CropBuffer as TextBuffer>::line_range(&buf, usize::MAX),
+                None
+            );
+        }
+        // Pinned rope semantics, stated directly:
+        // empty = 0 lines but line 0 is the empty EOF range;
+        // trailing newline starts no extra counted line.
+        let empty = CropBuffer::new();
+        assert_eq!(<CropBuffer as TextBuffer>::line_count(&empty), 0);
+        assert_eq!(
+            <CropBuffer as TextBuffer>::line_range(&empty, 0),
+            Some(utf8_range(0, 0))
+        );
+        assert_eq!(<CropBuffer as TextBuffer>::line_range(&empty, 1), None);
+        let trailing = CropBuffer::from_text("a\nb\n");
+        assert_eq!(<CropBuffer as TextBuffer>::line_count(&trailing), 2);
+        assert_eq!(
+            <CropBuffer as TextBuffer>::line_range(&trailing, 1),
+            Some(utf8_range(2, 4))
+        );
+        assert_eq!(
+            <CropBuffer as TextBuffer>::line_range(&trailing, 2),
+            Some(utf8_range(4, 4))
+        );
+        assert_eq!(<CropBuffer as TextBuffer>::line_range(&trailing, 3), None);
+    }
+    #[test]
+    fn trait_grapheme_boundaries_ascii_and_edges() {
+        let buf = CropBuffer::from_text("abc");
+        assert_eq!(buf.grapheme_before(ByteOffset(0)), None);
+        assert_eq!(buf.grapheme_before(ByteOffset(1)), Some(ByteOffset(0)));
+        assert_eq!(buf.grapheme_before(ByteOffset(2)), Some(ByteOffset(1)));
+        assert_eq!(buf.grapheme_before(ByteOffset(3)), Some(ByteOffset(2)));
+        // Past EOF clamps to EOF before snapping.
+        assert_eq!(buf.grapheme_before(ByteOffset(99)), Some(ByteOffset(2)));
+        assert_eq!(buf.grapheme_after(ByteOffset(0)), Some(ByteOffset(1)));
+        assert_eq!(buf.grapheme_after(ByteOffset(2)), Some(ByteOffset(3)));
+        assert_eq!(buf.grapheme_after(ByteOffset(3)), None, "at EOF");
+        assert_eq!(buf.grapheme_after(ByteOffset(99)), None, "past EOF");
+
+        let empty = CropBuffer::new();
+        assert_eq!(empty.grapheme_before(ByteOffset(0)), None);
+        assert_eq!(empty.grapheme_before(ByteOffset(99)), None);
+        assert_eq!(empty.grapheme_after(ByteOffset(0)), None);
+        assert_eq!(empty.grapheme_after(ByteOffset(99)), None);
+    }
+    #[test]
+    fn trait_grapheme_boundaries_combining_mark() {
+        // "e" + combining acute U+0301 is one grapheme (bytes 0..3),
+        // then "x" (3..4).
+        let buf = CropBuffer::from_text("e\u{301}x");
+        assert_eq!(buf.byte_len(), 4);
+        assert_eq!(buf.grapheme_after(ByteOffset(0)), Some(ByteOffset(3)));
+        // Interior char boundary inside the cluster -> cluster end/start.
+        assert_eq!(buf.grapheme_after(ByteOffset(1)), Some(ByteOffset(3)));
+        assert_eq!(buf.grapheme_before(ByteOffset(1)), Some(ByteOffset(0)));
+        // Byte 2 is inside the combining char: snaps down to 1 first.
+        assert_eq!(buf.grapheme_after(ByteOffset(2)), Some(ByteOffset(3)));
+        assert_eq!(buf.grapheme_before(ByteOffset(2)), Some(ByteOffset(0)));
+        // At the "x" boundary, before is the combined grapheme's start.
+        assert_eq!(buf.grapheme_before(ByteOffset(3)), Some(ByteOffset(0)));
+        assert_eq!(buf.grapheme_after(ByteOffset(3)), Some(ByteOffset(4)));
+        assert_eq!(buf.grapheme_before(ByteOffset(4)), Some(ByteOffset(3)));
+        assert_eq!(buf.grapheme_after(ByteOffset(4)), None);
+        assert_eq!(buf.grapheme_before(ByteOffset(0)), None);
+    }
+    #[test]
+    fn trait_grapheme_boundaries_zwj_family_emoji() {
+        // Family ZWJ sequence is one grapheme; "x" follows it.
+        let fam = "👨\u{200d}👩\u{200d}👧x";
+        let buf = CropBuffer::from_text(fam);
+        let fam_end = fam.len() - 1; // start of "x"
+        let man_len = "👨".len();
+        assert_eq!(buf.grapheme_after(ByteOffset(0)), Some(ByteOffset(fam_end)));
+        assert_eq!(
+            buf.grapheme_after(ByteOffset(man_len)),
+            Some(ByteOffset(fam_end)),
+            "char boundary inside the ZWJ cluster"
+        );
+        assert_eq!(
+            buf.grapheme_before(ByteOffset(man_len)),
+            Some(ByteOffset(0))
+        );
+        // Byte 1 is inside the first scalar: snaps down to 0, so
+        // before is None and after is the whole cluster's end.
+        assert_eq!(buf.grapheme_before(ByteOffset(1)), None);
+        assert_eq!(buf.grapheme_after(ByteOffset(1)), Some(ByteOffset(fam_end)));
+        assert_eq!(
+            buf.grapheme_before(ByteOffset(fam_end)),
+            Some(ByteOffset(0)),
+            "start of x: previous grapheme is the whole family"
+        );
+        assert_eq!(
+            buf.grapheme_after(ByteOffset(fam_end)),
+            Some(ByteOffset(fam.len()))
+        );
+        assert_eq!(
+            buf.grapheme_before(ByteOffset(fam.len())),
+            Some(ByteOffset(fam_end))
+        );
+        assert_eq!(buf.grapheme_after(ByteOffset(fam.len())), None);
+        assert_eq!(buf.grapheme_before(ByteOffset(0)), None);
+    }
+    #[test]
+    fn trait_slice_around_clamps_and_aligns_outward() {
+        // "aé€b": a=0..1, é=1..3, €=3..6, b=6..7 (len 7); the crop
+        // override aligns via rope char-boundary probes.
+        let buf = CropBuffer::from_text("aé€b");
+        assert_eq!(buf.slice_around(ByteOffset(3), 0), utf8_range(3, 3));
+        assert_eq!(buf.slice_around(ByteOffset(2), 0), utf8_range(1, 3));
+        assert_eq!(buf.slice_around(ByteOffset(0), 2), utf8_range(0, 3));
+        assert_eq!(buf.slice_around(ByteOffset(7), 2), utf8_range(3, 7));
+        assert_eq!(buf.slice_around(ByteOffset(3), 1), utf8_range(1, 6));
+        assert_eq!(buf.slice_around(ByteOffset(100), 3), utf8_range(7, 7));
+        assert_eq!(buf.slice_around(ByteOffset(100), 95), utf8_range(3, 7));
+        assert_eq!(
+            buf.slice_around(ByteOffset(1), usize::MAX),
+            utf8_range(0, 7)
+        );
+        assert_eq!(
+            buf.slice(buf.slice_around(ByteOffset(3), 1))
+                .expect("slice"),
+            "é€"
+        );
+
+        let empty = CropBuffer::new();
+        assert_eq!(empty.slice_around(ByteOffset(0), 5), utf8_range(0, 0));
+        assert_eq!(empty.slice_around(ByteOffset(99), 5), utf8_range(0, 0));
+        let abc = CropBuffer::from_text("abc");
+        assert_eq!(abc.slice_around(ByteOffset(3), 10), utf8_range(0, 3));
     }
 }
