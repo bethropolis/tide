@@ -52,6 +52,83 @@ pub const STATUS_BAR: &str = "statusbar";
 /// reversed video — terminals vary in how they render that).
 pub const SELECTION: &str = "selection";
 
+/// Emphasised inline text (italic).
+pub const EMPHASIS: &str = "emphasis";
+/// Strong inline text (bold).
+pub const STRONG: &str = "strong";
+/// Struck-through inline text.
+pub const STRIKETHROUGH: &str = "strikethrough";
+/// Inline code span (distinct foreground on a subtle background).
+pub const INLINE_CODE: &str = "inline_code";
+/// Image placeholder / alt text.
+pub const IMAGE: &str = "image";
+/// Blockquote accent bar.
+pub const QUOTE_BAR: &str = "quote_bar";
+/// GitHub-style alert: note.
+pub const ALERT_NOTE: &str = "alert_note";
+/// GitHub-style alert: tip.
+pub const ALERT_TIP: &str = "alert_tip";
+/// GitHub-style alert: important.
+pub const ALERT_IMPORTANT: &str = "alert_important";
+/// GitHub-style alert: warning.
+pub const ALERT_WARNING: &str = "alert_warning";
+/// GitHub-style alert: caution.
+pub const ALERT_CAUTION: &str = "alert_caution";
+/// Code-block border / fence lines.
+pub const CODE_BORDER: &str = "code_border";
+/// Code-block background.
+pub const CODE_BG: &str = "code_bg";
+/// Code-block language label.
+pub const CODE_LANG: &str = "code_lang";
+/// Table borders.
+pub const TABLE_BORDER: &str = "table_border";
+/// Collapsible `<details>` summary line.
+pub const DETAILS_SUMMARY: &str = "details_summary";
+/// Collapsible `<details>` border.
+pub const DETAILS_BORDER: &str = "details_border";
+/// Keyboard-key hint (`<kbd>`).
+pub const KBD: &str = "kbd";
+/// Inactive pane border.
+pub const PANE_BORDER: &str = "pane_border";
+/// Active pane border.
+pub const PANE_BORDER_ACTIVE: &str = "pane_border_active";
+/// Editor-mode indicator: Normal mode.
+pub const MODE_NORMAL: &str = "mode_normal";
+/// Editor-mode indicator: Insert mode.
+pub const MODE_INSERT: &str = "mode_insert";
+/// Search hit (non-current match).
+pub const SEARCH_MATCH: &str = "search_match";
+/// Search hit (current match).
+pub const SEARCH_CURRENT: &str = "search_current";
+/// Explorer header label.
+pub const EXPLORER_HEADER: &str = "explorer_header";
+/// Explorer directory row.
+pub const EXPLORER_DIR: &str = "explorer_dir";
+/// Explorer row for the file open in the editor.
+pub const EXPLORER_ACTIVE_FILE: &str = "explorer_active_file";
+/// Explorer modified/unsaved indicator.
+pub const EXPLORER_MODIFIED: &str = "explorer_modified";
+/// Explorer tree guide lines.
+pub const EXPLORER_GUIDE: &str = "explorer_guide";
+/// Explorer row under the pointer (hover).
+pub const EXPLORER_HOVER: &str = "explorer_hover";
+/// Explorer icon: Rust files.
+pub const ICON_RUST: &str = "icon_rust";
+/// Explorer icon: Markdown files.
+pub const ICON_MARKDOWN: &str = "icon_markdown";
+/// Explorer icon: other code files.
+pub const ICON_CODE: &str = "icon_code";
+/// Explorer icon: config files.
+pub const ICON_CONFIG: &str = "icon_config";
+/// Explorer icon: git-related files.
+pub const ICON_GIT: &str = "icon_git";
+/// Explorer icon: image files.
+pub const ICON_IMAGE: &str = "icon_image";
+/// Explorer icon: document files.
+pub const ICON_DOC: &str = "icon_doc";
+/// Explorer icon: anything else.
+pub const ICON_DEFAULT: &str = "icon_default";
+
 /// Syntax token: keywords. (`tide_syntax_api::style::KEYWORD`.)
 pub const KEYWORD: &str = "keyword";
 /// Syntax token: string literals.

@@ -18,6 +18,8 @@ impl Attributes {
     pub const DIM: Self = Self(0b0100);
     /// Underlined.
     pub const UNDERLINED: Self = Self(0b1000);
+    /// Struck through.
+    pub const STRIKETHROUGH: Self = Self(0b10000);
 
     /// No attributes.
     #[must_use]
@@ -63,6 +65,26 @@ impl std::ops::BitOrAssign for Attributes {
     }
 }
 
+/// How an underline is drawn, when [`Attributes::UNDERLINED`] is set.
+///
+/// Rendering backends degrade to a plain underline when the terminal
+/// cannot do styled underlines (capability gating is Phase 4); the
+/// theme vocabulary carries the intent regardless.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum UnderlineStyle {
+    /// Terminal-default (plain) underline.
+    #[default]
+    Plain,
+    /// Curly/wavy underline.
+    Curly,
+    /// Dotted underline.
+    Dotted,
+    /// Dashed underline.
+    Dashed,
+    /// Double underline.
+    Double,
+}
+
 /// A framework-independent text style: optional true-colour
 /// foreground *and* background, plus attributes.
 ///
@@ -76,8 +98,13 @@ pub struct Style {
     pub foreground: Option<Rgb>,
     /// Background colour, or `None` for the terminal default.
     pub background: Option<Rgb>,
-    /// Text attributes (bold/italic/dim/underlined).
+    /// Text attributes (bold/italic/dim/underlined/strikethrough).
     pub attributes: Attributes,
+    /// Underline colour, or `None` for the foreground/terminal
+    /// default. Only meaningful with [`Attributes::UNDERLINED`].
+    pub underline_color: Option<Rgb>,
+    /// Underline style for underlined text; plain by default.
+    pub underline_style: UnderlineStyle,
 }
 
 impl Style {
@@ -88,6 +115,8 @@ impl Style {
             foreground: None,
             background: None,
             attributes: Attributes::empty(),
+            underline_color: None,
+            underline_style: UnderlineStyle::Plain,
         }
     }
 
@@ -98,10 +127,18 @@ impl Style {
             foreground: Some(foreground),
             background: None,
             attributes: Attributes::empty(),
+            underline_color: None,
+            underline_style: UnderlineStyle::Plain,
         }
     }
 
     /// Style with foreground, background, and attributes.
+    ///
+    /// Underline colour/style default (`None` / `Plain`); use
+    /// [`Style::with_underline_color`] /
+    /// [`Style::with_underline_style`] to set them. Keeping this
+    /// constructor's arity stable avoids breaking existing callers
+    /// when the underline fields were added.
     #[must_use]
     pub const fn new(
         foreground: Option<Rgb>,
@@ -112,6 +149,8 @@ impl Style {
             foreground,
             background,
             attributes,
+            underline_color: None,
+            underline_style: UnderlineStyle::Plain,
         }
     }
 
@@ -136,12 +175,32 @@ impl Style {
         self
     }
 
+    /// Returns this style with `underline_color` set.
+    #[must_use]
+    pub const fn with_underline_color(mut self, underline_color: Rgb) -> Self {
+        self.underline_color = Some(underline_color);
+        self
+    }
+
+    /// Returns this style with `underline_style` set.
+    #[must_use]
+    pub const fn with_underline_style(mut self, underline_style: UnderlineStyle) -> Self {
+        self.underline_style = underline_style;
+        self
+    }
+
     /// Layers `over` on top of `self`: `over`'s foreground/background
     /// win when set, attributes are unioned. This is how a selected
     /// row keeps its base attributes/colours except where the
     /// selection style overrides them — one merge rule for document
     /// selection, sidebar, and palette instead of ad-hoc
     /// `REVERSED`-modifier toggling in the renderer.
+    ///
+    /// Underline fields follow the same inherit-when-unset rule:
+    /// `over`'s underline colour wins when set, and a non-`Plain`
+    /// underline style in `over` wins over `self`'s (`Plain` is the
+    /// unset default, so an overlay cannot force a styled underline
+    /// back to plain — mirroring how `None` colours inherit).
     #[must_use]
     pub const fn overlay(self, over: Self) -> Self {
         Self {
@@ -154,6 +213,14 @@ impl Style {
                 None => self.background,
             },
             attributes: self.attributes.union(over.attributes),
+            underline_color: match over.underline_color {
+                Some(color) => Some(color),
+                None => self.underline_color,
+            },
+            underline_style: match over.underline_style {
+                UnderlineStyle::Plain => self.underline_style,
+                style => style,
+            },
         }
     }
 }
@@ -169,6 +236,9 @@ mod tests {
         assert_eq!(style.foreground, None);
         assert_eq!(style.background, None);
         assert!(style.attributes.is_empty());
+        assert_eq!(style.underline_color, None);
+        assert_eq!(style.underline_style, UnderlineStyle::Plain);
+        assert_eq!(UnderlineStyle::default(), UnderlineStyle::Plain);
     }
 
     #[test]
@@ -201,5 +271,47 @@ mod tests {
         assert!(attrs.contains(Attributes::BOLD));
         assert!(!attrs.contains(Attributes::DIM));
         assert_ne!(Attributes::BOLD.bits(), Attributes::ITALIC.bits());
+        // Strikethrough is the next free bit and distinct from all others.
+        assert_eq!(Attributes::STRIKETHROUGH.bits(), 0b10000);
+        assert!(!attrs.contains(Attributes::STRIKETHROUGH));
+        assert!(
+            (Attributes::BOLD
+                | Attributes::ITALIC
+                | Attributes::DIM
+                | Attributes::UNDERLINED
+                | Attributes::STRIKETHROUGH)
+                .contains(Attributes::STRIKETHROUGH)
+        );
+        for other in [
+            Attributes::BOLD,
+            Attributes::ITALIC,
+            Attributes::DIM,
+            Attributes::UNDERLINED,
+        ] {
+            assert_ne!(Attributes::STRIKETHROUGH.bits(), other.bits());
+        }
+    }
+
+    #[test]
+    fn overlay_inherits_underline_fields_when_unset() {
+        let base = Style::fg((200, 200, 200))
+            .with_attributes(Attributes::UNDERLINED)
+            .with_underline_color((255, 0, 0))
+            .with_underline_style(UnderlineStyle::Curly);
+        // Plain overlay changes nothing, underline fields included.
+        assert_eq!(base.overlay(Style::plain()), base);
+        // Unset underline colour/style in `over` inherits from base.
+        let recoloured = base.overlay(Style::fg((10, 10, 10)));
+        assert_eq!(recoloured.underline_color, Some((255, 0, 0)));
+        assert_eq!(recoloured.underline_style, UnderlineStyle::Curly);
+        // Set fields in `over` win.
+        let restyled = base.overlay(
+            Style::plain()
+                .with_underline_color((0, 255, 0))
+                .with_underline_style(UnderlineStyle::Double),
+        );
+        assert_eq!(restyled.underline_color, Some((0, 255, 0)));
+        assert_eq!(restyled.underline_style, UnderlineStyle::Double);
+        assert!(restyled.attributes.contains(Attributes::UNDERLINED));
     }
 }

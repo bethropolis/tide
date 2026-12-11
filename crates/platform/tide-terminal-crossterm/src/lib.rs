@@ -14,7 +14,7 @@ use crossterm::{
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use ratatui::{Frame, Terminal as RatatuiTerminal, backend::CrosstermBackend};
-use tide_terminal_api::{Terminal, TerminalError, TerminalEvent};
+use tide_terminal_api::{Terminal, TerminalCursorShape, TerminalError, TerminalEvent};
 
 fn err<E: std::fmt::Display>(e: E) -> TerminalError {
     TerminalError::Failed(e.to_string())
@@ -144,6 +144,19 @@ impl Terminal for CrosstermTerminal {
 
     fn size(&self) -> Result<(u16, u16), TerminalError> {
         terminal::size().map_err(err)
+    }
+
+    fn set_cursor_shape(&mut self, shape: TerminalCursorShape) -> Result<(), TerminalError> {
+        // Writes escape codes like `draw`: refuse before `start`
+        // rather than scribbling on a cooked/restored screen.
+        self.require_started()?;
+        let mut stdout = io::stdout();
+        match map::cursor_style_for(shape) {
+            Some(style) => stdout.execute(style),
+            None => stdout.execute(crossterm::cursor::Hide),
+        }
+        .map(|_| ())
+        .map_err(err)
     }
 
     fn next_event(&mut self) -> Result<TerminalEvent, TerminalError> {

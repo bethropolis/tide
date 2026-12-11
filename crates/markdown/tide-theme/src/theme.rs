@@ -26,6 +26,11 @@ struct Palette {
     teal: Rgb,
     orange: Rgb,
     pink: Rgb,
+    red: Rgb,
+    code_bg: Rgb,
+    search_match_bg: Rgb,
+    search_current_bg: Rgb,
+    search_fg: Rgb,
     selection_fg: Rgb,
     selection_bg: Rgb,
 }
@@ -42,7 +47,7 @@ fn build(name: &str, p: &Palette) -> Theme {
     let bold = Attributes::BOLD;
     let italic = Attributes::ITALIC;
     let dim = Attributes::DIM;
-    let entries: [(&str, Style); 27] = [
+    let entries: [(&str, Style); 65] = [
         (n::TEXT, fg(p.text)),
         (n::HEADING1, fga(p.blue, bold)),
         (n::HEADING2, fga(p.blue, bold)),
@@ -77,6 +82,57 @@ fn build(name: &str, p: &Palette) -> Theme {
         (n::FUNCTION, fg(p.blue)),
         (n::TYPE, fg(p.yellow)),
         (n::VARIABLE, fg(p.text)),
+        // Document / UI vocabulary beyond the original 27 entries
+        // (guide §5.1 token set, landed together here): colours are
+        // reused palette roles so both built-ins stay harmonious.
+        (n::EMPHASIS, fga(p.text, italic)),
+        (n::STRONG, fga(p.text, bold)),
+        (n::STRIKETHROUGH, fga(p.text, Attributes::STRIKETHROUGH)),
+        (n::INLINE_CODE, fg(p.purple).with_background(p.code_bg)),
+        (n::IMAGE, fga(p.purple, italic | Attributes::UNDERLINED)),
+        (n::QUOTE_BAR, fga(p.purple, bold)),
+        (n::ALERT_NOTE, fga(p.blue, bold)),
+        (n::ALERT_TIP, fga(p.green, bold)),
+        (n::ALERT_IMPORTANT, fga(p.purple, bold)),
+        (n::ALERT_WARNING, fga(p.yellow, bold)),
+        (n::ALERT_CAUTION, fga(p.red, bold)),
+        (n::CODE_BORDER, fg(p.muted)),
+        (n::CODE_BG, fg(p.text).with_background(p.code_bg)),
+        (n::CODE_LANG, fga(p.muted, italic)),
+        (n::TABLE_BORDER, fg(p.muted)),
+        (n::DETAILS_SUMMARY, fga(p.text, bold)),
+        (n::DETAILS_BORDER, fg(p.muted)),
+        (n::KBD, fga(p.blue, bold).with_background(p.code_bg)),
+        (n::PANE_BORDER, fg(p.muted)),
+        (n::PANE_BORDER_ACTIVE, fga(p.blue, bold)),
+        (n::MODE_NORMAL, fga(p.blue, bold)),
+        (n::MODE_INSERT, fga(p.green, bold)),
+        (
+            n::SEARCH_MATCH,
+            Style::new(
+                Some(p.search_fg),
+                Some(p.search_match_bg),
+                Attributes::empty(),
+            ),
+        ),
+        (
+            n::SEARCH_CURRENT,
+            Style::new(Some(p.search_fg), Some(p.search_current_bg), bold),
+        ),
+        (n::EXPLORER_HEADER, fga(p.text, bold)),
+        (n::EXPLORER_DIR, fga(p.blue, bold)),
+        (n::EXPLORER_ACTIVE_FILE, fga(p.purple, bold)),
+        (n::EXPLORER_MODIFIED, fga(p.yellow, bold)),
+        (n::EXPLORER_GUIDE, fga(p.muted, dim)),
+        (n::EXPLORER_HOVER, fg(p.text).with_background(p.code_bg)),
+        (n::ICON_RUST, fg(p.orange)),
+        (n::ICON_MARKDOWN, fg(p.blue)),
+        (n::ICON_CODE, fg(p.green)),
+        (n::ICON_CONFIG, fg(p.yellow)),
+        (n::ICON_GIT, fg(p.red)),
+        (n::ICON_IMAGE, fg(p.pink)),
+        (n::ICON_DOC, fg(p.teal)),
+        (n::ICON_DEFAULT, fg(p.muted)),
     ];
     // NOTE: OPERATOR/PUNCTUATION/CONSTANT/PLAIN are inserted below by
     // extending the table conceptually — kept as separate inserts so
@@ -113,10 +169,18 @@ impl Theme {
                 green: (166, 227, 161),
                 yellow: (249, 226, 175),
                 purple: (203, 166, 247),
-                muted: (108, 112, 134),
+                // Lightened from (108, 112, 134): that value is only
+                // ~3.4:1 on the dark base (30, 30, 46), below the
+                // 4.5:1 text-token contrast floor (see tests).
+                muted: (140, 145, 170),
                 teal: (148, 226, 213),
                 orange: (250, 179, 135),
                 pink: (245, 194, 231),
+                red: (243, 139, 168),
+                code_bg: (49, 50, 68),
+                search_match_bg: (249, 226, 175),
+                search_current_bg: (250, 179, 135),
+                search_fg: (30, 30, 46),
                 // Explicit dark-on-light selection (was: dark fg +
                 // REVERSED, i.e. a dark block with terminal-default
                 // coloured text).
@@ -137,12 +201,19 @@ impl Theme {
                 text: (64, 64, 64),
                 blue: (32, 80, 180),
                 green: (30, 120, 70),
-                yellow: (160, 110, 20),
+                // Darkened from (160, 110, 20): that value is only
+                // ~4.4:1 on white, below the 4.5:1 text-token floor.
+                yellow: (150, 100, 15),
                 purple: (130, 60, 190),
                 muted: (110, 110, 110),
                 teal: (20, 140, 130),
                 orange: (200, 110, 40),
                 pink: (190, 70, 140),
+                red: (190, 40, 50),
+                code_bg: (242, 242, 242),
+                search_match_bg: (251, 231, 170),
+                search_current_bg: (250, 195, 150),
+                search_fg: (64, 64, 64),
                 selection_fg: (255, 255, 255),
                 selection_bg: (32, 80, 180),
             },
@@ -275,7 +346,74 @@ mod tests {
         let dark = Theme::dark();
         let light = Theme::light();
         assert_eq!(dark.style_names(), light.style_names());
-        assert_eq!(dark.style_names().len(), 31);
+        // Set equality against the full expected vocabulary:
+        // 20 original UI tokens + 38 guide §5.1 tokens + 11 syntax
+        // tokens = 69 names in each built-in.
+        let mut expected: Vec<&str> = vec![
+            sn::TEXT,
+            sn::HEADING1,
+            sn::HEADING2,
+            sn::HEADING3,
+            sn::HEADING4,
+            sn::HEADING5,
+            sn::HEADING6,
+            sn::CODE,
+            sn::SOURCE,
+            sn::BLOCKQUOTE,
+            sn::LIST_MARKER,
+            sn::TABLE,
+            sn::TABLE_HEADER,
+            sn::LINK,
+            sn::FOOTNOTE,
+            sn::TASK_CHECKED,
+            sn::TASK_UNCHECKED,
+            sn::RULE,
+            sn::STATUS_BAR,
+            sn::SELECTION,
+            sn::EMPHASIS,
+            sn::STRONG,
+            sn::STRIKETHROUGH,
+            sn::INLINE_CODE,
+            sn::IMAGE,
+            sn::QUOTE_BAR,
+            sn::ALERT_NOTE,
+            sn::ALERT_TIP,
+            sn::ALERT_IMPORTANT,
+            sn::ALERT_WARNING,
+            sn::ALERT_CAUTION,
+            sn::CODE_BORDER,
+            sn::CODE_BG,
+            sn::CODE_LANG,
+            sn::TABLE_BORDER,
+            sn::DETAILS_SUMMARY,
+            sn::DETAILS_BORDER,
+            sn::KBD,
+            sn::PANE_BORDER,
+            sn::PANE_BORDER_ACTIVE,
+            sn::MODE_NORMAL,
+            sn::MODE_INSERT,
+            sn::SEARCH_MATCH,
+            sn::SEARCH_CURRENT,
+            sn::EXPLORER_HEADER,
+            sn::EXPLORER_DIR,
+            sn::EXPLORER_ACTIVE_FILE,
+            sn::EXPLORER_MODIFIED,
+            sn::EXPLORER_GUIDE,
+            sn::EXPLORER_HOVER,
+            sn::ICON_RUST,
+            sn::ICON_MARKDOWN,
+            sn::ICON_CODE,
+            sn::ICON_CONFIG,
+            sn::ICON_GIT,
+            sn::ICON_IMAGE,
+            sn::ICON_DOC,
+            sn::ICON_DEFAULT,
+        ];
+        expected.extend(sn::SYNTAX.iter().copied());
+        expected.sort_unstable();
+        assert_eq!(expected.len(), 69);
+        assert_eq!(dark.style_names(), expected);
+        assert_eq!(dark.style_names().len(), 69);
         assert!(
             dark.style(sn::LINK)
                 .attributes
@@ -316,7 +454,7 @@ mod tests {
         let theme = Theme::dark().with_style(sn::TEXT, custom);
         assert_eq!(theme.style(sn::TEXT), custom);
         let added = Theme::dark().with_style("brand_new", custom);
-        assert_eq!(added.style_names().len(), 32);
+        assert_eq!(added.style_names().len(), 70);
         assert!(added.style_names().windows(2).all(|w| w[0] < w[1]));
     }
 
@@ -330,6 +468,14 @@ mod tests {
         assert_eq!(sn::TABLE_HEADER, "table_header");
         assert_eq!(sn::HEADINGS.len(), 6);
         assert_eq!(sn::SYNTAX.len(), 11);
+        // Guide §5.1 additions follow the same snake_case convention.
+        assert_eq!(sn::EMPHASIS, "emphasis");
+        assert_eq!(sn::INLINE_CODE, "inline_code");
+        assert_eq!(sn::MODE_NORMAL, "mode_normal");
+        assert_eq!(sn::MODE_INSERT, "mode_insert");
+        assert_eq!(sn::EXPLORER_ACTIVE_FILE, "explorer_active_file");
+        assert_eq!(sn::ICON_RUST, "icon_rust");
+        assert_eq!(sn::ALERT_CAUTION, "alert_caution");
     }
 
     #[test]
@@ -346,5 +492,142 @@ mod tests {
             }
         }
         assert_eq!(sn::SYNTAX, tide_syntax_api::style::ALL);
+    }
+
+    #[test]
+    fn guide_tokens_carry_intended_semantics() {
+        for theme in [Theme::dark(), Theme::light()] {
+            let label = theme.name();
+            assert!(
+                theme
+                    .style(sn::EMPHASIS)
+                    .attributes
+                    .contains(Attributes::ITALIC),
+                "{label} EMPHASIS"
+            );
+            assert!(
+                theme
+                    .style(sn::STRONG)
+                    .attributes
+                    .contains(Attributes::BOLD),
+                "{label} STRONG"
+            );
+            assert!(
+                theme
+                    .style(sn::STRIKETHROUGH)
+                    .attributes
+                    .contains(Attributes::STRIKETHROUGH),
+                "{label} STRIKETHROUGH"
+            );
+            let inline_code = theme.style(sn::INLINE_CODE);
+            assert!(inline_code.background.is_some(), "{label} INLINE_CODE bg");
+            assert_ne!(
+                inline_code.foreground,
+                theme.style(sn::CODE).foreground,
+                "{label} INLINE_CODE fg distinct from CODE"
+            );
+            for alert in [
+                sn::ALERT_NOTE,
+                sn::ALERT_TIP,
+                sn::ALERT_IMPORTANT,
+                sn::ALERT_WARNING,
+                sn::ALERT_CAUTION,
+            ] {
+                assert!(
+                    theme.style(alert).attributes.contains(Attributes::BOLD),
+                    "{label} {alert} bold"
+                );
+            }
+            assert!(
+                theme.style(sn::CODE_BG).background.is_some(),
+                "{label} CODE_BG"
+            );
+            assert_ne!(
+                theme.style(sn::MODE_NORMAL).foreground,
+                theme.style(sn::MODE_INSERT).foreground,
+                "{label} MODE_NORMAL vs MODE_INSERT accents"
+            );
+            let search_match = theme.style(sn::SEARCH_MATCH);
+            let search_current = theme.style(sn::SEARCH_CURRENT);
+            assert!(
+                search_current.attributes.contains(Attributes::BOLD),
+                "{label} SEARCH_CURRENT bold"
+            );
+            assert_ne!(
+                search_current.background, search_match.background,
+                "{label} SEARCH_CURRENT stronger than SEARCH_MATCH"
+            );
+            assert!(
+                theme
+                    .style(sn::EXPLORER_ACTIVE_FILE)
+                    .attributes
+                    .contains(Attributes::BOLD),
+                "{label} EXPLORER_ACTIVE_FILE bold accent"
+            );
+        }
+    }
+
+    fn linear_channel(c: u8) -> f64 {
+        let s = f64::from(c) / 255.0;
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn relative_luminance((r, g, b): Rgb) -> f64 {
+        0.2126 * linear_channel(r) + 0.7152 * linear_channel(g) + 0.0722 * linear_channel(b)
+    }
+
+    fn contrast_ratio(a: Rgb, b: Rgb) -> f64 {
+        let (la, lb) = (relative_luminance(a), relative_luminance(b));
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn text_tokens_meet_wcag_aa_contrast_on_effective_background() {
+        // Effective background: a style's own background when set,
+        // otherwise the assumed terminal background for the built-in
+        // (dark base (30, 30, 46) — also the dark selection
+        // foreground — and white for light). Threshold is WCAG AA
+        // normal-text 4.5:1; colours that failed it were adjusted
+        // (dark muted, light yellow), never the threshold.
+        let cases: [(Theme, Rgb); 2] = [
+            (Theme::dark(), (30, 30, 46)),
+            (Theme::light(), (255, 255, 255)),
+        ];
+        let tokens = [
+            sn::TEXT,
+            sn::HEADING1,
+            sn::HEADING2,
+            sn::HEADING3,
+            sn::HEADING4,
+            sn::HEADING5,
+            sn::HEADING6,
+            sn::BLOCKQUOTE,
+            sn::LINK,
+            sn::EMPHASIS,
+            sn::STRONG,
+            sn::INLINE_CODE,
+            sn::CODE,
+        ];
+        for (theme, theme_bg) in &cases {
+            for token in tokens {
+                let style = theme.style(token);
+                let foreground = style
+                    .foreground
+                    .unwrap_or_else(|| panic!("{token} has no foreground in {}", theme.name()));
+                let effective_bg = style.background.unwrap_or(*theme_bg);
+                let ratio = contrast_ratio(foreground, effective_bg);
+                assert!(
+                    ratio >= 4.5,
+                    "{} token {token}: fg {foreground:?} on bg {effective_bg:?} \
+                     is only {ratio:.2}:1 (< 4.5:1)",
+                    theme.name()
+                );
+            }
+        }
     }
 }
