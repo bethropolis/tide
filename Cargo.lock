@@ -1471,6 +1471,7 @@ dependencies = [
  "tide-config-toml",
  "tide-terminal-api",
  "tide-watch-api",
+ "tracing",
  "usage-rs",
 ]
 

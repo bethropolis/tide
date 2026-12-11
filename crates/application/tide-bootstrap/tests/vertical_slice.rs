@@ -36,8 +36,9 @@ fn open_render_edit_save_round_trip() {
     let mut app = build_app(Some(path.clone()), 40, 12).expect("build app");
     assert_eq!(app.buffer_text(), original);
 
-    // Render headlessly; cursor starts in the heading block, so its source
-    // syntax is revealed (hybrid editing rule).
+    // Render headlessly. A bound file opens in Normal mode, so the heading
+    // renders without its raw `#` marker (source revealed only in Insert).
+    assert_eq!(app.mode(), tide_app::EditorMode::Normal);
     let theme = builtin_theme();
     let backend = TestBackend::new(40, 12);
     let mut terminal = Terminal::new(backend).expect("terminal");
@@ -50,12 +51,14 @@ fn open_render_edit_save_round_trip() {
     let buf = terminal.backend().buffer().clone();
     let row0 = row_text(&buf, 0, 40);
     assert!(
-        row0.contains("# Tide sample"),
-        "heading revealed, row0={row0:?}"
+        row0.contains("Tide sample"),
+        "heading drawn in Normal mode, row0={row0:?}"
     );
 
-    // Edit: End of heading line, append an exclamation mark.
+    // Edit: End of heading line, enter Insert, append an exclamation mark.
     app.handle_event(key(KeyCode::End)).expect("end");
+    app.handle_event(key(KeyCode::Char('i')))
+        .expect("insert mode");
     app.handle_event(key(KeyCode::Char('!'))).expect("type !");
 
     // Undo/redo sanity through the public key mapping.

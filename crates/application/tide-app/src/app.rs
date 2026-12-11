@@ -22,7 +22,7 @@ use tide_syntax_api::SyntaxHighlighter;
 use tide_types::{ByteOffset, Revision};
 use tide_workspace::Workspace;
 
-use crate::types::{AppError, EditorMode, PaletteState, PaneFocus};
+use crate::types::{AppError, EditorMode, LinkOpener, PaletteState, PaneFocus};
 
 /// The Tide application: owns the buffer, derived document/layout, cursor,
 /// and terminal size, and coordinates edits.
@@ -102,7 +102,7 @@ pub struct App<B: TextBuffer, P: MarkdownParser> {
     /// Normal-mode Enter/Space activates an external (`http(s)://`)
     /// link; wired by the composition root so no shell interpolation
     /// is involved. `None` reports an error status instead.
-    pub(crate) link_opener: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    pub(crate) link_opener: Option<LinkOpener>,
 }
 
 impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
@@ -220,7 +220,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// actual process launch (argument-vector, never shell
     /// interpolation, from this layer's point of view).
     #[must_use]
-    pub fn with_link_opener(mut self, opener: Arc<dyn Fn(&str) + Send + Sync>) -> Self {
+    pub fn with_link_opener(mut self, opener: LinkOpener) -> Self {
         self.link_opener = Some(opener);
         self
     }

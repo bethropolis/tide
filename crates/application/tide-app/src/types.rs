@@ -49,6 +49,10 @@ pub enum PaneFocus {
     Explorer,
 }
 
+/// External-link opener: receives the destination URL (never a shell
+/// string); implementations launch it as a single argv entry.
+pub type LinkOpener = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
+
 /// Errors surfaced by the application layer.
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
