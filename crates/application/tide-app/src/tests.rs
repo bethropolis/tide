@@ -3,10 +3,10 @@ use std::path::{Path, PathBuf};
 use tide_buffer_api::{ByteOffset, SourceRange};
 use tide_render_model::SidebarRow;
 use tide_session::{DocumentViewState, Session};
-use tide_terminal_api::TerminalEvent;
+use tide_terminal_api::{TerminalCursorShape, TerminalEvent};
 use tide_workspace::Workspace;
 
-use crate::{Action, App};
+use crate::{Action, App, EditorMode, PaneFocus};
 use tide_buffer_crop::CropBuffer;
 use tide_markdown_pulldown::PulldownParser;
 use tide_terminal_api::{KeyCode as KC, KeyEvent as KE};
@@ -20,6 +20,31 @@ fn make_app(source: &str) -> App<CropBuffer, PulldownParser> {
         10,
     )
     .expect("app")
+}
+
+/// App bound to a (fake, never read) path: starts in Normal mode.
+fn make_named_app(source: &str) -> App<CropBuffer, PulldownParser> {
+    App::new(
+        CropBuffer::from_text(source),
+        PulldownParser::new(),
+        Some(PathBuf::from("/work/doc.md")),
+        40,
+        10,
+    )
+    .expect("named app")
+}
+
+fn ctrl_special(code: KC) -> TerminalEvent {
+    TerminalEvent::Key(KE::press(
+        code,
+        tide_terminal_api::Modifiers::from_bits(0).union(tide_terminal_api::Modifiers::CONTROL),
+    ))
+}
+
+fn type_chars(app: &mut App<CropBuffer, PulldownParser>, text: &str) {
+    for c in text.chars() {
+        app.handle_event(key(KC::Char(c))).expect("type char");
+    }
 }
 
 /// Icon `tide-explorer` assigns to a `.txt` file (extension keyed).
@@ -126,8 +151,12 @@ fn ctrl_q_quits_and_ctrl_s_saves() {
         10,
     )
     .expect("app");
+    // FLIP (Phase 1): a bound file starts in Normal mode, so '!'
+    // would be ignored as a printable key; enter Insert first.
+    assert_eq!(app.mode(), EditorMode::Normal);
     app.handle_event(key(KC::End)).expect("end");
     app.handle_event(key(KC::Right)).expect("past newline");
+    app.handle_event(key(KC::Char('i'))).expect("enter insert");
     app.handle_event(key(KC::Char('!'))).expect("type");
     assert!(app.is_modified());
     app.handle_event(ctrl_key('s')).expect("save");
@@ -800,6 +829,11 @@ fn explorer_toggle_navigate_and_enter_opens_file() {
 
     app.handle_event(ctrl_key('e')).expect("open explorer");
     assert!(app.is_explorer_open());
+    // FLIP (Phase 1): opening the explorer leaves focus on the
+    // document; navigation keys go to the explorer only once its
+    // pane is focused.
+    assert_eq!(app.focus(), PaneFocus::Document);
+    app.focus_explorer();
     {
         let view = app.view();
         assert_eq!(
@@ -815,9 +849,10 @@ fn explorer_toggle_navigate_and_enter_opens_file() {
     app.handle_event(key(KC::Down)).expect("down");
     assert_eq!(app.view().overlay.sidebar_selected, 1);
     app.handle_event(key(KC::Enter)).expect("enter opens b");
-    // Opening a file keeps the sidebar open, still listing the
-    // entries, with the selection on the opened entry.
+    // Opening a file keeps the sidebar open (and focused), still
+    // listing the entries, with the selection on the opened entry.
     assert!(app.is_explorer_open());
+    assert_eq!(app.focus(), PaneFocus::Explorer);
     assert_eq!(app.buffer_text(), "bbb");
     assert_eq!(app.path(), Some(&dir.join("b.md")));
     assert_eq!(
@@ -830,14 +865,20 @@ fn explorer_toggle_navigate_and_enter_opens_file() {
         vec!["\u{E73E} a.md", "\u{E73E} b.md"]
     );
     assert_eq!(app.view().overlay.sidebar_selected, 1);
-    // Esc closes (without quitting); Ctrl+E reopens.
+    // FLIP (Phase 1): Esc in the explorer pane returns focus to the
+    // document (sidebar stays open, no quit); Ctrl+E closes it.
     assert_eq!(
-        app.handle_event(key(KC::Esc)).expect("esc closes"),
+        app.handle_event(key(KC::Esc))
+            .expect("esc focuses document"),
         Action::Redraw
     );
+    assert_eq!(app.focus(), PaneFocus::Document);
+    assert!(app.is_explorer_open(), "Esc must not close the sidebar");
+    app.handle_event(ctrl_key('e')).expect("close");
     assert!(!app.is_explorer_open());
     app.handle_event(ctrl_key('e')).expect("reopen");
     assert!(app.is_explorer_open());
+    assert_eq!(app.focus(), PaneFocus::Document);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -852,6 +893,8 @@ fn explorer_can_start_open_with_explorer_open() {
         .with_explorer(tree)
         .with_explorer_open(true);
     assert!(app.is_explorer_open());
+    // Startup-open leaves focus on the document pane.
+    assert_eq!(app.focus(), PaneFocus::Document);
     assert_eq!(
         app.view()
             .overlay
@@ -939,6 +982,9 @@ fn external_change_never_clobbers_modified_buffer() {
         10,
     )
     .expect("app");
+    // FLIP (Phase 1): bound file starts Normal; 'i' enters Insert.
+    assert_eq!(app.mode(), EditorMode::Normal);
+    app.handle_event(key(KC::Char('i'))).expect("enter insert");
     app.handle_event(key(KC::Char('!'))).expect("type");
     assert!(app.is_modified());
     std::fs::write(&path, "external\n").expect("external edit");
@@ -968,6 +1014,8 @@ fn external_change_with_same_content_preserves_history() {
         10,
     )
     .expect("app");
+    // FLIP (Phase 1): bound file starts Normal; 'i' enters Insert.
+    app.handle_event(key(KC::Char('i'))).expect("enter insert");
     app.handle_event(key(KC::Char('!'))).expect("type");
     app.handle_event(ctrl_key('s')).expect("save");
     app.handle_external_change().expect("same content noop");
@@ -1117,6 +1165,8 @@ fn explorer_left_collapses_right_expands_and_enter_toggles() {
     );
     let mut app = make_app("hello").with_explorer(tree);
     app.handle_event(ctrl_key('e')).expect("open");
+    // FLIP (Phase 1): focus the explorer pane before its keys apply.
+    app.focus_explorer();
     // Default expand-all: everything visible, `src` first.
     assert_eq!(
         app.view()
@@ -1168,15 +1218,20 @@ fn explorer_left_collapses_right_expands_and_enter_toggles() {
     );
     app.handle_event(key(KC::Enter)).expect("toggle back");
     assert_eq!(app.view().overlay.sidebar.len(), 4);
-    // Down onto a file: Left/Right fall through to editing.
+    // Down onto a file: FLIP (Phase 1) — while explorer-focused,
+    // Left/Right on a file are ignored (no fall-through to document
+    // cursor movement, which was the pre-modal behaviour).
     app.handle_event(key(KC::Down)).expect("down to lib.rs");
     app.handle_event(key(KC::Down)).expect("down to main.rs");
     app.handle_event(key(KC::Down)).expect("down to a.txt");
     assert_eq!(app.view().overlay.sidebar_selected, 3);
     let cursor = app.cursor_byte();
     app.handle_event(key(KC::Right))
-        .expect("right falls through");
-    assert_eq!(app.cursor_byte(), cursor + 1);
+        .expect("right on file ignored");
+    assert_eq!(app.cursor_byte(), cursor, "no fall-through while focused");
+    app.handle_event(key(KC::Left))
+        .expect("left on file ignored");
+    assert_eq!(app.cursor_byte(), cursor, "no fall-through while focused");
 }
 
 #[test]
@@ -1191,6 +1246,8 @@ fn explorer_page_up_down_move_by_visible_page_and_clamp() {
     let tree = tide_explorer::ExplorerTree::build(root.clone(), entries);
     let mut app = make_app("hello").with_explorer(tree);
     app.handle_event(ctrl_key('e')).expect("open explorer");
+    // FLIP (Phase 1): explorer keys apply only when it is focused.
+    app.focus_explorer();
     assert_eq!(app.view().overlay.sidebar.len(), 20);
     assert_eq!(app.view().overlay.sidebar_selected, 0);
     app.handle_event(key(KC::PageDown)).expect("page down");
@@ -1223,6 +1280,8 @@ fn explorer_paging_with_no_entries_is_a_noop() {
     let tree = tide_explorer::ExplorerTree::build(root, []);
     let mut app = make_app("hello").with_explorer(tree);
     app.handle_event(ctrl_key('e')).expect("open explorer");
+    // FLIP (Phase 1): focus the (empty) explorer pane explicitly.
+    app.focus_explorer();
     assert!(app.view().overlay.sidebar.is_empty());
     app.handle_event(key(KC::PageDown))
         .expect("page down on empty");
@@ -1290,6 +1349,8 @@ fn explorer_opening_file_keeps_sidebar_open_for_enter_and_second_click() {
         .with_explorer(tree)
         .with_files(vec![a.clone(), b.clone()]);
     app.handle_event(ctrl_key('e')).expect("open explorer");
+    // FLIP (Phase 1): focus the explorer pane before its keys apply.
+    app.focus_explorer();
     // Enter path: Down selects b.md, Enter opens it.
     app.handle_event(key(KC::Down)).expect("down to b");
     app.handle_event(key(KC::Enter)).expect("enter opens b");
@@ -1648,6 +1709,8 @@ fn explorer_down_uses_visible_entries_after_collapse() {
     );
     let mut app = make_app("").with_explorer(tree);
     app.handle_event(ctrl_key('e')).expect("open");
+    // FLIP (Phase 1): focus the explorer pane before its keys apply.
+    app.focus_explorer();
     app.handle_event(key(KC::Enter)).expect("collapse src");
     assert_eq!(
         app.view()
@@ -1776,6 +1839,8 @@ fn refresh_explorer_and_files_preserves_collapsed_state_and_stays_functional() {
         .with_explorer(tree)
         .with_files(vec![root.join("a.txt")]);
     app.handle_event(ctrl_key('e')).expect("open explorer");
+    // FLIP (Phase 1): focus the explorer pane before its keys apply.
+    app.focus_explorer();
     // Collapse `src` (selected row 0) via the explorer keys.
     app.handle_event(key(KC::Left)).expect("collapse src");
     assert_eq!(
@@ -1827,12 +1892,21 @@ fn refresh_explorer_and_files_preserves_collapsed_state_and_stays_functional() {
         ]
     );
     assert_eq!(app.view().overlay.sidebar_selected, 0);
-    // The app remains functional: editing still works...
+    // The app remains functional: editing works once the document
+    // pane is focused again (FLIP: while explorer-focused, typing
+    // is ignored; Esc returns focus to the document but no longer
+    // closes the sidebar).
+    app.handle_event(key(KC::Char('!')))
+        .expect("type while explorer-focused is ignored");
+    assert_eq!(app.buffer_text(), "start");
+    app.handle_event(key(KC::Esc))
+        .expect("esc focuses document");
+    assert_eq!(app.focus(), PaneFocus::Document);
+    assert!(app.is_explorer_open(), "Esc must not close the sidebar");
     app.handle_event(key(KC::Char('!')))
         .expect("type after refresh");
     assert!(app.buffer_text().starts_with('!'));
     // ...and the palette now offers the refreshed file list.
-    app.handle_event(key(KC::Esc)).expect("close explorer");
     app.handle_event(ctrl_key('p')).expect("open palette");
     let palette = app.view().overlay.palette.clone().expect("palette");
     assert_eq!(palette.items.len(), new_files.len());
@@ -1924,6 +1998,8 @@ fn explorer_click_maps_through_windowed_sidebar() {
     let tree = tide_explorer::ExplorerTree::build(root.clone(), entries);
     let mut app = make_app("orig").with_explorer(tree);
     app.handle_event(ctrl_key('e')).expect("open explorer");
+    // FLIP (Phase 1): focus the explorer pane before its keys apply.
+    app.focus_explorer();
     assert_eq!(app.view().overlay.sidebar.len(), 20);
     // Page to entry 18: the drawn window is entries 10..19
     // (`visible_window(20, 18, 0, 9)`), so screen row 0 draws d10.
@@ -1968,6 +2044,8 @@ fn explorer_reopen_preserves_selection() {
     );
     let mut app = make_app("orig").with_explorer(tree);
     app.handle_event(ctrl_key('e')).expect("open");
+    // FLIP (Phase 1): focus the explorer pane before its keys apply.
+    app.focus_explorer();
     app.handle_event(key(KC::Down)).expect("down");
     app.handle_event(key(KC::Down)).expect("down");
     assert_eq!(app.view().overlay.sidebar_selected, 2);
@@ -2170,6 +2248,8 @@ fn file_icons_on_by_default_sidebar_uses_nerd_font_glyphs() {
         ]
     );
     // Collapsing `src` (selected row 0) flips it to the closed glyph.
+    // FLIP (Phase 1): focus the explorer pane before its keys apply.
+    app.focus_explorer();
     app.handle_event(key(KC::Left)).expect("collapse src");
     assert_eq!(
         app.view()
@@ -2213,6 +2293,8 @@ fn file_icons_off_sidebar_shows_plain_names() {
             .collect::<Vec<_>>(),
         vec!["src/", "  main.rs", "note.md"]
     );
+    // FLIP (Phase 1): focus the explorer pane before its keys apply.
+    app.focus_explorer();
     app.handle_event(key(KC::Left)).expect("collapse src");
     assert_eq!(
         app.view()
@@ -2270,6 +2352,8 @@ fn toggling_expansion_flips_folder_glyph_in_sidebar_view() {
     );
     let mut app = make_app("").with_explorer(tree);
     app.handle_event(ctrl_key('e')).expect("open explorer");
+    // FLIP (Phase 1): focus the explorer pane before its keys apply.
+    app.focus_explorer();
     // Expand-all wiring: `src` starts expanded (folder-open glyph).
     assert_eq!(
         app.view().overlay.sidebar[0].text(),
@@ -2291,4 +2375,704 @@ fn toggling_expansion_flips_folder_glyph_in_sidebar_view() {
         "\u{F07C} src/".to_string(),
         "re-expanded dir must use U+F07C again"
     );
+}
+
+// ---- Phase 1: modes, pane focus, mode-aware keymap ----
+
+#[test]
+fn startup_mode_depends_on_bound_path_and_restored_session() {
+    // No path (empty unnamed buffer): Insert, document focus.
+    let unnamed = make_app("abcd");
+    assert_eq!(unnamed.mode(), EditorMode::Insert);
+    assert_eq!(unnamed.focus(), PaneFocus::Document);
+    assert_eq!(unnamed.view().cursor_shape, Some(TerminalCursorShape::Bar));
+
+    // Bound file: Normal, document focus.
+    let named = make_named_app("abcd");
+    assert_eq!(named.mode(), EditorMode::Normal);
+    assert_eq!(named.focus(), PaneFocus::Document);
+    assert_eq!(named.view().cursor_shape, Some(TerminalCursorShape::Block));
+
+    // with_restored_session on a bound path returns to Normal even
+    // after entering Insert.
+    let mut app = make_named_app("abcd");
+    app.handle_event(key(KC::Char('i'))).expect("enter insert");
+    assert_eq!(app.mode(), EditorMode::Insert);
+    let app = app.with_restored_session(Session::new());
+    assert_eq!(app.mode(), EditorMode::Normal);
+    assert!(app.path().is_some());
+}
+
+#[test]
+fn normal_printable_keys_never_insert_and_hjkl_navigate() {
+    let source = "ab\n\ncd\n\nef";
+    let mut app = make_named_app(source);
+    assert_eq!(app.mode(), EditorMode::Normal);
+    // Printable keys that are not Normal commands (note: "hello"
+    // would be a poor probe here — h/l navigate and o opens a line,
+    // so it is not inert) never edit the buffer.
+    type_chars(&mut app, "exzq:/nN");
+    assert_eq!(
+        app.buffer_text(),
+        source,
+        "Normal printables must not insert"
+    );
+    assert_eq!(app.cursor_byte(), 0);
+    // Backspace/Delete are ignored in Normal mode too.
+    app.handle_event(key(KC::Backspace))
+        .expect("backspace ignored");
+    app.handle_event(key(KC::Delete)).expect("delete ignored");
+    assert_eq!(app.buffer_text(), source);
+
+    // l/h move by grapheme; j/k move visually (here: paragraph to
+    // paragraph, skipping the blank separator line).
+    app.handle_event(key(KC::Char('l'))).expect("l right");
+    assert_eq!(app.cursor_byte(), 1);
+    app.handle_event(key(KC::Char('h'))).expect("h left");
+    assert_eq!(app.cursor_byte(), 0);
+    app.handle_event(key(KC::Char('j'))).expect("j down");
+    assert_eq!(app.cursor_byte(), 4, "start of the cd paragraph");
+    app.handle_event(key(KC::Char('k'))).expect("k up");
+    assert_eq!(app.cursor_byte(), 0);
+
+    // G / g are single-key document end/start.
+    app.handle_event(key(KC::Char('G'))).expect("G end");
+    assert_eq!(app.cursor_byte(), source.len());
+    app.handle_event(key(KC::Char('g'))).expect("g start");
+    assert_eq!(app.cursor_byte(), 0);
+
+    // hjkl with Shift (either spelling) extends the selection.
+    app.handle_event(shift_key(KC::Char('l')))
+        .expect("shift+l extend");
+    assert_eq!(app.selected_text(), "a");
+    app.handle_event(key(KC::Char('L'))).expect("L extend");
+    assert_eq!(app.selected_text(), "ab");
+}
+
+#[test]
+fn normal_insert_entry_keys_place_cursor_for_typing() {
+    // i: Insert at the cursor.
+    let mut app = make_named_app("abcd");
+    app.handle_event(key(KC::Char('l'))).expect("right");
+    app.handle_event(key(KC::Char('i'))).expect("i");
+    assert_eq!(app.mode(), EditorMode::Insert);
+    assert_eq!(app.cursor_byte(), 1);
+    type_chars(&mut app, "X");
+    assert_eq!(app.buffer_text(), "aXbcd");
+    assert_eq!(app.cursor_byte(), 2);
+
+    // a: one grapheme right, then Insert.
+    let mut app = make_named_app("abcd");
+    app.handle_event(key(KC::Char('a'))).expect("a");
+    assert_eq!(app.mode(), EditorMode::Insert);
+    assert_eq!(app.cursor_byte(), 1);
+    type_chars(&mut app, "X");
+    assert_eq!(app.buffer_text(), "aXbcd");
+
+    // a at the line end clamps to the line end (before the newline).
+    let mut app = make_named_app("ab\ncd");
+    app.handle_event(key(KC::Char('l'))).expect("right");
+    app.handle_event(key(KC::Char('l')))
+        .expect("right to line end");
+    assert_eq!(app.cursor_byte(), 2);
+    app.handle_event(key(KC::Char('a'))).expect("a clamped");
+    assert_eq!(app.cursor_byte(), 2);
+    type_chars(&mut app, "X");
+    assert_eq!(app.buffer_text(), "abX\ncd");
+
+    // I: line start + Insert.
+    let mut app = make_named_app("abcd");
+    app.handle_event(key(KC::Char('l'))).expect("right");
+    app.handle_event(key(KC::Char('l'))).expect("right");
+    app.handle_event(key(KC::Char('I'))).expect("I");
+    assert_eq!(app.cursor_byte(), 0);
+    type_chars(&mut app, "X");
+    assert_eq!(app.buffer_text(), "Xabcd");
+
+    // A: line end + Insert.
+    let mut app = make_named_app("ab\ncd");
+    app.handle_event(key(KC::Char('A'))).expect("A");
+    assert_eq!(app.cursor_byte(), 2);
+    type_chars(&mut app, "X");
+    assert_eq!(app.buffer_text(), "abX\ncd");
+
+    // o: open a line below; cursor on the new line.
+    let mut app = make_named_app("ab\ncd");
+    app.handle_event(key(KC::Char('o'))).expect("o");
+    assert_eq!(app.mode(), EditorMode::Insert);
+    assert_eq!(app.buffer_text(), "ab\n\ncd");
+    assert_eq!(app.cursor_byte(), 3, "cursor on the new blank line");
+    type_chars(&mut app, "X");
+    assert_eq!(app.buffer_text(), "ab\nX\ncd");
+
+    // O: open a line above; cursor on the new blank line.
+    let mut app = make_named_app("ab\ncd");
+    app.handle_event(key(KC::Char('l'))).expect("right");
+    app.handle_event(key(KC::Char('O'))).expect("O");
+    assert_eq!(app.buffer_text(), "\nab\ncd");
+    assert_eq!(app.cursor_byte(), 0, "cursor on the new blank line");
+    type_chars(&mut app, "X");
+    assert_eq!(app.buffer_text(), "X\nab\ncd");
+
+    // O from the second line opens above that line.
+    let mut app = make_named_app("ab\ncd");
+    for _ in 0..3 {
+        app.handle_event(key(KC::Char('l')))
+            .expect("right over newline");
+    }
+    assert_eq!(app.cursor_byte(), 3);
+    app.handle_event(key(KC::Char('O')))
+        .expect("O on second line");
+    assert_eq!(app.buffer_text(), "ab\n\ncd");
+    assert_eq!(app.cursor_byte(), 3);
+    type_chars(&mut app, "X");
+    assert_eq!(app.buffer_text(), "ab\nX\ncd");
+}
+
+#[test]
+fn esc_switches_modes_clears_selection_and_never_quits() {
+    let mut app = make_app("hello"); // Insert
+    app.handle_event(shift_key(KC::Right)).expect("extend");
+    app.handle_event(shift_key(KC::Right)).expect("extend");
+    assert_eq!(app.selected_text(), "he");
+    // Esc in Insert -> Normal, cursor/selection kept, no quit.
+    assert_eq!(
+        app.handle_event(key(KC::Esc)).expect("esc to normal"),
+        Action::Redraw
+    );
+    assert_eq!(app.mode(), EditorMode::Normal);
+    assert_eq!(app.cursor_byte(), 2);
+    assert_eq!(app.selected_text(), "he", "selection kept across Esc");
+    assert_eq!(app.buffer_text(), "hello");
+    // Esc in Normal clears the selection, no quit.
+    assert_eq!(
+        app.handle_event(key(KC::Esc)).expect("esc clears"),
+        Action::Redraw
+    );
+    assert_eq!(app.mode(), EditorMode::Normal);
+    assert_eq!(app.selection(), None);
+    assert_eq!(app.cursor_byte(), 2);
+    // Esc again is still harmless.
+    assert_ne!(
+        app.handle_event(key(KC::Esc)).expect("esc again"),
+        Action::Quit
+    );
+}
+
+#[test]
+fn ctrl_q_quits_in_both_modes_and_either_focus() {
+    let mut normal = make_named_app("x");
+    assert_eq!(
+        normal.handle_event(ctrl_key('q')).expect("quit normal"),
+        Action::Quit
+    );
+    let mut insert = make_app("x");
+    assert_eq!(
+        insert.handle_event(ctrl_key('q')).expect("quit insert"),
+        Action::Quit
+    );
+    // Global interception also applies while the explorer is focused.
+    let root = PathBuf::from("/root");
+    let tree = tide_explorer::ExplorerTree::build(root.clone(), [(root.join("a.txt"), false)]);
+    let mut app = make_named_app("x").with_explorer(tree);
+    app.handle_event(ctrl_key('e')).expect("open explorer");
+    app.focus_explorer();
+    assert_eq!(
+        app.handle_event(ctrl_key('q'))
+            .expect("quit explorer-focused"),
+        Action::Quit
+    );
+}
+
+#[test]
+fn reveal_active_block_follows_editor_mode() {
+    let mut app = make_app("a *bold* word\n\nsecond\n"); // Insert: revealed
+    assert_eq!(app.mode(), EditorMode::Insert);
+    let revealed = app.view().model.lines[0].text();
+    assert!(
+        revealed.contains("*bold*"),
+        "Insert reveals the active block source: {revealed:?}"
+    );
+    // Normal: the active block renders (markup hidden).
+    app.handle_event(key(KC::Esc)).expect("to normal");
+    assert_eq!(app.mode(), EditorMode::Normal);
+    let rendered = app.view().model.lines[0].text();
+    assert!(
+        rendered.contains("bold") && !rendered.contains("*bold*"),
+        "Normal renders the active block: {rendered:?}"
+    );
+    // Back to Insert: revealed again; Esc hides again.
+    app.handle_event(key(KC::Char('i'))).expect("to insert");
+    let revealed = app.view().model.lines[0].text();
+    assert!(revealed.contains("*bold*"), "revealed again: {revealed:?}");
+    app.handle_event(key(KC::Esc)).expect("to normal again");
+    let rendered = app.view().model.lines[0].text();
+    assert!(!rendered.contains("*bold*"), "hidden again: {rendered:?}");
+}
+
+#[test]
+fn undo_across_mode_switch_and_normal_selection_extend() {
+    let mut app = make_named_app("ab");
+    app.handle_event(key(KC::Char('i'))).expect("insert");
+    type_chars(&mut app, "X");
+    assert_eq!(app.buffer_text(), "Xab");
+    app.handle_event(key(KC::Esc)).expect("normal");
+    // u undoes in Normal; Ctrl+Y redoes globally.
+    app.handle_event(key(KC::Char('u'))).expect("u undo");
+    assert_eq!(app.buffer_text(), "ab");
+    assert_eq!(app.mode(), EditorMode::Normal);
+    app.handle_event(ctrl_key('y')).expect("redo");
+    assert_eq!(app.buffer_text(), "Xab");
+    app.handle_event(ctrl_key('z')).expect("undo global");
+    assert_eq!(app.buffer_text(), "ab");
+
+    // Shift+arrows extend the selection in Normal mode.
+    let mut app = make_named_app("héllo");
+    app.handle_event(shift_key(KC::Right)).expect("extend h");
+    app.handle_event(shift_key(KC::Right)).expect("extend é");
+    assert_eq!(app.selected_text(), "hé");
+    assert_eq!(
+        app.selection(),
+        Some(SourceRange {
+            start: ByteOffset(0),
+            end: ByteOffset("hé".len())
+        })
+    );
+}
+
+#[test]
+fn tab_switches_focus_only_in_normal_mode() {
+    let root = PathBuf::from("/root");
+    let tree = tide_explorer::ExplorerTree::build(
+        root.clone(),
+        [(root.join("a.txt"), false), (root.join("b.txt"), false)],
+    );
+    let mut app = make_app("hello").with_explorer(tree); // Insert
+    app.handle_event(ctrl_key('e')).expect("open explorer");
+    assert_eq!(app.focus(), PaneFocus::Document);
+
+    // Tab in Insert inserts a tab (no focus change, no mode change).
+    app.handle_event(key(KC::Tab)).expect("tab inserts");
+    assert_eq!(app.buffer_text(), "\thello");
+    assert_eq!(app.cursor_byte(), 1);
+    assert_eq!(app.mode(), EditorMode::Insert);
+    assert_eq!(app.focus(), PaneFocus::Document);
+
+    app.handle_event(key(KC::Esc)).expect("to normal");
+    let cursor = app.cursor_byte();
+
+    // Tab in Normal focuses the shown explorer; nothing is edited.
+    app.handle_event(key(KC::Tab))
+        .expect("tab focuses explorer");
+    assert_eq!(app.focus(), PaneFocus::Explorer);
+    assert_eq!(app.buffer_text(), "\thello");
+    assert_eq!(app.cursor_byte(), cursor);
+    assert_eq!(app.view().cursor, None, "document cursor hidden");
+
+    // Tab again (explorer-focused) returns to the document.
+    app.handle_event(key(KC::Tab))
+        .expect("tab back to document");
+    assert_eq!(app.focus(), PaneFocus::Document);
+    assert_eq!(app.buffer_text(), "\thello");
+
+    // BackTab mirrors Tab in Normal mode.
+    app.handle_event(key(KC::BackTab))
+        .expect("backtab focuses explorer");
+    assert_eq!(app.focus(), PaneFocus::Explorer);
+    app.handle_event(key(KC::Esc))
+        .expect("esc focuses document");
+    assert_eq!(app.focus(), PaneFocus::Document);
+
+    // With the sidebar closed, Tab in Normal is a no-op hint.
+    app.handle_event(ctrl_key('e')).expect("close explorer");
+    app.handle_event(key(KC::Tab))
+        .expect("tab with closed explorer");
+    assert_eq!(app.focus(), PaneFocus::Document);
+    assert_eq!(app.buffer_text(), "\thello");
+    assert!(
+        app.status().contains("Explorer is closed"),
+        "{}",
+        app.status()
+    );
+}
+
+#[test]
+fn explorer_focused_keys_never_edit_and_esc_returns_focus() {
+    let source = "hello\n\nworld\n";
+    let root = PathBuf::from("/root");
+    let tree = tide_explorer::ExplorerTree::build(
+        root.clone(),
+        [
+            (root.join("src/main.rs"), false),
+            (root.join("a.txt"), false),
+            (root.join("b.txt"), false),
+        ],
+    );
+    let mut app = make_named_app(source).with_explorer(tree); // Normal
+    app.handle_event(ctrl_key('e')).expect("open explorer");
+    assert_eq!(app.focus(), PaneFocus::Document);
+
+    // While merely shown but document-focused, arrows move the
+    // document cursor (and leave the explorer selection alone).
+    app.handle_event(key(KC::Down)).expect("document down");
+    assert_eq!(app.cursor_byte(), 7, "start of the world paragraph");
+    assert_eq!(app.view().overlay.sidebar_selected, 0);
+    app.handle_event(key(KC::Up)).expect("document up");
+    assert_eq!(app.cursor_byte(), 0);
+
+    app.focus_explorer();
+    // Explorer-focused arrows/hjkl navigate the explorer only.
+    app.handle_event(key(KC::Down)).expect("explorer down");
+    assert_eq!(app.view().overlay.sidebar_selected, 1);
+    assert_eq!(app.cursor_byte(), 0, "document cursor unmoved");
+    app.handle_event(key(KC::Char('k')))
+        .expect("k up in explorer");
+    assert_eq!(app.view().overlay.sidebar_selected, 0);
+    app.handle_event(key(KC::Char('j')))
+        .expect("j down in explorer");
+    assert_eq!(app.view().overlay.sidebar_selected, 1);
+    app.handle_event(key(KC::Up)).expect("up in explorer");
+    assert_eq!(app.view().overlay.sidebar_selected, 0);
+
+    // h/Left collapse, l/Right expand (selected row 0 is src/).
+    app.handle_event(key(KC::Char('h'))).expect("h collapse");
+    assert_eq!(app.view().overlay.sidebar.len(), 3);
+    app.handle_event(key(KC::Char('l'))).expect("l expand");
+    assert_eq!(app.view().overlay.sidebar.len(), 4);
+    app.handle_event(key(KC::Left)).expect("left collapse");
+    assert_eq!(app.view().overlay.sidebar.len(), 3);
+    app.handle_event(key(KC::Right)).expect("right expand");
+    assert_eq!(app.view().overlay.sidebar.len(), 4);
+    // Enter and Space both activate (toggle the directory here).
+    app.handle_event(key(KC::Enter)).expect("enter toggles");
+    assert_eq!(app.view().overlay.sidebar.len(), 3);
+    app.handle_event(key(KC::Char(' ')))
+        .expect("space toggles back");
+    assert_eq!(app.view().overlay.sidebar.len(), 4);
+
+    // Printable non-navigation keys are ignored: no edits, no mode
+    // change (i/u would otherwise enter Insert / undo).
+    for c in ['x', 'i', 'u', 'q'] {
+        app.handle_event(key(KC::Char(c)))
+            .expect("printable ignored");
+    }
+    assert_eq!(app.buffer_text(), source);
+    assert_eq!(app.mode(), EditorMode::Normal);
+    assert_eq!(app.cursor_byte(), 0);
+    assert!(app.status().contains("Explorer"), "{}", app.status());
+
+    // Esc returns focus to the document; the sidebar stays open and
+    // document arrows work again while it is shown.
+    app.handle_event(key(KC::Esc)).expect("esc to document");
+    assert_eq!(app.focus(), PaneFocus::Document);
+    assert!(app.is_explorer_open());
+    app.handle_event(key(KC::Down))
+        .expect("document down again");
+    assert_eq!(app.cursor_byte(), 7);
+}
+
+#[test]
+fn ctrl_d_ctrl_u_half_page_and_ctrl_home_end() {
+    // One paragraph per block (8 source bytes each), so visual
+    // lines here are the paragraph lines.
+    let source: String = (0..30).map(|i| format!("line{i:02}\n\n")).collect();
+    let mut app = make_named_app(&source); // Normal; body is 9 rows
+    app.handle_event(ctrl_key('d'))
+        .expect("ctrl+d half page down");
+    assert_eq!(app.cursor_byte(), 32, "half page (4 lines) down");
+    app.handle_event(ctrl_key('u'))
+        .expect("ctrl+u half page up");
+    assert_eq!(app.cursor_byte(), 0);
+
+    // Ctrl+End/Ctrl+Home in Normal: document end/start.
+    app.handle_event(ctrl_special(KC::End)).expect("ctrl+end");
+    assert_eq!(app.cursor_byte(), source.len());
+    app.handle_event(ctrl_special(KC::Home)).expect("ctrl+home");
+    assert_eq!(app.cursor_byte(), 0);
+
+    // Same in Insert; Ctrl+D is a no-op there (as before).
+    let mut app = make_app("ab\ncd");
+    app.handle_event(ctrl_special(KC::End))
+        .expect("insert ctrl+end");
+    assert_eq!(app.cursor_byte(), 5);
+    app.handle_event(ctrl_special(KC::Home))
+        .expect("insert ctrl+home");
+    assert_eq!(app.cursor_byte(), 0);
+    app.handle_event(ctrl_key('d')).expect("insert ctrl+d noop");
+    assert_eq!(app.cursor_byte(), 0);
+    assert_eq!(app.buffer_text(), "ab\ncd");
+}
+
+#[test]
+fn normal_enter_on_task_toggles_and_plain_text_enters_insert() {
+    let mut app = make_named_app("- [ ] todo\n- [x] done\n");
+    app.handle_event(key(KC::Enter))
+        .expect("enter toggles task");
+    assert_eq!(app.buffer_text(), "- [x] todo\n- [x] done\n");
+    assert_eq!(app.mode(), EditorMode::Normal);
+    assert_eq!(app.cursor_byte(), 0);
+    // Space is contextual the same way.
+    app.handle_event(key(KC::Char(' ')))
+        .expect("space toggles back");
+    assert_eq!(app.buffer_text(), "- [ ] todo\n- [x] done\n");
+    assert_eq!(app.mode(), EditorMode::Normal);
+
+    // Plain text: Enter/Space enter Insert without inserting.
+    let mut app = make_named_app("plain text\n");
+    app.handle_event(key(KC::Enter))
+        .expect("enter enters insert");
+    assert_eq!(app.mode(), EditorMode::Insert);
+    assert_eq!(app.buffer_text(), "plain text\n");
+    assert_eq!(app.cursor_byte(), 0);
+    type_chars(&mut app, "X");
+    assert_eq!(app.buffer_text(), "Xplain text\n");
+    app.handle_event(key(KC::Esc)).expect("to normal");
+    app.handle_event(key(KC::Char(' ')))
+        .expect("space enters insert");
+    assert_eq!(app.mode(), EditorMode::Insert);
+    assert_eq!(app.buffer_text(), "Xplain text\n", "no space inserted");
+}
+
+#[test]
+fn normal_enter_on_local_link_opens_fragment_heading() {
+    let dir = unique_temp_dir("link-local");
+    let a = dir.join("a.md");
+    let b = dir.join("b.md");
+    let b_content = "# Intro\n\ntext\n\n## Section One\n\nbody\n";
+    let a_content = "go [to b](b.md#section-one) end\n";
+    std::fs::write(&b, b_content).expect("write b");
+    std::fs::write(&a, a_content).expect("write a");
+    let mut app = App::new(
+        CropBuffer::from_text(a_content),
+        PulldownParser::new(),
+        Some(a.clone()),
+        40,
+        10,
+    )
+    .expect("app a");
+    assert_eq!(app.mode(), EditorMode::Normal);
+    for _ in 0..3 {
+        app.handle_event(key(KC::Right)).expect("right onto link");
+    }
+    assert_eq!(app.cursor_byte(), 3);
+    app.handle_event(key(KC::Enter))
+        .expect("enter follows link");
+    assert_eq!(app.path(), Some(&b));
+    assert_eq!(app.buffer_text(), b_content);
+    assert_eq!(
+        app.cursor_byte(),
+        b_content.find("## Section One").expect("heading in b"),
+        "cursor jumps to the fragment heading"
+    );
+    assert_eq!(app.mode(), EditorMode::Normal);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn normal_enter_on_same_buffer_anchor_jumps_to_heading() {
+    let text = "go [x](#my-heading) end\n\n## My Heading\n\nbody\n";
+    let mut app = make_app(text); // Insert
+    app.handle_event(key(KC::Esc)).expect("to normal");
+    for _ in 0..3 {
+        app.handle_event(key(KC::Right)).expect("right onto link");
+    }
+    app.handle_event(key(KC::Enter))
+        .expect("enter follows anchor");
+    assert_eq!(app.buffer_text(), text, "anchor jump must not edit/reload");
+    assert_eq!(app.path(), None);
+    assert_eq!(
+        app.cursor_byte(),
+        text.find("## My Heading").expect("heading")
+    );
+}
+
+#[test]
+fn normal_enter_on_external_link_uses_opener_and_never_touches_buffer() {
+    let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let recorder = recorded.clone();
+    let opener = move |url: &str| {
+        recorder.lock().expect("record lock").push(url.to_owned());
+    };
+    let source = "see [x](https://example.com/path#frag) end\n";
+    let mut app = make_named_app(source).with_link_opener(std::sync::Arc::new(opener));
+    for _ in 0..5 {
+        app.handle_event(key(KC::Right)).expect("right onto link");
+    }
+    app.handle_event(key(KC::Enter))
+        .expect("enter opens external");
+    assert_eq!(
+        *recorded.lock().expect("lock"),
+        vec!["https://example.com/path#frag".to_owned()],
+        "opener receives the full destination exactly once"
+    );
+    assert_eq!(app.buffer_text(), source);
+    assert_eq!(app.mode(), EditorMode::Normal);
+    assert_eq!(app.status(), "opening link…");
+
+    // Without an opener: an explanatory status error, buffer intact.
+    let mut app = make_named_app(source);
+    for _ in 0..5 {
+        app.handle_event(key(KC::Right)).expect("right onto link");
+    }
+    app.handle_event(key(KC::Enter))
+        .expect("enter without opener");
+    assert!(app.status().contains("opener"), "{}", app.status());
+    assert_eq!(app.buffer_text(), source);
+}
+
+#[test]
+fn normal_enter_on_missing_link_target_errors_without_editing() {
+    let dir = unique_temp_dir("link-missing");
+    let a = dir.join("a.md");
+    let a_content = "go [x](missing.md) end\n";
+    std::fs::write(&a, a_content).expect("write a");
+    let mut app = App::new(
+        CropBuffer::from_text(a_content),
+        PulldownParser::new(),
+        Some(a.clone()),
+        40,
+        10,
+    )
+    .expect("app a");
+    for _ in 0..3 {
+        app.handle_event(key(KC::Right)).expect("right onto link");
+    }
+    app.handle_event(key(KC::Enter))
+        .expect("enter missing target");
+    assert!(
+        app.status().contains("not found"),
+        "status: {}",
+        app.status()
+    );
+    assert_eq!(app.buffer_text(), a_content, "buffer untouched");
+    assert_eq!(app.path(), Some(&a));
+    assert_eq!(app.cursor_byte(), 3, "cursor unmoved");
+
+    // A relative link from an unnamed buffer cannot resolve.
+    let mut app = make_app("go [x](other.md) end\n");
+    app.handle_event(key(KC::Esc)).expect("to normal");
+    for _ in 0..3 {
+        app.handle_event(key(KC::Right)).expect("right onto link");
+    }
+    app.handle_event(key(KC::Enter))
+        .expect("enter unbound link");
+    assert!(app.status().contains("unnamed"), "{}", app.status());
+    assert_eq!(app.buffer_text(), "go [x](other.md) end\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn normal_enter_on_image_span_is_not_activated() {
+    let mut app = make_named_app("![alt](img.png)\n");
+    app.handle_event(key(KC::Right)).expect("right");
+    app.handle_event(key(KC::Right)).expect("right onto alt");
+    app.handle_event(key(KC::Enter))
+        .expect("enter on image falls through");
+    // Images are not activated: the contextual fallback (Insert)
+    // applies, and nothing is opened or edited.
+    assert_eq!(app.mode(), EditorMode::Insert);
+    assert_eq!(app.buffer_text(), "![alt](img.png)\n");
+    assert_eq!(app.path(), Some(&PathBuf::from("/work/doc.md")));
+}
+
+#[test]
+fn normal_y_copies_selection_or_code_block() {
+    let source = "intro\n\n```\ncode line\n```\n\nafter\n";
+    let mut app = make_named_app(source);
+    // No selection, not in a code block: a hint, yank untouched.
+    app.handle_event(key(KC::Char('y'))).expect("y noop");
+    assert_eq!(app.yanked_text(), "");
+    assert_eq!(app.status(), "Nothing selected");
+    // Move into the code block (next visual paragraph line).
+    app.handle_event(key(KC::Down)).expect("down into code");
+    assert_eq!(
+        app.cursor_byte(),
+        source.find("code line").expect("code line"),
+        "cursor inside the fenced code block"
+    );
+    app.handle_event(key(KC::Char('y')))
+        .expect("y copies code block");
+    assert!(
+        app.yanked_text().contains("```\ncode line\n```"),
+        "exact block source yanked: {:?}",
+        app.yanked_text()
+    );
+    assert_eq!(app.buffer_text(), source, "yank must not edit");
+    assert_eq!(app.selection(), None);
+
+    // With a selection, y copies the selection (code rule aside).
+    let mut app = make_named_app("hello");
+    app.handle_event(shift_key(KC::Right)).expect("extend");
+    app.handle_event(shift_key(KC::Right)).expect("extend");
+    app.handle_event(key(KC::Char('y')))
+        .expect("y copies selection");
+    assert_eq!(app.yanked_text(), "he");
+    assert_eq!(app.buffer_text(), "hello");
+    assert_eq!(app.selected_text(), "he", "copy keeps the selection");
+}
+
+#[test]
+fn cursor_shape_and_position_follow_mode_focus_and_palette() {
+    let mut app = make_named_app("hello");
+    let view = app.view();
+    assert_eq!(view.cursor_shape, Some(TerminalCursorShape::Block));
+    assert_eq!(view.cursor, Some((0, 0)));
+    app.handle_event(key(KC::Char('i'))).expect("to insert");
+    assert_eq!(app.view().cursor_shape, Some(TerminalCursorShape::Bar));
+    assert_eq!(app.view().cursor, Some((0, 0)));
+    app.handle_event(key(KC::Esc)).expect("to normal");
+    assert_eq!(app.view().cursor_shape, Some(TerminalCursorShape::Block));
+
+    // Palette open: shape and position both hidden.
+    app.handle_event(ctrl_key('p')).expect("open palette");
+    assert!(app.is_palette_open());
+    assert_eq!(app.view().cursor_shape, None);
+    assert_eq!(app.view().cursor, None);
+    app.handle_event(key(KC::Esc)).expect("close palette");
+    assert_eq!(app.view().cursor_shape, Some(TerminalCursorShape::Block));
+    assert_eq!(app.view().cursor, Some((0, 0)));
+
+    // Explorer-focused: hidden; back to document: restored.
+    let root = PathBuf::from("/root");
+    let tree = tide_explorer::ExplorerTree::build(root.clone(), [(root.join("a.txt"), false)]);
+    let mut app = make_named_app("hello").with_explorer(tree);
+    app.handle_event(ctrl_key('e')).expect("open explorer");
+    assert_eq!(app.view().cursor, Some((0, 0)));
+    app.focus_explorer();
+    assert_eq!(app.view().cursor_shape, None);
+    assert_eq!(app.view().cursor, None);
+    app.handle_event(key(KC::Esc)).expect("esc to document");
+    assert_eq!(app.view().cursor_shape, Some(TerminalCursorShape::Block));
+    assert_eq!(app.view().cursor, Some((0, 0)));
+}
+
+#[test]
+fn mouse_clicks_and_wheel_switch_pane_focus() {
+    let root = PathBuf::from("/root");
+    let tree = tide_explorer::ExplorerTree::build(
+        root.clone(),
+        [(root.join("a.txt"), false), (root.join("b.txt"), false)],
+    );
+    let mut app = make_app("hello").with_explorer(tree);
+    app.handle_event(ctrl_key('e')).expect("open explorer");
+    assert_eq!(app.focus(), PaneFocus::Document);
+
+    // Sidebar click focuses the explorer (and selects the row).
+    app.handle_event(mouse_down(0, 1)).expect("sidebar click");
+    assert_eq!(app.focus(), PaneFocus::Explorer);
+    assert_eq!(app.view().overlay.sidebar_selected, 1);
+
+    // Document click focuses the document and places the cursor.
+    let sidebar_w = u16::try_from(app.sidebar_width()).expect("width");
+    app.handle_event(mouse_down(sidebar_w, 0))
+        .expect("body click");
+    assert_eq!(app.focus(), PaneFocus::Document);
+    assert_eq!(app.cursor_byte(), 0);
+    assert_eq!(app.view().overlay.sidebar_selected, 1, "selection kept");
+
+    // Wheel over the sidebar focuses it and moves its selection.
+    app.handle_event(mouse(tide_terminal_api::MouseEventKind::ScrollUp, 0, 0))
+        .expect("wheel over sidebar");
+    assert_eq!(app.focus(), PaneFocus::Explorer);
+    assert_eq!(app.view().overlay.sidebar_selected, 0);
 }

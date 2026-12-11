@@ -4,10 +4,11 @@
 //! Input interpretation (which key does what) lives here as a pure mapping
 //! from [`tide_terminal_api`] events to editor actions, deliberately
 //! separate from buffer logic so configurable keybindings can be
-//! introduced later without restructuring. Editing is conventional and
-//! non-modal — typing inserts, arrows move, Ctrl+S saves, Ctrl+Q quits —
-//! except while the fuzzy palette is open (modal) and while the explorer
-//! captures navigation keys.
+//! introduced later without restructuring. Editing is modal:
+//! [`EditorMode::Normal`] (navigation/commands, printable keys never
+//! insert) and [`EditorMode::Insert`] (typing inserts), orthogonal to
+//! [`PaneFocus`] (document vs. explorer pane); the fuzzy palette is a
+//! further modal overlay. See the crate README for the keymap.
 //!
 //! Module map (each module holds one inherent-impl block of [`App`], so
 //! behaviour is unchanged from the former single-file layout):
@@ -38,5 +39,5 @@ mod workspace;
 mod tests;
 
 pub use app::App;
-pub use types::{Action, AppError};
+pub use types::{Action, AppError, EditorMode, PaneFocus};
 pub use view::AppView;
