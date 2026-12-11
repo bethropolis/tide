@@ -340,15 +340,19 @@ mod tests {
             .blocks
             .iter()
             .filter_map(|b| match &b.kind {
-                BlockKind::BlockQuote { level, kind } => Some((*level, *kind, b.text.as_str())),
+                BlockKind::BlockQuote { level, kind } => Some((
+                    (*level, *kind, b.text.as_str()),
+                    (b.quote_level, b.quote_kind),
+                )),
                 _ => None,
             })
             .collect();
+        // Quote fields mirror the BlockQuote kind exactly.
         assert_eq!(
             quotes,
             [
-                (1, QuoteKind::Plain, "shallow"),
-                (2, QuoteKind::Plain, "deep")
+                ((1, QuoteKind::Plain, "shallow"), (1, QuoteKind::Plain)),
+                ((2, QuoteKind::Plain, "deep"), (2, QuoteKind::Plain))
             ]
         );
     }
@@ -381,6 +385,11 @@ mod tests {
                 },
                 "{marker}: {:?}",
                 doc.blocks
+            );
+            assert_eq!(
+                (block.quote_level, block.quote_kind),
+                (1, want_kind),
+                "{marker}"
             );
             assert_eq!(block.text, "Heads up", "{marker}: {:?}", doc.blocks);
             assert!(
@@ -603,15 +612,22 @@ mod tests {
     }
 
     #[test]
-    fn heading_inside_blockquote_loses_quote_context() {
-        // Pinned current behaviour: the Heading tag handling does not
-        // consult blockquote ancestry, so a quoted heading is emitted
-        // as a plain Heading block (no BlockQuote block at any depth).
+    fn heading_inside_blockquote_carries_quote_context() {
+        // Intentionally flipped from the old pinned behaviour
+        // (`heading_inside_blockquote_loses_quote_context`): a quoted
+        // heading is still a Heading block (no BlockQuote block at
+        // any depth), but it now carries its blockquote ancestry in
+        // `quote_level`/`quote_kind`, stamped from the frame stack.
         let doc = parse("> # Quoted\n\n> > # Deep\n");
         assert_eq!(doc.blocks.len(), 2, "blocks: {:?}", doc.blocks);
-        for (heading, want_text) in doc.blocks.iter().zip(["Quoted", "Deep"]) {
+        for ((heading, want_text), want_level) in
+            doc.blocks.iter().zip(["Quoted", "Deep"]).zip([1u8, 2u8])
+        {
             assert_eq!(heading.kind, BlockKind::Heading { level: 1 });
             assert_eq!(heading.text, want_text);
+            assert_eq!(heading.quote_level, want_level, "blocks: {:?}", doc.blocks);
+            assert_eq!(heading.quote_kind, QuoteKind::Plain);
+            heading.validate().expect("quoted heading is coherent");
         }
         assert!(
             doc.blocks
@@ -620,6 +636,57 @@ mod tests {
             "no blockquote blocks: {:?}",
             doc.blocks
         );
+
+        // Unquoted headings keep the 0/`Plain` defaults.
+        let plain = parse("# Free\n");
+        assert_eq!(plain.blocks[0].quote_level, 0);
+        assert_eq!(plain.blocks[0].quote_kind, QuoteKind::Plain);
+    }
+
+    #[test]
+    fn quote_context_stamped_on_code_and_list_leaves() {
+        // Paragraphs in a quote keep `BlockKind::BlockQuote` and
+        // mirror it into the quote fields.
+        let doc = parse("> shallow\n\n> > deep\n");
+        let mirrors: Vec<(u8, QuoteKind)> = doc
+            .blocks
+            .iter()
+            .map(|b| (b.quote_level, b.quote_kind))
+            .collect();
+        assert_eq!(mirrors, [(1, QuoteKind::Plain), (2, QuoteKind::Plain)]);
+
+        // A fenced code block inside a quote is stamped.
+        let doc = parse("> ```rust\n> let x = 1;\n> ```\n");
+        let code = doc
+            .blocks
+            .iter()
+            .find(|b| matches!(b.kind, BlockKind::CodeBlock { .. }))
+            .unwrap_or_else(|| panic!("code block expected: {:?}", doc.blocks));
+        assert_eq!(code.quote_level, 1, "blocks: {:?}", doc.blocks);
+        assert_eq!(code.quote_kind, QuoteKind::Plain);
+        code.validate().expect("quoted code block is coherent");
+
+        // A list item inside a quote is stamped (its paragraph stays
+        // a separate blockquote block under the flat model).
+        let doc = parse("> - item\n");
+        let item = doc
+            .blocks
+            .iter()
+            .find(|b| matches!(b.kind, BlockKind::ListItem { .. }))
+            .unwrap_or_else(|| panic!("list item expected: {:?}", doc.blocks));
+        assert_eq!(item.quote_level, 1, "blocks: {:?}", doc.blocks);
+        assert_eq!(item.quote_kind, QuoteKind::Plain);
+        item.validate().expect("quoted list item is coherent");
+
+        // Inside a GFM alert, the innermost kind is stamped too.
+        let doc = parse("> [!WARNING]\n> # Careful\n");
+        let heading = doc
+            .blocks
+            .iter()
+            .find(|b| matches!(b.kind, BlockKind::Heading { .. }))
+            .unwrap_or_else(|| panic!("heading expected: {:?}", doc.blocks));
+        assert_eq!(heading.quote_level, 1, "blocks: {:?}", doc.blocks);
+        assert_eq!(heading.quote_kind, QuoteKind::Warning);
     }
 
     #[test]

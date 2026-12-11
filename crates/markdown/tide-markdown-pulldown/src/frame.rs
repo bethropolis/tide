@@ -25,8 +25,16 @@ pub(crate) struct Frame {
     /// Whether this frame is a blockquote ancestor (for `>` gutter).
     pub(crate) in_blockquote: bool,
     /// GFM alert kind for blockquote frames (`[!NOTE]` etc.);
-    /// `Plain` for every other frame.
+    /// `Plain` for every other frame. On leaf frames this instead
+    /// holds the *stamped* innermost enclosing quote kind (see
+    /// `quote_level`), copied from the ancestor blockquote frames at
+    /// leaf creation.
     pub(crate) quote_kind: QuoteKind,
+    /// Innermost enclosing-blockquote depth stamped onto a leaf frame at
+    /// creation (count of `in_blockquote` ancestors in the stack when
+    /// the leaf opened); `0` on structural frames and unquoted leaves.
+    /// [`Block::quote_level`](tide_document::Block::quote_level) at emit.
+    pub(crate) quote_level: u8,
     pub(crate) text: String,
     pub(crate) grapheme_sources: Vec<SourceRange>,
     pub(crate) inlines: Vec<InlineSpan>,
@@ -49,6 +57,7 @@ impl Frame {
             start,
             in_blockquote: false,
             quote_kind: QuoteKind::Plain,
+            quote_level: 0,
             text: String::new(),
             grapheme_sources: Vec::new(),
             inlines: Vec::new(),

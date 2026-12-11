@@ -2,13 +2,13 @@
 //! wrapping with continuation indents, and pre-splitting over-wide
 //! words. Table padding is applied by [`crate::tables`].
 
-use tide_document::{Block, BlockKind};
+use tide_document::{Block, BlockKind, QuoteKind};
 use tide_render_model::Line;
 use tide_types::{ByteOffset, SourceRange};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::LayoutOptions;
-use crate::inline_style::{grapheme_destination, grapheme_render_style, task_marker_style};
+use crate::inline_style::{grapheme_destination, grapheme_render_styles, task_marker_style};
 use crate::spans::{StyledGrapheme, grapheme_width, point_span, spans_from_styled, style_name};
 use crate::tables::{TablePad, pad_table_lines};
 
@@ -18,17 +18,102 @@ struct Word {
     text: String,
     width: usize,
     sources: Vec<SourceRange>,
-    /// Render style per grapheme, parallel to `sources`.
-    styles: Vec<String>,
+    /// Composed style stack per grapheme, parallel to `sources`.
+    styles: Vec<Vec<String>>,
     /// Link/image destination per grapheme, parallel to `sources`.
     destinations: Vec<Option<String>>,
-    /// Style of the single joining space emitted before this word (the
-    /// style of the source whitespace grapheme preceding it), if any.
-    leading_space_style: Option<String>,
+    /// Style stack of the single joining space emitted before this
+    /// word (the stack of the source whitespace grapheme preceding
+    /// it), if any.
+    leading_space_styles: Option<Vec<String>>,
+    /// Source range of that whitespace grapheme, kept for the joining
+    /// space (falling back to a point at this word's first source).
+    leading_space_source: Option<SourceRange>,
     /// Destination of that joining space, if the preceding source
     /// whitespace grapheme carried one (e.g. a space inside link
     /// text).
     leading_space_destination: Option<String>,
+}
+
+/// One grapheme entering word tokenization, after style resolution
+/// and the task-marker glyph collapse.
+struct InputGrapheme {
+    text: String,
+    source: Option<SourceRange>,
+    styles: Vec<String>,
+    destination: Option<String>,
+}
+
+/// Blockquote ancestry driving prefix bars: blockquote-paragraph
+/// kinds carry it in the kind; every other block uses the stamped
+/// `quote_level`/`quote_kind` fields.
+fn effective_quote_context(block: &Block) -> (u8, QuoteKind) {
+    match &block.kind {
+        BlockKind::BlockQuote { level, kind } => (*level, *kind),
+        _ => (block.quote_level, block.quote_kind),
+    }
+}
+
+/// Alert label text for a quote kind (`Plain` has none).
+fn alert_label(kind: QuoteKind) -> &'static str {
+    match kind {
+        QuoteKind::Plain => "",
+        QuoteKind::Note => "NOTE",
+        QuoteKind::Tip => "TIP",
+        QuoteKind::Important => "IMPORTANT",
+        QuoteKind::Warning => "WARNING",
+        QuoteKind::Caution => "CAUTION",
+    }
+}
+
+/// Alert label style name for a quote kind.
+fn alert_style(kind: QuoteKind) -> &'static str {
+    match kind {
+        QuoteKind::Plain => "quote_bar",
+        QuoteKind::Note => "alert_note",
+        QuoteKind::Tip => "alert_tip",
+        QuoteKind::Important => "alert_important",
+        QuoteKind::Warning => "alert_warning",
+        QuoteKind::Caution => "alert_caution",
+    }
+}
+
+/// List nesting depth for bullet selection: the block's recorded
+/// `list_depth`, falling back to the prefix indentation for
+/// hand-built items without one.
+fn effective_list_depth(block: &Block, raw_prefix: &str) -> u8 {
+    if block.list_depth >= 1 {
+        return block.list_depth;
+    }
+    let indent = raw_prefix.len() - raw_prefix.trim_start_matches(' ').len();
+    u8::try_from(indent / 2 + 1).unwrap_or(u8::MAX)
+}
+
+/// Rendered list prefix: unordered `-` markers become depth bullets
+/// (`•`/`–`/`·`, keeping the indent and anything after the marker);
+/// ordered numeric prefixes pass through unchanged.
+fn rendered_list_prefix(raw_prefix: &str, depth: u8) -> String {
+    let indent_len = raw_prefix.len() - raw_prefix.trim_start_matches(' ').len();
+    let (indent, rest) = raw_prefix.split_at(indent_len);
+    match rest.strip_prefix('-') {
+        Some(after) => {
+            let bullet = match depth {
+                0 | 1 => "•",
+                2 => "–",
+                _ => "·",
+            };
+            format!("{indent}{bullet}{after}")
+        }
+        None => raw_prefix.to_owned(),
+    }
+}
+
+/// Display width of a prefix segment list.
+fn segments_width(segments: &[(String, String)]) -> usize {
+    segments
+        .iter()
+        .map(|(text, _)| text.graphemes(true).map(grapheme_width).sum::<usize>())
+        .sum()
 }
 
 pub(crate) fn rendered_lines(
@@ -37,109 +122,164 @@ pub(crate) fn rendered_lines(
     table_column_width: Option<usize>,
 ) -> Vec<Line> {
     let width = opts.width.max(1);
-    let (prefix, style) = match &block.kind {
-        BlockKind::Heading { level } => (
-            "#".repeat((*level).clamp(1, 6) as usize) + " ",
-            style_name(&block.kind),
-        ),
-        BlockKind::BlockQuote { .. } => ("> ".to_owned(), style_name(&block.kind)),
-        BlockKind::ListItem { prefix } => (prefix.clone(), "list_marker".to_owned()),
-        kind => (String::new(), style_name(kind)),
-    };
-    // Header table cells render with "table_header" (revealed source
-    // lines keep the plain "table" style via `style_name`).
-    let header_style;
-    let body_style = if block.table_cell.is_some_and(|info| info.header) {
-        header_style = "table_header".to_owned();
-        &header_style
-    } else if matches!(block.kind, BlockKind::ListItem { .. }) {
-        "text"
+    // Base body style: headings keep headingN even inside a quote,
+    // blockquote paragraphs stay "blockquote", list bodies are plain
+    // text, table cells are "table" (header graphemes append
+    // "table_header" in `grapheme_render_styles`).
+    let body_style_owned = style_name(&block.kind);
+    let body_style = body_style_owned.as_str();
+    // Fallback style for synthetic spans (empty lines, table padding)
+    // where the old single-style code used the header style itself.
+    let fallback_style: &str = if block.table_cell.is_some_and(|info| info.header) {
+        "table_header"
     } else {
-        &style
+        body_style
     };
     let task_style = task_marker_style(block);
     let table_pad = table_column_width.map(|width| TablePad {
         width,
         align: block.table_cell.map(|info| info.align).unwrap_or_default(),
     });
-    let prefix_width: usize = prefix.graphemes(true).map(grapheme_width).sum();
-    // Continuation-line indent: derived from `list_depth` (two cells per
-    // nesting level beyond the first, plus the marker width) rather than
-    // by measuring the prefix string's indentation. For pulldown-built
-    // prefixes (`"  ".repeat(depth-1)` + marker) this is exactly the
-    // old `prefix_width`, so existing outputs are unchanged; blocks
-    // without a recorded depth (headings, hand-built items) keep the
-    // measured prefix width.
-    let continuation_width =
-        if matches!(block.kind, BlockKind::ListItem { .. }) && block.list_depth >= 1 {
-            let marker_width: usize = prefix
-                .trim_start_matches(' ')
-                .graphemes(true)
-                .map(grapheme_width)
-                .sum();
+
+    // Prefix segments (text, style) for the first line and for
+    // continuation lines. Quote bars lead whenever the block is
+    // quoted (blockquote paragraphs and any stamped block); alerts
+    // add their label to the first line only. List markers follow
+    // the bars. Headings have no marker prefix.
+    let (quote_level, quote_kind) = effective_quote_context(block);
+    let bars = "│ ".repeat(usize::from(quote_level));
+    let bars_width = bars.graphemes(true).map(grapheme_width).sum::<usize>();
+    let mut first_segments: Vec<(String, String)> = Vec::new();
+    let mut cont_segments: Vec<(String, String)> = Vec::new();
+    let mut continuation_width = 0usize;
+    if quote_level > 0 {
+        first_segments.push((bars.clone(), "quote_bar".to_owned()));
+        if quote_kind != QuoteKind::Plain {
+            first_segments.push((
+                alert_label(quote_kind).to_owned(),
+                alert_style(quote_kind).to_owned(),
+            ));
+            first_segments.push((" ".to_owned(), "quote_bar".to_owned()));
+        }
+        cont_segments.push((bars.clone(), "quote_bar".to_owned()));
+        continuation_width = bars_width;
+    }
+    if let BlockKind::ListItem { prefix: raw_prefix } = &block.kind {
+        let depth = effective_list_depth(block, raw_prefix);
+        let rendered_prefix = rendered_list_prefix(raw_prefix, depth);
+        let marker_width: usize = rendered_prefix
+            .trim_start_matches(' ')
+            .graphemes(true)
+            .map(grapheme_width)
+            .sum();
+        first_segments.push((rendered_prefix.clone(), "list_marker".to_owned()));
+        // Continuation-line indent: derived from `list_depth` (two
+        // cells per nesting level beyond the first, plus the marker
+        // width) rather than by measuring the prefix string's
+        // indentation. For pulldown-built prefixes this is exactly
+        // the old prefix-measured indent; blocks without a recorded
+        // depth keep the measured prefix width.
+        let list_continuation = if block.list_depth >= 1 {
             2 * usize::from(block.list_depth - 1) + marker_width
         } else {
-            prefix_width
+            rendered_prefix.graphemes(true).map(grapheme_width).sum()
         };
+        if list_continuation > 0 {
+            cont_segments.push((" ".repeat(list_continuation), "list_marker".to_owned()));
+        }
+        continuation_width += list_continuation;
+    }
+    let prefix_width = segments_width(&first_segments);
 
-    // Tokenize into words with their per-grapheme sources and styles.
+    // Tokenize into words with their per-grapheme sources, styles,
+    // and destinations. Styles and destinations are resolved per
+    // original grapheme first; a task item's `[x]`/`[ ]` marker then
+    // collapses to the single `☑`/`☐` grapheme (source of `[`),
+    // dropping the middle graphemes while the following space keeps
+    // its source — all before wrapping, so wrapping and hit-testing
+    // see exactly the rendered grapheme vector.
+    let mut input: Vec<InputGrapheme> = block
+        .text
+        .graphemes(true)
+        .enumerate()
+        .map(|(i, grapheme)| {
+            let source = block.grapheme_sources.get(i).copied();
+            InputGrapheme {
+                text: grapheme.to_owned(),
+                styles: grapheme_render_styles(block, i, grapheme, source, body_style, task_style),
+                destination: grapheme_destination(block, source),
+                source,
+            }
+        })
+        .collect();
+    if task_style.is_some() && input.len() >= 3 {
+        let glyph = match block.task {
+            Some(tide_document::TaskState::Checked) => "☑",
+            Some(tide_document::TaskState::Unchecked) => "☐",
+            None => unreachable!("task style implies a task state"),
+        };
+        input[0].text = glyph.to_owned();
+        input.drain(1..3);
+    }
+
     // Whitespace graphemes are dropped (words are rejoined with single
-    // spaces exactly as before), but the style of the first whitespace
-    // grapheme after a word is kept as the joining space's style so a
-    // styled run crossing a space (link text, the `[ ]` task marker)
-    // stays styled across the rejoined space.
+    // spaces), but the first whitespace grapheme after a word keeps
+    // its styles/source/destination as the joining space's, so a
+    // styled run crossing a space (link text, the task marker) stays
+    // styled across the rejoined space.
     let mut words: Vec<Word> = Vec::new();
     let mut current = Word::default();
-    let mut pending_sep_style: Option<String> = None;
+    let mut pending_sep_styles: Option<Vec<String>> = None;
+    let mut pending_sep_source: Option<SourceRange> = None;
     let mut pending_sep_destination: Option<Option<String>> = None;
-    let mut current_leading: Option<String> = None;
+    let mut current_leading_styles: Option<Vec<String>> = None;
+    let mut current_leading_source: Option<SourceRange> = None;
     let mut current_leading_destination: Option<String> = None;
-    for (i, grapheme) in block.text.graphemes(true).enumerate() {
-        let source = block.grapheme_sources.get(i).copied();
-        let grapheme_style =
-            grapheme_render_style(block, i, grapheme, source, body_style, task_style);
-        let grapheme_destination = grapheme_destination(block, source);
-        if grapheme == " "
-            || grapheme == "\n"
-            || grapheme == "\r\n"
-            || grapheme == "\r"
-            || grapheme == "\t"
-        {
+    for entry in input {
+        if matches!(entry.text.as_str(), " " | "\n" | "\r\n" | "\r" | "\t") {
             if !current.text.is_empty() {
-                current.leading_space_style = current_leading.take();
+                current.leading_space_styles = current_leading_styles.take();
+                current.leading_space_source = current_leading_source.take();
                 current.leading_space_destination = current_leading_destination.take();
                 words.push(std::mem::take(&mut current));
-                pending_sep_style = Some(grapheme_style);
-                pending_sep_destination = Some(grapheme_destination);
+                pending_sep_styles = Some(entry.styles);
+                pending_sep_source = entry.source;
+                pending_sep_destination = Some(entry.destination);
             }
             continue;
         }
         if current.text.is_empty() {
-            current_leading = pending_sep_style.take();
+            current_leading_styles = pending_sep_styles.take();
+            current_leading_source = pending_sep_source.take();
             current_leading_destination = pending_sep_destination.take().flatten();
         }
-        current.width += grapheme_width(grapheme);
-        current.text.push_str(grapheme);
-        current.styles.push(grapheme_style);
-        current.destinations.push(grapheme_destination);
-        if let Some(source) = source {
+        current.width += grapheme_width(&entry.text);
+        current.text.push_str(&entry.text);
+        current.styles.push(entry.styles);
+        current.destinations.push(entry.destination);
+        if let Some(source) = entry.source {
             current.sources.push(source);
         }
     }
     if !current.text.is_empty() {
-        current.leading_space_style = current_leading.take();
+        current.leading_space_styles = current_leading_styles.take();
+        current.leading_space_source = current_leading_source.take();
         current.leading_space_destination = current_leading_destination.take();
         words.push(current);
     }
 
     if words.is_empty() {
-        let lines = vec![Line::with_spans(vec![point_span(
-            &prefix,
-            &style,
-            block.source.start,
-        )])];
+        let mut spans: Vec<_> = first_segments
+            .iter()
+            .filter(|(text, _)| !text.is_empty())
+            .map(|(text, style)| point_span(text, style, block.source.start))
+            .collect();
+        if spans.is_empty() {
+            spans.push(point_span("", fallback_style, block.source.start));
+        }
+        let lines = vec![Line::with_spans(spans)];
         return match table_pad {
-            Some(pad) => pad_table_lines(lines, block, pad, body_style, width),
+            Some(pad) => pad_table_lines(lines, block, pad, fallback_style, width),
             None => lines,
         };
     }
@@ -153,49 +293,44 @@ pub(crate) fn rendered_lines(
                  line_words: &[&Word],
                  first: bool,
                  block_start: ByteOffset,
-                 prefix: &str,
-                 style: &str,
-                 body_style: &str,
-                 continuation_width: usize,
+                 first_segments: &[(String, String)],
+                 cont_segments: &[(String, String)],
+                 fallback_style: &str,
                  tab_width: usize| {
         let mut spans = Vec::new();
-        if first {
-            if !prefix.is_empty() {
-                spans.push(point_span(prefix, style, block_start));
+        let segments = if first { first_segments } else { cont_segments };
+        for (text, style) in segments {
+            if !text.is_empty() {
+                spans.push(point_span(text, style, block_start));
             }
-        } else if continuation_width > 0 {
-            spans.push(point_span(
-                &" ".repeat(continuation_width),
-                style,
-                block_start,
-            ));
         }
-        // Group consecutive graphemes of equal style; for unstyled body
-        // text this reproduces the previous single body span exactly
-        // (same text, same per-grapheme sources, same synthetic joining
-        // spaces pointing at the following word's first source).
+        // Group consecutive graphemes of equal style stack (and
+        // destination); for unstyled body text this reproduces the
+        // previous single body span exactly (same text, same
+        // per-grapheme sources, same synthetic joining spaces — now
+        // carrying the whitespace grapheme's own source when known).
         let mut styled: Vec<StyledGrapheme> = Vec::new();
         for (i, word) in line_words.iter().enumerate() {
             if i > 0 {
                 let at = word.sources.first().map_or(block_start, |s| s.start);
                 styled.push(StyledGrapheme {
                     text: " ".to_owned(),
-                    style: word
-                        .leading_space_style
+                    styles: word
+                        .leading_space_styles
                         .clone()
-                        .unwrap_or_else(|| body_style.to_owned()),
-                    source: SourceRange::point(at),
+                        .unwrap_or_else(|| vec![fallback_style.to_owned()]),
+                    source: word.leading_space_source.unwrap_or(SourceRange::point(at)),
                     destination: word.leading_space_destination.clone(),
                 });
             }
             for (gi, grapheme) in word.text.graphemes(true).enumerate() {
                 styled.push(StyledGrapheme {
                     text: grapheme.to_owned(),
-                    style: word
+                    styles: word
                         .styles
                         .get(gi)
                         .cloned()
-                        .unwrap_or_else(|| body_style.to_owned()),
+                        .unwrap_or_else(|| vec![fallback_style.to_owned()]),
                     source: word
                         .sources
                         .get(gi)
@@ -205,7 +340,7 @@ pub(crate) fn rendered_lines(
                 });
             }
         }
-        spans.extend(spans_from_styled(styled, tab_width, body_style));
+        spans.extend(spans_from_styled(styled, tab_width, fallback_style));
         lines.push(Line::with_spans(spans));
     };
 
@@ -221,17 +356,19 @@ pub(crate) fn rendered_lines(
             continue;
         }
         let graphemes: Vec<&str> = word.text.graphemes(true).collect();
-        // Only the first chunk carries the word's joining-space style
-        // and destination.
+        // Only the first chunk carries the word's joining-space
+        // styles, source, and destination.
         let mut chunk = Word {
-            leading_space_style: word.leading_space_style.clone(),
+            leading_space_styles: word.leading_space_styles.clone(),
+            leading_space_source: word.leading_space_source,
             leading_space_destination: word.leading_space_destination.clone(),
             ..Default::default()
         };
         for (i, grapheme) in graphemes.iter().enumerate() {
             let gw = grapheme_width(grapheme);
             if chunk.width + gw > avail_full && !chunk.text.is_empty() {
-                chunk.leading_space_style = None;
+                chunk.leading_space_styles = None;
+                chunk.leading_space_source = None;
                 chunk.leading_space_destination = None;
                 chunks.push(std::mem::take(&mut chunk));
             }
@@ -264,10 +401,9 @@ pub(crate) fn rendered_lines(
                 &line_words,
                 first_line,
                 block.source.start,
-                &prefix,
-                &style,
-                body_style,
-                continuation_width,
+                &first_segments,
+                &cont_segments,
+                fallback_style,
                 opts.tab_width,
             );
             first_line = false;
@@ -282,14 +418,13 @@ pub(crate) fn rendered_lines(
         &line_words,
         first_line,
         block.source.start,
-        &prefix,
-        &style,
-        body_style,
-        continuation_width,
+        &first_segments,
+        &cont_segments,
+        fallback_style,
         opts.tab_width,
     );
     match table_pad {
-        Some(pad) => pad_table_lines(lines, block, pad, body_style, width),
+        Some(pad) => pad_table_lines(lines, block, pad, fallback_style, width),
         None => lines,
     }
 }

@@ -65,9 +65,20 @@ fn strip_alert_marker(text: &mut String, grapheme_sources: &mut Vec<SourceRange>
 /// directly (after the alert-marker strip above).
 pub(crate) fn block_from_frame(frame: Frame, end_byte: ByteOffset) -> Option<Block> {
     let kind = frame.leaf_kind?;
-    let quote_kind = match &kind {
-        BlockKind::BlockQuote { kind, .. } => *kind,
-        _ => QuoteKind::Plain,
+    // Quote context for the emitted block: blockquote-paragraph kinds
+    // carry (and mirror) their own level/kind; every other leaf uses
+    // the ancestry stamped onto its frame at creation.
+    let (quote_level, quote_kind) = match &kind {
+        BlockKind::BlockQuote { level, kind } => (*level, *kind),
+        _ => (frame.quote_level, frame.quote_kind),
+    };
+    // The defensive `[!KIND]` text strip applies only to
+    // blockquote-paragraph leaves, never to e.g. a heading that
+    // merely sits inside an alert quote.
+    let strip_kind = if matches!(kind, BlockKind::BlockQuote { .. }) {
+        quote_kind
+    } else {
+        QuoteKind::Plain
     };
     let mut block = Block::new(
         kind,
@@ -78,7 +89,7 @@ pub(crate) fn block_from_frame(frame: Frame, end_byte: ByteOffset) -> Option<Blo
     );
     let mut text = frame.text;
     let mut grapheme_sources = frame.grapheme_sources;
-    strip_alert_marker(&mut text, &mut grapheme_sources, quote_kind);
+    strip_alert_marker(&mut text, &mut grapheme_sources, strip_kind);
     block.text = text;
     block.grapheme_sources = grapheme_sources;
     block.inlines = frame.inlines;
@@ -86,6 +97,7 @@ pub(crate) fn block_from_frame(frame: Frame, end_byte: ByteOffset) -> Option<Blo
     let _ = block.set_task(frame.task);
     let _ = block.set_table_cell(frame.table_cell);
     let _ = block.set_footnote_label(frame.footnote_label);
+    let _ = block.set_quote_context(quote_level, quote_kind);
     Some(block)
 }
 
@@ -93,14 +105,20 @@ pub(crate) fn block_from_frame(frame: Frame, end_byte: ByteOffset) -> Option<Blo
 ///
 /// pulldown ranges are plain `Range<usize>`; that is the genuine
 /// provider boundary where raw offsets become [`ByteOffset`]s.
-pub(crate) fn thematic_break(range: &Range<usize>) -> Block {
-    Block::new(
+pub(crate) fn thematic_break(
+    range: &Range<usize>,
+    quote_level: u8,
+    quote_kind: QuoteKind,
+) -> Block {
+    let mut block = Block::new(
         BlockKind::ThematicBreak,
         SourceRange {
             start: ByteOffset(range.start),
             end: ByteOffset(range.end),
         },
-    )
+    );
+    let _ = block.set_quote_context(quote_level, quote_kind);
+    block
 }
 
 /// Container blocks (list items, footnote definitions) end *after*

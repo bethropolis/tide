@@ -4,13 +4,16 @@
 //! a hand-built document whose range starts/ends mid-character cannot
 //! panic the slicing below (previously `&source[start..end]` would).
 
-use tide_document::Block;
+use tide_document::{Block, BlockKind};
 use tide_render_model::Line;
 use tide_syntax_api::HighlightedSpan;
 use tide_types::{ByteOffset, SourceRange};
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::spans::{StyledGrapheme, expand_tabs, make_span, spans_from_styled, syntax_style_at};
+use crate::spans::{
+    StyledGrapheme, expand_tabs, grapheme_width, make_span, point_span, spans_from_styled,
+    syntax_style_at,
+};
 
 /// Byte offset floored to a char boundary.
 fn floor_boundary(source: &str, mut offset: usize) -> usize {
@@ -112,12 +115,11 @@ pub(crate) fn revealed_code_lines(
                 .ok()
                 .and_then(|idx| syntax_style_at(syntax, source_to_text[idx].1))
                 .unwrap_or("source");
-            entries.push(StyledGrapheme {
-                text: grapheme.to_owned(),
-                style: style.to_owned(),
-                source: source_range,
-                destination: None,
-            });
+            entries.push(StyledGrapheme::single(
+                grapheme.to_owned(),
+                style.to_owned(),
+                source_range,
+            ));
             cursor = end;
         }
         lines.push(Line::with_spans(spans_from_styled(
@@ -159,22 +161,181 @@ pub(crate) fn code_lines(
             Some(spans) => syntax_style_at(spans, offset).unwrap_or(fallback),
             None => "code",
         };
-        current.push(StyledGrapheme {
-            text: grapheme.to_owned(),
-            style: style.to_owned(),
-            source: block
+        current.push(StyledGrapheme::single(
+            grapheme.to_owned(),
+            style.to_owned(),
+            block
                 .grapheme_sources
                 .get(i)
                 .copied()
                 .unwrap_or(SourceRange::point(ByteOffset::ZERO)),
-            destination: None,
-        });
+        ));
     }
     if !current.is_empty() || lines.is_empty() {
         lines.push(Line::with_spans(spans_from_styled(
             current, tab_width, fallback,
         )));
     }
+    lines
+}
+
+/// Display width of code graphemes after tab expansion (a tab
+/// occupies `tab_width` cells in the rendered line, not zero).
+fn code_display_width(entries: &[StyledGrapheme], tab_width: usize) -> usize {
+    entries
+        .iter()
+        .map(|entry| {
+            if entry.text == "\t" {
+                tab_width.max(1)
+            } else {
+                grapheme_width(&entry.text)
+            }
+        })
+        .sum()
+}
+
+/// Lays out literal code contents as a bordered card totalling
+/// `width` cells (the caller degrades widths below 8 to plain
+/// [`code_lines`]): a top border (with an optional `" {lang} "`
+/// `code_lang` label segment), one body line per source line
+/// (`"│ "` `code_border` prefix, code graphemes styled
+/// `["code_bg", syntax_style]`, space padding to the card's inner
+/// width in `"code_bg"` pointing at that source line's end), and a
+/// bottom border. There is deliberately no right-hand bar: it would
+/// force truncation of long code lines, so the card is a left-bar
+/// card and over-wide code simply extends past the border width.
+///
+/// Border and prefix graphemes carry zero-length point sources at
+/// the block's start; padding points at its line's end. Code
+/// graphemes keep their exact sources (tabs expand as in
+/// [`code_lines`]).
+pub(crate) fn code_card_lines(
+    block: &Block,
+    tab_width: usize,
+    syntax: Option<&[HighlightedSpan]>,
+    width: usize,
+) -> Vec<Line> {
+    let width = width.max(1);
+    let fallback = if syntax.is_some() { "plain" } else { "code" };
+
+    // Split `block.text` into body lines, tracking each line's end
+    // (the end of its last content grapheme) for padding points.
+    struct BodyLine {
+        entries: Vec<StyledGrapheme>,
+        end: ByteOffset,
+        display_width: usize,
+    }
+    let mut body: Vec<BodyLine> = Vec::new();
+    let mut current: Vec<StyledGrapheme> = Vec::new();
+    let mut current_end: Option<ByteOffset> = None;
+    let mut byte_offset = ByteOffset::ZERO;
+    for (i, grapheme) in block.text.graphemes(true).enumerate() {
+        let offset = byte_offset;
+        byte_offset = byte_offset.saturating_add(grapheme.len());
+        if grapheme == "\n" || grapheme == "\r\n" || grapheme == "\r" {
+            let end = current_end.unwrap_or_else(|| {
+                block
+                    .grapheme_sources
+                    .get(i)
+                    .map_or(block.source.end, |range| range.start)
+            });
+            let display_width = code_display_width(&current, tab_width);
+            body.push(BodyLine {
+                entries: std::mem::take(&mut current),
+                end,
+                display_width,
+            });
+            current_end = None;
+            continue;
+        }
+        let style = match syntax {
+            Some(spans) => syntax_style_at(spans, offset).unwrap_or(fallback),
+            None => "code",
+        };
+        let source = block
+            .grapheme_sources
+            .get(i)
+            .copied()
+            .unwrap_or(SourceRange::point(ByteOffset::ZERO));
+        current_end = Some(source.end);
+        current.push(StyledGrapheme {
+            text: grapheme.to_owned(),
+            styles: vec!["code_bg".to_owned(), style.to_owned()],
+            source,
+            destination: None,
+        });
+    }
+    if !current.is_empty() || body.is_empty() {
+        let display_width = code_display_width(&current, tab_width);
+        body.push(BodyLine {
+            entries: current,
+            end: current_end.unwrap_or(block.source.end),
+            display_width,
+        });
+    }
+
+    let inner = width.saturating_sub(2);
+    let language = match &block.kind {
+        BlockKind::CodeBlock { language, .. } => language.clone(),
+        _ => None,
+    };
+    let mut lines: Vec<Line> = Vec::new();
+
+    // Top border: corner, optional language label, fill, corner.
+    // A label too wide for the card is truncated grapheme-wise to
+    // the inner width so the border always totals `width` cells.
+    let mut top_spans: Vec<tide_render_model::Span> = Vec::new();
+    match language.filter(|lang| !lang.is_empty()) {
+        Some(lang) => {
+            let label = format!(" {lang} ");
+            let mut truncated = String::new();
+            let mut label_width = 0usize;
+            for grapheme in label.graphemes(true) {
+                let gw = grapheme_width(grapheme);
+                if label_width + gw > inner {
+                    break;
+                }
+                label_width += gw;
+                truncated.push_str(grapheme);
+            }
+            let fill = inner.saturating_sub(label_width);
+            top_spans.push(point_span("┌", "code_border", block.source.start));
+            if !truncated.is_empty() {
+                top_spans.push(point_span(&truncated, "code_lang", block.source.start));
+            }
+            top_spans.push(point_span(
+                &format!("{}┐", "─".repeat(fill)),
+                "code_border",
+                block.source.start,
+            ));
+        }
+        None => top_spans.push(point_span(
+            &format!("┌{}┐", "─".repeat(inner)),
+            "code_border",
+            block.source.start,
+        )),
+    }
+    lines.push(Line::with_spans(top_spans));
+
+    // Body lines: left bar, code, padding to the inner width.
+    for line in body {
+        let mut spans = vec![point_span("│ ", "code_border", block.source.start)];
+        if !line.entries.is_empty() {
+            spans.extend(spans_from_styled(line.entries, tab_width, fallback));
+        }
+        let padding = inner.saturating_sub(line.display_width);
+        if padding > 0 {
+            spans.push(point_span(&" ".repeat(padding), "code_bg", line.end));
+        }
+        lines.push(Line::with_spans(spans));
+    }
+
+    // Bottom border.
+    lines.push(Line::with_spans(vec![point_span(
+        &format!("└{}┘", "─".repeat(inner)),
+        "code_border",
+        block.source.start,
+    )]));
     lines
 }
 

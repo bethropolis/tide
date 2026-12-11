@@ -58,7 +58,7 @@ impl SourceFingerprint {
 /// Digest over every [`Document`] field layout and query helpers read:
 /// block kind/fields, source ranges, text, grapheme sources, inline spans
 /// (kind, source, text, destination, title, label), and the list/task/
-/// table/footnote metadata. Kinds are hashed field-wise rather than via
+/// table/footnote/quote metadata. Kinds are hashed field-wise rather than via
 /// `Debug` formatting so restyles (e.g. a changed link destination) miss.
 #[must_use]
 pub fn document_fingerprint(document: &Document) -> u64 {
@@ -97,6 +97,11 @@ pub fn document_fingerprint(document: &Document) -> u64 {
         block.task.hash(&mut hasher);
         block.table_cell.hash(&mut hasher);
         block.footnote_label.hash(&mut hasher);
+        // Quote ancestry drives layout prefixes (bars/alerts) even on
+        // kinds whose `BlockKind` carries no quote fields, so a
+        // same-text block moving in/out of a quote must miss.
+        block.quote_level.hash(&mut hasher);
+        (block.quote_kind as u8).hash(&mut hasher);
         block.inlines.len().hash(&mut hasher);
         for span in &block.inlines {
             (span.kind as u8).hash(&mut hasher);
@@ -166,6 +171,15 @@ mod tests {
         assert_ne!(
             document_fingerprint(&make(Some("x"))),
             document_fingerprint(&make(None))
+        );
+
+        // Quote ancestry is layout-visible (bars/alert prefixes), so
+        // stamping it must change the fingerprint.
+        let mut quoted = make(Some("x"));
+        assert!(quoted.blocks[0].set_quote_context(1, tide_document::QuoteKind::Note));
+        assert_ne!(
+            document_fingerprint(&quoted),
+            document_fingerprint(&make(Some("x")))
         );
     }
 }

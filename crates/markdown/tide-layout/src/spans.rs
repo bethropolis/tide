@@ -23,15 +23,30 @@ pub(crate) fn style_name(kind: &BlockKind) -> String {
     }
 }
 
-/// One grapheme with its resolved style and original source range.
+/// One grapheme with its resolved styles and original source range.
+///
+/// `styles` is the full composed style stack, weakest to strongest;
+/// the span-level invariant is `Span::style == styles.last()`.
 pub(crate) struct StyledGrapheme {
     pub(crate) text: String,
-    pub(crate) style: String,
+    pub(crate) styles: Vec<String>,
     pub(crate) source: SourceRange,
     /// Link/image destination for this grapheme, if any. Runs break
-    /// at destination changes even within one style (see
+    /// at destination changes even within one style stack (see
     /// [`spans_from_styled`]).
     pub(crate) destination: Option<String>,
+}
+
+impl StyledGrapheme {
+    /// A grapheme carrying the single `style`.
+    pub(crate) fn single(text: String, style: impl Into<String>, source: SourceRange) -> Self {
+        Self {
+            text,
+            styles: vec![style.into()],
+            source,
+            destination: None,
+        }
+    }
 }
 
 /// Style of the highlighted span covering byte offset `offset` in
@@ -46,12 +61,12 @@ pub(crate) fn syntax_style_at(spans: &[HighlightedSpan], offset: ByteOffset) -> 
 }
 
 /// Groups styled graphemes into spans of consecutive equal style
-/// and equal destination, expanding tabs to `tab_width` spaces
-/// (each expansion keeps the tab's style, destination, and source).
-/// An empty line yields a single empty span in `empty_style`,
-/// matching the previous single-span behaviour. Each span's
-/// `styles` holds the single style for now (Phase 2 composition
-/// fills it fully) and `style` is that entry.
+/// *stack* and equal destination (runs break on either change),
+/// expanding tabs to `tab_width` spaces (each expansion keeps the
+/// tab's styles, destination, and source). An empty line yields a
+/// single empty span in `empty_style`, matching the previous
+/// single-span behaviour. Each span's `style` is the last (strongest)
+/// entry of its `styles` stack.
 pub(crate) fn spans_from_styled(
     graphemes: Vec<StyledGrapheme>,
     tab_width: usize,
@@ -60,18 +75,19 @@ pub(crate) fn spans_from_styled(
     let mut spans: Vec<Span> = Vec::new();
     let push_grapheme = |spans: &mut Vec<Span>,
                          text: &str,
-                         style: &str,
+                         styles: &[String],
                          destination: &Option<String>,
                          source: SourceRange| {
         match spans.last_mut() {
             Some(last)
-                if last.style == style && last.destination.as_ref() == destination.as_ref() =>
+                if last.styles == styles && last.destination.as_ref() == destination.as_ref() =>
             {
                 last.text.push_str(text);
                 last.grapheme_sources.push(source);
             }
             _ => {
-                let mut span = Span::new(text.to_owned(), style.to_owned(), vec![source]);
+                let mut span =
+                    make_span_with_styles(text.to_owned(), styles.to_vec(), vec![source]);
                 span.destination = destination.clone();
                 spans.push(span);
             }
@@ -83,7 +99,7 @@ pub(crate) fn spans_from_styled(
                 push_grapheme(
                     &mut spans,
                     " ",
-                    &entry.style,
+                    &entry.styles,
                     &entry.destination,
                     entry.source,
                 );
@@ -92,7 +108,7 @@ pub(crate) fn spans_from_styled(
             push_grapheme(
                 &mut spans,
                 &entry.text,
-                &entry.style,
+                &entry.styles,
                 &entry.destination,
                 entry.source,
             );
@@ -135,6 +151,30 @@ pub(crate) fn expand_tabs(
 
 pub(crate) fn make_span(text: String, style: &str, grapheme_sources: Vec<SourceRange>) -> Span {
     Span::new(text, style.to_owned(), grapheme_sources)
+}
+
+/// Builds a span from a full style stack, keeping the Phase 0
+/// invariant `style == styles.last()`. An empty stack defensively
+/// collapses to the plain `"text"` style (callers always pass a
+/// non-empty stack headed by the block body style).
+pub(crate) fn make_span_with_styles(
+    text: String,
+    styles: Vec<String>,
+    grapheme_sources: Vec<SourceRange>,
+) -> Span {
+    let styles = if styles.is_empty() {
+        vec!["text".to_owned()]
+    } else {
+        styles
+    };
+    let style = styles.last().cloned().unwrap_or_default();
+    Span {
+        text,
+        style,
+        styles,
+        destination: None,
+        grapheme_sources,
+    }
 }
 
 pub(crate) fn point_span(text: &str, style: &str, at: ByteOffset) -> Span {

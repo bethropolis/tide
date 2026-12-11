@@ -68,11 +68,12 @@ mod tests {
     fn rendered_position_maps_to_plain_grapheme_source() {
         let source = "# Title\n\nSome **bold** text";
         let m = model(source, None, 40);
-        // Heading is line 0 with rendered prefix; 'T' of Title is at cell 2,
-        // its source offset is 2 (after "# ").
+        // Heading markers are hidden: 'T' of Title is at cell 0 of
+        // line 0, its source offset still 2 (after "# ").
         let pos = position_of_source(&m, 2).expect("T position");
         assert_eq!(pos.line, 0);
-        assert_eq!(source_at(&m, CellPosition { line: 0, column: 2 }), Some(2));
+        assert_eq!(pos.column, 0);
+        assert_eq!(source_at(&m, CellPosition { line: 0, column: 0 }), Some(2));
         // 'b' of bold: plain-text grapheme maps into the ** markers.
         let bold_b = source.find("bold").expect("bold");
         let pos = position_of_source(&m, bold_b).expect("b position");

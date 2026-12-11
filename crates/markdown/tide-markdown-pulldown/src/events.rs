@@ -37,6 +37,29 @@ fn to_quote_kind(kind: Option<BlockQuoteKind>) -> QuoteKind {
     }
 }
 
+/// Blockquote ancestry of the current stack: the count of enclosing
+/// `in_blockquote` frames and the innermost such frame's kind
+/// (`Plain` when unquoted). Stamped onto every leaf frame at creation
+/// so headings, code blocks, list items, and table cells inside a
+/// quote carry their context even though their `BlockKind` has no
+/// quote fields of its own.
+fn quote_context(stack: &[Frame]) -> (u8, QuoteKind) {
+    let level = u8::try_from(stack.iter().filter(|f| f.in_blockquote).count()).unwrap_or(u8::MAX);
+    let kind = stack
+        .iter()
+        .rev()
+        .find(|f| f.in_blockquote)
+        .map_or(QuoteKind::Plain, |f| f.quote_kind);
+    (level, kind)
+}
+
+/// Stamps `frame` with the stack's current [`quote_context`].
+fn stamp_quote(frame: &mut Frame, stack: &[Frame]) {
+    let (level, kind) = quote_context(stack);
+    frame.quote_level = level;
+    frame.quote_kind = kind;
+}
+
 fn to_table_align(align: Alignment) -> TableAlign {
     match align {
         Alignment::None => TableAlign::None,
@@ -78,20 +101,18 @@ pub(crate) fn run(source: &str, revision: Revision, options: pulldown_cmark::Opt
                         // a quoted paragraph inside a list item stays a
                         // blockquote block.
                         if in_quote {
-                            let level =
-                                u8::try_from(stack.iter().filter(|f| f.in_blockquote).count())
-                                    .unwrap_or(u8::MAX);
-                            // The innermost enclosing blockquote's
-                            // kind applies to this leaf.
-                            let kind = stack
-                                .iter()
-                                .rev()
-                                .find(|f| f.in_blockquote)
-                                .map_or(QuoteKind::Plain, |f| f.quote_kind);
-                            stack.push(Frame::leaf(
+                            // Level = in-quote frame count; kind = the
+                            // innermost enclosing blockquote's kind.
+                            // The leaf is also stamped (emit mirrors
+                            // the kind into the block's quote fields).
+                            let (level, kind) = quote_context(&stack);
+                            let mut frame = Frame::leaf(
                                 BlockKind::BlockQuote { level, kind },
                                 ByteOffset(range.start),
-                            ));
+                            );
+                            frame.quote_level = level;
+                            frame.quote_kind = kind;
+                            stack.push(frame);
                         } else if enclosing_container(&stack) {
                             if let Some(frame) = nearest_leaf(&mut stack)
                                 && !frame.text.is_empty()
@@ -107,10 +128,14 @@ pub(crate) fn run(source: &str, revision: Revision, options: pulldown_cmark::Opt
                             stack.push(Frame::leaf(BlockKind::Paragraph, ByteOffset(range.start)));
                         }
                     }
-                    Tag::Heading { level, .. } => stack.push(Frame::leaf(
-                        BlockKind::Heading { level: level as u8 },
-                        ByteOffset(range.start),
-                    )),
+                    Tag::Heading { level, .. } => {
+                        let mut frame = Frame::leaf(
+                            BlockKind::Heading { level: level as u8 },
+                            ByteOffset(range.start),
+                        );
+                        stamp_quote(&mut frame, &stack);
+                        stack.push(frame);
+                    }
                     Tag::CodeBlock(kind) => {
                         let (language, fenced) = match kind {
                             CodeBlockKind::Fenced(info) => {
@@ -123,10 +148,12 @@ pub(crate) fn run(source: &str, revision: Revision, options: pulldown_cmark::Opt
                             }
                             CodeBlockKind::Indented => (None, false),
                         };
-                        stack.push(Frame::leaf(
+                        let mut frame = Frame::leaf(
                             BlockKind::CodeBlock { language, fenced },
                             ByteOffset(range.start),
-                        ));
+                        );
+                        stamp_quote(&mut frame, &stack);
+                        stack.push(frame);
                     }
                     Tag::Item => {
                         // Nesting depth is encoded as indentation in the
@@ -150,6 +177,7 @@ pub(crate) fn run(source: &str, revision: Revision, options: pulldown_cmark::Opt
                         let mut frame =
                             Frame::leaf(BlockKind::ListItem { prefix }, ByteOffset(range.start));
                         frame.list_depth = list_depth;
+                        stamp_quote(&mut frame, &stack);
                         stack.push(frame);
                     }
                     Tag::FootnoteDefinition(label) => {
@@ -160,6 +188,7 @@ pub(crate) fn run(source: &str, revision: Revision, options: pulldown_cmark::Opt
                         // carried machine-readably in `footnote_label`.
                         let mut frame = Frame::leaf(BlockKind::Other, ByteOffset(range.start));
                         frame.footnote_label = inline::non_empty(&label);
+                        stamp_quote(&mut frame, &stack);
                         stack.push(frame);
                     }
                     Tag::Table(alignments) => {
@@ -198,6 +227,7 @@ pub(crate) fn run(source: &str, revision: Revision, options: pulldown_cmark::Opt
                     }
                     Tag::TableCell => {
                         let mut frame = Frame::leaf(BlockKind::TableCell, ByteOffset(range.start));
+                        stamp_quote(&mut frame, &stack);
                         if let Some(ctx) = tables.last_mut() {
                             let column = ctx.column;
                             ctx.column += 1;
@@ -224,7 +254,9 @@ pub(crate) fn run(source: &str, revision: Revision, options: pulldown_cmark::Opt
                         stack.push(frame);
                     }
                     Tag::HtmlBlock => {
-                        stack.push(Frame::leaf(BlockKind::HtmlBlock, ByteOffset(range.start)));
+                        let mut frame = Frame::leaf(BlockKind::HtmlBlock, ByteOffset(range.start));
+                        stamp_quote(&mut frame, &stack);
+                        stack.push(frame);
                     }
                     Tag::BlockQuote(kind) => stack.push(Frame::blockquote(
                         ByteOffset(range.start),
@@ -346,7 +378,10 @@ pub(crate) fn run(source: &str, revision: Revision, options: pulldown_cmark::Opt
                 }
             }
             Event::Rule => {
-                document.blocks.push(emit::thematic_break(&range));
+                let (quote_level, quote_kind) = quote_context(&stack);
+                document
+                    .blocks
+                    .push(emit::thematic_break(&range, quote_level, quote_kind));
             }
             Event::TaskListMarker(checked) => {
                 // pulldown 0.13 emits `TaskListMarker(bool)` (true =
