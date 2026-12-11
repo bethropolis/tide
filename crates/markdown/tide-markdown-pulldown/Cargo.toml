@@ -13,7 +13,13 @@ path = "src/lib.rs"
 tide_markdown_api = { workspace = true }
 tide_document = { workspace = true }
 unicode_segmentation = { workspace = true }
-pulldown_cmark = { workspace = true }
+# Parser-only use: pulldown-cmark's default features are `getopts`
+# (its own CLI binary) and `html` (the `pulldown-cmark-escape`
+# writers); this adapter consumes only the event parser, so both
+# stay out. Integrator follow-up: move `default-features = false`
+# into the root [workspace.dependencies] `pulldown_cmark` entry and
+# drop it here (root manifests are integrator-owned).
+pulldown_cmark = { workspace = true, default-features = false }
 
 [lints]
 workspace = true

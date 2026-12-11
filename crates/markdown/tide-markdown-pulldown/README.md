@@ -32,3 +32,18 @@ instead of direct field writes, so emitted metadata always satisfies
 1-based minimum; a task on a non-list leaf is dropped rather than
 stored incoherently). `text`/`grapheme_sources`/`inlines` have no
 setters and are assigned directly.
+
+## Dependencies
+
+`pulldown-cmark` is used parser-only with `default-features = false`:
+the default `getopts` feature (pulldown's own CLI binary) and `html`
+feature (the `pulldown-cmark-escape` HTML writers) are unused here —
+this crate consumes the offset-tagged event stream only. Measured
+Phase 0 experiment (guide §10.7, phase0-contracts §10.4): the resolved
+workspace graph drops from 226 to 224 packages (`getopts 0.2.24` and
+`pulldown-cmark-escape 0.11.0` leave; `unicode-width` stays via
+`tide-text`), this crate's subtree from 28 to 26 unique packages, and
+the `tide-cli` release binary is effectively unchanged (8,620,736 →
+8,620,792 bytes) because neither crate was linked into it. The
+feature choice is declared on this crate's dependency line for now
+and should move into the root workspace manifest by the integrator.
