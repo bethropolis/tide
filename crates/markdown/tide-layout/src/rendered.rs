@@ -8,7 +8,7 @@ use tide_types::{ByteOffset, SourceRange};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::LayoutOptions;
-use crate::inline_style::{grapheme_render_style, task_marker_style};
+use crate::inline_style::{grapheme_destination, grapheme_render_style, task_marker_style};
 use crate::spans::{StyledGrapheme, grapheme_width, point_span, spans_from_styled, style_name};
 use crate::tables::{TablePad, pad_table_lines};
 
@@ -20,9 +20,15 @@ struct Word {
     sources: Vec<SourceRange>,
     /// Render style per grapheme, parallel to `sources`.
     styles: Vec<String>,
+    /// Link/image destination per grapheme, parallel to `sources`.
+    destinations: Vec<Option<String>>,
     /// Style of the single joining space emitted before this word (the
     /// style of the source whitespace grapheme preceding it), if any.
     leading_space_style: Option<String>,
+    /// Destination of that joining space, if the preceding source
+    /// whitespace grapheme carried one (e.g. a space inside link
+    /// text).
+    leading_space_destination: Option<String>,
 }
 
 pub(crate) fn rendered_lines(
@@ -85,11 +91,14 @@ pub(crate) fn rendered_lines(
     let mut words: Vec<Word> = Vec::new();
     let mut current = Word::default();
     let mut pending_sep_style: Option<String> = None;
+    let mut pending_sep_destination: Option<Option<String>> = None;
     let mut current_leading: Option<String> = None;
+    let mut current_leading_destination: Option<String> = None;
     for (i, grapheme) in block.text.graphemes(true).enumerate() {
         let source = block.grapheme_sources.get(i).copied();
         let grapheme_style =
             grapheme_render_style(block, i, grapheme, source, body_style, task_style);
+        let grapheme_destination = grapheme_destination(block, source);
         if grapheme == " "
             || grapheme == "\n"
             || grapheme == "\r\n"
@@ -98,23 +107,28 @@ pub(crate) fn rendered_lines(
         {
             if !current.text.is_empty() {
                 current.leading_space_style = current_leading.take();
+                current.leading_space_destination = current_leading_destination.take();
                 words.push(std::mem::take(&mut current));
                 pending_sep_style = Some(grapheme_style);
+                pending_sep_destination = Some(grapheme_destination);
             }
             continue;
         }
         if current.text.is_empty() {
             current_leading = pending_sep_style.take();
+            current_leading_destination = pending_sep_destination.take().flatten();
         }
         current.width += grapheme_width(grapheme);
         current.text.push_str(grapheme);
         current.styles.push(grapheme_style);
+        current.destinations.push(grapheme_destination);
         if let Some(source) = source {
             current.sources.push(source);
         }
     }
     if !current.text.is_empty() {
         current.leading_space_style = current_leading.take();
+        current.leading_space_destination = current_leading_destination.take();
         words.push(current);
     }
 
@@ -171,6 +185,7 @@ pub(crate) fn rendered_lines(
                         .clone()
                         .unwrap_or_else(|| body_style.to_owned()),
                     source: SourceRange::point(at),
+                    destination: word.leading_space_destination.clone(),
                 });
             }
             for (gi, grapheme) in word.text.graphemes(true).enumerate() {
@@ -186,6 +201,7 @@ pub(crate) fn rendered_lines(
                         .get(gi)
                         .copied()
                         .unwrap_or(SourceRange::point(block_start)),
+                    destination: word.destinations.get(gi).cloned().unwrap_or(None),
                 });
             }
         }
@@ -205,21 +221,27 @@ pub(crate) fn rendered_lines(
             continue;
         }
         let graphemes: Vec<&str> = word.text.graphemes(true).collect();
-        // Only the first chunk carries the word's joining-space style.
+        // Only the first chunk carries the word's joining-space style
+        // and destination.
         let mut chunk = Word {
             leading_space_style: word.leading_space_style.clone(),
+            leading_space_destination: word.leading_space_destination.clone(),
             ..Default::default()
         };
         for (i, grapheme) in graphemes.iter().enumerate() {
             let gw = grapheme_width(grapheme);
             if chunk.width + gw > avail_full && !chunk.text.is_empty() {
                 chunk.leading_space_style = None;
+                chunk.leading_space_destination = None;
                 chunks.push(std::mem::take(&mut chunk));
             }
             chunk.width += gw;
             chunk.text.push_str(grapheme);
             if let Some(style) = word.styles.get(i) {
                 chunk.styles.push(style.clone());
+            }
+            if let Some(destination) = word.destinations.get(i) {
+                chunk.destinations.push(destination.clone());
             }
             if let Some(source) = word.sources.get(i) {
                 chunk.sources.push(*source);

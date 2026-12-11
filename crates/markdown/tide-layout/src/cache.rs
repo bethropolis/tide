@@ -40,6 +40,8 @@ struct LayoutCacheKey {
     width: usize,
     /// Tab width normalized with `max(1)`, matching layout's expansion.
     tab_width: usize,
+    /// Whether cursor-inside blocks reveal their raw source.
+    reveal_active_block: bool,
     selection: Option<SourceRange>,
     syntax_present: bool,
     syntax_epoch: u64,
@@ -152,6 +154,7 @@ impl LayoutCache {
             cursor: cursor.map(ByteOffset),
             width: opts.width.max(1),
             tab_width: opts.tab_width.max(1),
+            reveal_active_block: opts.reveal_active_block,
             selection: opts.selection,
             syntax_present: highlighter.is_some(),
             syntax_epoch,

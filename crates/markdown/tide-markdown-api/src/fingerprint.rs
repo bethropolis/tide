@@ -73,9 +73,10 @@ pub fn document_fingerprint(document: &Document) -> u64 {
                 level.hash(&mut hasher);
             }
             BlockKind::Paragraph => 1u8.hash(&mut hasher),
-            BlockKind::BlockQuote { level } => {
+            BlockKind::BlockQuote { level, kind } => {
                 2u8.hash(&mut hasher);
                 level.hash(&mut hasher);
+                (*kind as u8).hash(&mut hasher);
             }
             BlockKind::ListItem { prefix } => {
                 3u8.hash(&mut hasher);

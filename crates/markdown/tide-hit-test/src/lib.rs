@@ -44,7 +44,13 @@ mod tests {
         let doc = PulldownParser::new()
             .parse(source, Revision::INITIAL)
             .expect("parse");
-        layout(&doc, source, cursor, LayoutOptions::new(width))
+        // A `Some` cursor in these tests means "cursor inside,
+        // revealed": preserve that intent under the new
+        // default-off `reveal_active_block` flag. (Lookup/position
+        // algorithms are unchanged.)
+        let mut opts = LayoutOptions::new(width);
+        opts.reveal_active_block = cursor.is_some();
+        layout(&doc, source, cursor, opts)
     }
 
     #[test]
@@ -239,10 +245,10 @@ mod tests {
         // point (byte 2), like layout's padding spans.
         let mut model = RenderModel::new(Revision::INITIAL, 40);
         model.lines = vec![Line::with_spans(vec![
-            Span {
-                text: "ab".to_owned(),
-                style: "text".to_owned(),
-                grapheme_sources: vec![
+            Span::new(
+                "ab",
+                "text",
+                vec![
                     SourceRange {
                         start: tide_types::ByteOffset(0),
                         end: tide_types::ByteOffset(1),
@@ -252,15 +258,15 @@ mod tests {
                         end: tide_types::ByteOffset(2),
                     },
                 ],
-            },
-            Span {
-                text: "  ".to_owned(),
-                style: "text".to_owned(),
-                grapheme_sources: vec![
+            ),
+            Span::new(
+                "  ",
+                "text",
+                vec![
                     SourceRange::point(tide_types::ByteOffset(2)),
                     SourceRange::point(tide_types::ByteOffset(2)),
                 ],
-            },
+            ),
         ])];
 
         // Padding cells hit-test to the shared point source start.
@@ -403,19 +409,15 @@ mod tests {
         // produced — and source_range_at no longer aborts the line.
         let mut model = RenderModel::new(Revision::INITIAL, 40);
         model.lines = vec![Line::with_spans(vec![
-            Span {
-                text: "a".to_owned(),
-                style: "text".to_owned(),
-                grapheme_sources: Vec::new(),
-            },
-            Span {
-                text: "b".to_owned(),
-                style: "text".to_owned(),
-                grapheme_sources: vec![SourceRange {
+            Span::new("a", "text", Vec::new()),
+            Span::new(
+                "b",
+                "text",
+                vec![SourceRange {
                     start: tide_types::ByteOffset(5),
                     end: tide_types::ByteOffset(6),
                 }],
-            },
+            ),
         ])];
         assert_eq!(
             position_of_source(&model, 5),
@@ -446,10 +448,10 @@ mod tests {
         // "a": layout measures the mark as 0 cells, so "a" is at
         // column 0 and the mark resolves to column 0 too.
         let mut model = RenderModel::new(Revision::INITIAL, 40);
-        model.lines = vec![Line::with_spans(vec![Span {
-            text: "\u{301}a".to_owned(),
-            style: "text".to_owned(),
-            grapheme_sources: vec![
+        model.lines = vec![Line::with_spans(vec![Span::new(
+            "\u{301}a",
+            "text",
+            vec![
                 SourceRange {
                     start: tide_types::ByteOffset(0),
                     end: tide_types::ByteOffset(2),
@@ -459,7 +461,7 @@ mod tests {
                     end: tide_types::ByteOffset(3),
                 },
             ],
-        }])];
+        )])];
         assert_eq!(
             position_of_source(&model, 2),
             Some(CellPosition { line: 0, column: 0 })

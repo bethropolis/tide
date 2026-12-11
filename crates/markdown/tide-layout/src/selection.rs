@@ -37,14 +37,23 @@ pub(crate) fn apply_selection(line: &mut Line, selection: SourceRange) {
             } else {
                 span.style.as_str()
             };
-            let matches = run.as_ref().is_some_and(|r| r.style == style);
+            let matches = run
+                .as_ref()
+                .is_some_and(|r| r.style == style && r.destination == span.destination);
             if !matches {
                 flush(&mut run);
-                run = Some(Span {
-                    text: String::new(),
-                    style: style.to_owned(),
-                    grapheme_sources: Vec::new(),
-                });
+                // Selected graphemes restyle to the single
+                // `"selection"` style; unselected graphemes keep the
+                // span's styles (normalising an empty `styles` to
+                // `[style]`). The destination is preserved either
+                // way: selection overlays style, it does not change
+                // which link/image a grapheme belongs to.
+                let mut created = Span::new(String::new(), style.to_owned(), Vec::new());
+                if !selected && !span.styles.is_empty() {
+                    created.styles = span.styles.clone();
+                }
+                created.destination = span.destination.clone();
+                run = Some(created);
             }
             if let Some(current) = run.as_mut() {
                 current.text.push_str(grapheme);

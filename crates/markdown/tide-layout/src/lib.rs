@@ -5,11 +5,12 @@
 //! independent of Ratatui: it produces spans, styles, and per-grapheme
 //! source mappings only.
 //!
-//! Hybrid editing rule: a block containing the cursor is laid out from its
-//! **source** (syntax visible, mapping exact); other blocks are laid out
-//! from their plain text (syntax hidden, wrapping applied). Code blocks
-//! always show their literal contents; fences appear only while the cursor
-//! is inside the block.
+//! Hybrid editing rule: when [`LayoutOptions::reveal_active_block`] is
+//! set, a block containing the cursor is laid out from its **source**
+//! (syntax visible, mapping exact); other blocks are laid out from
+//! their plain text (syntax hidden, wrapping applied). Code blocks
+//! always show their literal contents; fences appear only while the
+//! cursor is inside the block and reveal is enabled.
 
 mod cache;
 mod inline_style;
@@ -46,16 +47,26 @@ pub struct LayoutOptions {
     /// with the `"selection"` style, overriding their usual style.
     /// `None` (the default) leaves styles unchanged.
     pub selection: Option<SourceRange>,
+    /// Whether the block containing the cursor is laid out from its
+    /// raw source (syntax revealed). `false` (the default) renders
+    /// every block in rendered form regardless of cursor position;
+    /// the app sets this from its mode (Insert reveals, Normal does
+    /// not). Code-block contents and HTML blocks stay literal
+    /// either way: revealed fenced-code *fences* are gated by this
+    /// flag, code contents and HTML source are not.
+    pub reveal_active_block: bool,
 }
 
 impl LayoutOptions {
-    /// Options for a terminal of the given width (tab width 4, no selection).
+    /// Options for a terminal of the given width (tab width 4, no
+    /// selection, no source reveal).
     #[must_use]
     pub fn new(width: usize) -> Self {
         Self {
             width: width.max(1),
             tab_width: 4,
             selection: None,
+            reveal_active_block: false,
         }
     }
 }
@@ -64,7 +75,8 @@ impl LayoutOptions {
 ///
 /// `cursor` is the current source byte offset of the cursor (raw
 /// `usize` at this public boundary; converted to `ByteOffset` internally),
-/// used for contextual source reveal. `source` must be the buffer text the document
+/// used for contextual source reveal when
+/// `opts.reveal_active_block` is set. `source` must be the buffer text the document
 /// was parsed from; ranges are clamped defensively if it is not.
 #[must_use]
 pub fn layout(
@@ -83,8 +95,8 @@ pub fn layout(
 /// grapheme takes the style of the span covering its byte offset in
 /// `block.text`, while its recorded source range still points into the
 /// original document `source`. This applies both to rendered code
-/// blocks and to revealed (cursor inside, fenced) code blocks, where
-/// the fence lines keep the `"source"` style. With `None` the plain
+/// blocks and to revealed (cursor inside, fenced, reveal enabled)
+/// code blocks, where the fence lines keep the `"source"` style. With `None` the plain
 /// `"code"` style is used, exactly as [`layout`] does.
 ///
 /// When `opts.selection` is `Some`, every generated visual line —
@@ -133,18 +145,14 @@ fn block_lines(
             let text = "─".repeat(opts.width.max(1));
             let sources =
                 vec![SourceRange::point(block.source.start); text.graphemes(true).count()];
-            vec![Line::with_spans(vec![Span {
-                text,
-                style: "rule".to_owned(),
-                grapheme_sources: sources,
-            }])]
+            vec![Line::with_spans(vec![Span::new(text, "rule", sources)])]
         }
         BlockKind::CodeBlock {
             fenced, language, ..
         } => {
             // Highlight spans partition `block.text` by byte offset.
             let syntax = highlighter.map(|h| h.highlight(&block.text, language.as_deref()));
-            if inside && *fenced {
+            if inside && opts.reveal_active_block && *fenced {
                 // Reveal the fences too: layout straight from source.
                 // Fence lines keep "source"; content lines get syntax
                 // styles when a highlighter is present.
@@ -157,8 +165,13 @@ fn block_lines(
                 code_lines(block, opts.tab_width, syntax.as_deref())
             }
         }
+        // HTML blocks have no rendered representation and always
+        // stay verbatim source lines (baseline invariant), whether
+        // or not reveal is enabled.
         BlockKind::HtmlBlock => source_lines(block, source, "source", opts.tab_width),
-        _ if inside => source_lines(block, source, &style_name(&block.kind), opts.tab_width),
+        _ if inside && opts.reveal_active_block => {
+            source_lines(block, source, &style_name(&block.kind), opts.tab_width)
+        }
         _ => rendered_lines(block, opts, table_column_width),
     }
 }
@@ -191,6 +204,9 @@ mod tests {
             .expect("parse");
         let mut opts = LayoutOptions::new(width);
         opts.selection = selection;
+        // Preserve these tests' reveal intent: a `Some` cursor in
+        // the reveal tests means "cursor inside, revealed".
+        opts.reveal_active_block = cursor.is_some();
         layout_with_syntax(&doc, &text, cursor, opts, highlighter)
     }
 
@@ -207,6 +223,7 @@ mod tests {
             .expect("parse");
         let mut opts = LayoutOptions::new(width);
         opts.tab_width = tab_width;
+        opts.reveal_active_block = cursor.is_some();
         layout_with_syntax(&doc, &text, cursor, opts, None)
     }
 
@@ -244,6 +261,37 @@ mod tests {
         let source = "Hello **brave** world";
         let model = lay(source, Some(8), 40); // cursor inside the bold span
         let joined = model
+            .lines
+            .iter()
+            .map(|l| l.text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("**brave**"), "revealed: {joined:?}");
+    }
+
+    #[test]
+    fn cursor_inside_block_without_reveal_flag_renders() {
+        // Default is no reveal: the same cursor that reveals above
+        // renders the block when `reveal_active_block` is false
+        // (Normal mode), and reveals again when it is set (Insert).
+        assert!(!LayoutOptions::new(40).reveal_active_block);
+        let source = "Hello **brave** world";
+        let doc = parse_doc(source, Revision::INITIAL);
+
+        let rendered = layout(&doc, source, Some(8), LayoutOptions::new(40));
+        let joined = rendered
+            .lines
+            .iter()
+            .map(|l| l.text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!joined.contains("**"), "not revealed: {joined:?}");
+        assert!(joined.contains("brave"), "rendered text: {joined:?}");
+
+        let mut revealed_opts = LayoutOptions::new(40);
+        revealed_opts.reveal_active_block = true;
+        let revealed = layout(&doc, source, Some(8), revealed_opts);
+        let joined = revealed
             .lines
             .iter()
             .map(|l| l.text())
@@ -572,6 +620,41 @@ mod tests {
     }
 
     #[test]
+    fn cache_reveal_flag_change_misses() {
+        // The cache key includes `reveal_active_block`: flipping it
+        // (same cursor, same everything else) must recompute, not
+        // serve the rendered model for a revealed request.
+        let source = "Hello **brave** world";
+        let doc = parse_doc(source, Revision::INITIAL);
+        let base = LayoutOptions::new(40);
+        let mut cache = LayoutCache::new();
+
+        let rendered = cached_model(&mut cache, &doc, source, Some(8), base, None, 0);
+        assert_counters(&cache, 0, 1, 1);
+        let joined = rendered
+            .lines
+            .iter()
+            .map(|line| line.text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!joined.contains("**"), "rendered: {joined:?}");
+        let _ = cached_model(&mut cache, &doc, source, Some(8), base, None, 0);
+        assert_counters(&cache, 1, 1, 1);
+
+        let mut revealed_opts = base;
+        revealed_opts.reveal_active_block = true;
+        let revealed = cached_model(&mut cache, &doc, source, Some(8), revealed_opts, None, 0);
+        assert_counters(&cache, 1, 2, 2);
+        let joined = revealed
+            .lines
+            .iter()
+            .map(|line| line.text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("**brave**"), "revealed: {joined:?}");
+    }
+
+    #[test]
     fn cache_changed_document_with_same_source_and_revision_misses() {
         let source = "Hello world";
         let mut doc = parse_doc(source, Revision::INITIAL);
@@ -670,8 +753,49 @@ mod tests {
         let example = source.find("example").expect("example offset");
         assert_eq!(links[0].grapheme_sources, byte_ranges(example, "example"));
 
+        // Destinations flow from the document model's inline spans
+        // onto the render spans (styles stay single-entry for now).
+        assert_eq!(links[0].destination.as_deref(), Some("https://example.com"));
+        assert_eq!(links[1].destination.as_deref(), Some("img.png"));
+        assert_eq!(links[0].styles, vec!["link".to_owned()]);
+        assert!(
+            spans_with_style(&model, "text")
+                .iter()
+                .all(|span| span.destination.is_none()),
+            "body text carries no destination: {model:?}"
+        );
+
         // Unrelated body text keeps the paragraph style.
         assert!(!spans_with_style(&model, "text").is_empty());
+    }
+
+    #[test]
+    fn adjacent_links_with_different_destinations_split_spans() {
+        // Same "link" style, different destinations: runs must
+        // split at the destination change, not merge.
+        let source = "[a](https://one.example) [b](https://two.example)";
+        let model = lay(source, None, 80);
+        let links = spans_with_style(&model, "link");
+        let got: Vec<(&str, Option<&str>)> = links
+            .iter()
+            .map(|s| (s.text.as_str(), s.destination.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("a", Some("https://one.example")),
+                ("b", Some("https://two.example")),
+            ],
+            "model: {model:?}"
+        );
+
+        // A space inside one link's text keeps its destination, so
+        // the whole link text stays a single span.
+        let model = lay("[example site](https://example.com)", None, 80);
+        let links = spans_with_style(&model, "link");
+        assert_eq!(links.len(), 1, "model: {model:?}");
+        assert_eq!(links[0].text, "example site");
+        assert_eq!(links[0].destination.as_deref(), Some("https://example.com"));
     }
 
     #[test]

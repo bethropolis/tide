@@ -65,33 +65,57 @@ pub fn tasks(document: &Document) -> Vec<(&Block, TaskState)> {
         .collect()
 }
 
-/// Table rows in `document`: consecutive table-cell blocks grouped by row.
+/// Table rows in `document`: table-cell blocks grouped by
+/// `(table_id, row)` from [`TableCellInfo`], in first-appearance
+/// (document) order of each group.
 ///
-/// A cell whose [`TableCellInfo::column`] is `0` starts a new row; a cell
-/// with a greater column appends to the current row. A non-table block
-/// closes the current row. Hand-built cells without [`TableCellInfo`]
-/// (`table_cell: None`, e.g. via [`Block::new`]) append to the current
-/// row, starting one if needed. The header row, when present, is the
-/// first row of a table (its cells have `header: true`).
+/// Grouping is by identity, not adjacency, so two tables with no
+/// intervening block stay separate rows of separate tables and a
+/// cell never merges into a neighbouring table's row. Hand-built
+/// cells must therefore set `table_id`/`row` (parser-built cells
+/// always do); cells carrying no [`TableCellInfo`] at all
+/// (`table_cell: None`, e.g. via [`Block::new`]) keep the old
+/// behaviour of appending to the most recent row while consecutive,
+/// starting a new anonymous row when none is current. The header
+/// row, when present, is the row with `row == 0` (its cells have
+/// `header: true`).
 #[must_use]
 pub fn table_rows(document: &Document) -> Vec<Vec<&Block>> {
+    use std::collections::HashMap;
+
     let mut rows: Vec<Vec<&Block>> = Vec::new();
-    let mut current: Vec<&Block> = Vec::new();
+    let mut by_key: HashMap<(u32, u32), usize> = HashMap::new();
+    // Row index of the immediately preceding cell, if it was a cell:
+    // only info-less cells consult it (see above).
+    let mut previous_cell_row: Option<usize> = None;
     for block in &document.blocks {
         let is_cell = block.kind == BlockKind::TableCell || block.table_cell.is_some();
         if !is_cell {
-            if !current.is_empty() {
-                rows.push(std::mem::take(&mut current));
-            }
+            previous_cell_row = None;
             continue;
         }
-        if block.table_cell.is_some_and(|info| info.column == 0) && !current.is_empty() {
-            rows.push(std::mem::take(&mut current));
-        }
-        current.push(block);
-    }
-    if !current.is_empty() {
-        rows.push(current);
+        let index = match block.table_cell {
+            Some(info) => {
+                let key = (info.table_id, info.row);
+                let index = *by_key.entry(key).or_insert_with(|| {
+                    rows.push(Vec::new());
+                    rows.len() - 1
+                });
+                rows[index].push(block);
+                index
+            }
+            None => match previous_cell_row {
+                Some(index) => {
+                    rows[index].push(block);
+                    index
+                }
+                None => {
+                    rows.push(vec![block]);
+                    rows.len() - 1
+                }
+            },
+        };
+        previous_cell_row = Some(index);
     }
     rows
 }
