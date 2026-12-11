@@ -19,6 +19,12 @@
 //! on terminals without a Nerd Font configured as the terminal font (e.g.
 //! an OpenMonoNerd bundle) to avoid tofu placeholders.
 //!
+//! `image_mode` likewise needs no validation: recognised values are
+//! `auto` (the default), `halfblock`, and `card`; unknown values are
+//! treated as `auto` by consumers. The `[terminal]` capability overrides
+//! are `Option<bool>` (`None` = no override / auto-detect), so any set
+//! value is meaningful.
+//!
 //! Callers that load configuration (e.g. the TOML adapter) must surface
 //! these errors rather than guessing at the user's intent. Fields are
 //! public so configuration can be assembled incrementally; validate before
@@ -38,6 +44,10 @@ pub const DEFAULT_FILE_ICONS: bool = true;
 pub const DEFAULT_THEME: &str = "default";
 /// Default log level string, forwarded to the logging setup as-is.
 pub const DEFAULT_LOG_LEVEL: &str = "info";
+/// Default editor image mode: `"auto"` (consumers also treat unknown
+/// values as `"auto"`). Recognised values: `"auto"`, `"halfblock"`,
+/// `"card"`.
+pub const DEFAULT_IMAGE_MODE: &str = "auto";
 /// Largest accepted `tab_width`. Values above this are rejected by validation.
 pub const MAX_TAB_WIDTH: usize = 64;
 
@@ -59,6 +69,10 @@ fn default_theme() -> String {
 
 fn default_log_level() -> String {
     DEFAULT_LOG_LEVEL.to_owned()
+}
+
+fn default_image_mode() -> String {
+    DEFAULT_IMAGE_MODE.to_owned()
 }
 
 /// Errors returned by configuration validation.
@@ -108,6 +122,12 @@ pub struct EditorConfig {
     /// placeholders. Existing documents without the key parse as `true`.
     #[serde(default = "default_file_icons")]
     pub file_icons: bool,
+    /// Image rendering mode: `"auto"`, `"halfblock"`, or `"card"`.
+    /// Default [`DEFAULT_IMAGE_MODE`] (`"auto"`). Unknown values are
+    /// treated as `"auto"` by consumers; existing documents without the
+    /// key parse as `"auto"`.
+    #[serde(default = "default_image_mode")]
+    pub image_mode: String,
 }
 
 impl Default for EditorConfig {
@@ -116,6 +136,7 @@ impl Default for EditorConfig {
             tab_width: DEFAULT_TAB_WIDTH,
             scroll_off: DEFAULT_SCROLL_OFF,
             file_icons: DEFAULT_FILE_ICONS,
+            image_mode: DEFAULT_IMAGE_MODE.to_owned(),
         }
     }
 }
@@ -145,6 +166,28 @@ impl EditorConfig {
     }
 }
 
+/// Terminal capability overrides (`[terminal]`).
+///
+/// Every field is optional: `None` (the default for all of them) means
+/// "no override" — consumers auto-detect the capability; `Some(true)` /
+/// `Some(false)` force it on/off. Documents without a `[terminal]`
+/// section, or without an individual key, parse as `None`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TerminalConfig {
+    /// Kitty graphics protocol override, if set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kitty_graphics: Option<bool>,
+    /// Sixel inline-image override, if set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sixel: Option<bool>,
+    /// OSC 8 hyperlink override, if set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub osc8: Option<bool>,
+    /// Kitty keyboard protocol override, if set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kitty_keyboard: Option<bool>,
+}
+
 /// Top-level Tide configuration.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Config {
@@ -158,6 +201,10 @@ pub struct Config {
     /// Default [`DEFAULT_LOG_LEVEL`].
     #[serde(default = "default_log_level")]
     pub log_level: String,
+    /// Terminal capability overrides. A missing `[terminal]` section
+    /// uses [`TerminalConfig::default`] (all `None`).
+    #[serde(default)]
+    pub terminal: TerminalConfig,
 }
 
 impl Default for Config {
@@ -166,6 +213,7 @@ impl Default for Config {
             editor: EditorConfig::default(),
             theme: DEFAULT_THEME.to_owned(),
             log_level: DEFAULT_LOG_LEVEL.to_owned(),
+            terminal: TerminalConfig::default(),
         }
     }
 }
@@ -176,7 +224,7 @@ impl Default for Config {
 /// [`EditorConfig`] an overlay can distinguish "unset" from "set to the
 /// default". Validate with [`EditorConfigOverlay::validate`] or rely on
 /// [`Config::validate`] after [`ConfigOverlay::apply_to`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EditorConfigOverlay {
     /// Replacement tab width, if set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -187,13 +235,19 @@ pub struct EditorConfigOverlay {
     /// Replacement `file_icons` setting, if set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_icons: Option<bool>,
+    /// Replacement `image_mode` setting, if set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_mode: Option<String>,
 }
 
 impl EditorConfigOverlay {
     /// Whether no field is set (merging it is a no-op).
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.tab_width.is_none() && self.scroll_off.is_none() && self.file_icons.is_none()
+        self.tab_width.is_none()
+            && self.scroll_off.is_none()
+            && self.file_icons.is_none()
+            && self.image_mode.is_none()
     }
 
     /// Validates only the fields that are set.
@@ -231,6 +285,10 @@ impl EditorConfigOverlay {
             tab_width: self.tab_width.unwrap_or(base.tab_width),
             scroll_off: self.scroll_off.unwrap_or(base.scroll_off),
             file_icons: self.file_icons.unwrap_or(base.file_icons),
+            image_mode: self
+                .image_mode
+                .clone()
+                .unwrap_or_else(|| base.image_mode.clone()),
         };
         merged.validate()?;
         Ok(merged)
@@ -312,6 +370,8 @@ impl ConfigOverlay {
                 .log_level
                 .clone()
                 .unwrap_or_else(|| base.log_level.clone()),
+            // No terminal overlay layer: the base value is preserved.
+            terminal: base.terminal,
         };
         merged.validate()?;
         Ok(merged)
@@ -355,8 +415,15 @@ mod tests {
         assert_eq!(config.editor.tab_width, 4);
         assert_eq!(config.editor.scroll_off, 3);
         assert!(config.editor.file_icons);
+        assert_eq!(config.editor.image_mode, "auto");
+        assert_eq!(config.editor.image_mode, DEFAULT_IMAGE_MODE);
         assert_eq!(config.theme, "default");
         assert_eq!(config.log_level, "info");
+        assert_eq!(config.terminal, TerminalConfig::default());
+        assert!(config.terminal.kitty_graphics.is_none());
+        assert!(config.terminal.sixel.is_none());
+        assert!(config.terminal.osc8.is_none());
+        assert!(config.terminal.kitty_keyboard.is_none());
         assert_eq!(config.validate(), Ok(()));
     }
 
@@ -367,6 +434,7 @@ mod tests {
         assert_eq!(editor.scroll_off, DEFAULT_SCROLL_OFF);
         assert_eq!(editor.file_icons, DEFAULT_FILE_ICONS);
         assert!(editor.file_icons);
+        assert_eq!(editor.image_mode, DEFAULT_IMAGE_MODE);
         assert_eq!(editor.validate(), Ok(()));
     }
 
@@ -377,9 +445,16 @@ mod tests {
                 tab_width: MAX_TAB_WIDTH,
                 scroll_off: 10_000,
                 file_icons: false,
+                image_mode: "halfblock".to_owned(),
             },
             theme: "solarized-dark".to_owned(),
             log_level: "debug".to_owned(),
+            terminal: TerminalConfig {
+                kitty_graphics: Some(true),
+                sixel: Some(false),
+                osc8: Some(true),
+                kitty_keyboard: Some(false),
+            },
         };
         assert_eq!(config.validate(), Ok(()));
     }
@@ -442,15 +517,21 @@ mod tests {
                 tab_width: 8,
                 scroll_off: 9,
                 file_icons: false,
+                image_mode: "halfblock".to_owned(),
             },
             theme: "base".to_owned(),
             log_level: "warn".to_owned(),
+            terminal: TerminalConfig {
+                kitty_graphics: Some(true),
+                ..TerminalConfig::default()
+            },
         };
         let overlay = ConfigOverlay {
             editor: Some(EditorConfigOverlay {
                 tab_width: Some(2),
                 scroll_off: None,
                 file_icons: None,
+                image_mode: Some("card".to_owned()),
             }),
             theme: Some("over".to_owned()),
             log_level: None,
@@ -459,6 +540,8 @@ mod tests {
         assert_eq!(merged.editor.tab_width, 2);
         assert_eq!(merged.editor.scroll_off, 9);
         assert!(!merged.editor.file_icons);
+        assert_eq!(merged.editor.image_mode, "card");
+        assert_eq!(merged.terminal, base.terminal);
         assert_eq!(merged.theme, "over");
         assert_eq!(merged.log_level, "warn");
         assert_eq!(merged.validate(), Ok(()));
@@ -471,8 +554,7 @@ mod tests {
         let bad = ConfigOverlay {
             editor: Some(EditorConfigOverlay {
                 tab_width: Some(0),
-                scroll_off: None,
-                file_icons: None,
+                ..EditorConfigOverlay::default()
             }),
             theme: Some(" ".to_owned()),
             log_level: None,
@@ -496,9 +578,11 @@ mod tests {
                 tab_width: 0,
                 scroll_off: 0,
                 file_icons: true,
+                image_mode: "auto".to_owned(),
             },
             theme: String::new(),
             log_level: " ".to_owned(),
+            ..Config::default()
         };
         assert_eq!(
             config.problems(),
@@ -516,8 +600,7 @@ mod tests {
         let bad = ConfigOverlay {
             editor: Some(EditorConfigOverlay {
                 tab_width: Some(0),
-                scroll_off: None,
-                file_icons: None,
+                ..EditorConfigOverlay::default()
             }),
             ..ConfigOverlay::default()
         };
@@ -556,6 +639,7 @@ mod tests {
             tab_width: 8,
             scroll_off: 9,
             file_icons: true,
+            image_mode: "auto".to_owned(),
         };
         assert_eq!(
             EditorConfigOverlay::default()
@@ -567,52 +651,52 @@ mod tests {
         assert!(EditorConfigOverlay::default().is_empty());
         assert_eq!(
             EditorConfigOverlay {
-                tab_width: None,
                 scroll_off: Some(1),
-                file_icons: None
+                ..EditorConfigOverlay::default()
             }
             .apply_to(&base)
             .expect("valid overlay"),
             EditorConfig {
                 tab_width: 8,
                 scroll_off: 1,
-                file_icons: true
+                file_icons: true,
+                image_mode: "auto".to_owned()
             }
         );
         assert_eq!(
             EditorConfigOverlay {
                 tab_width: Some(3),
-                scroll_off: None,
-                file_icons: None
+                ..EditorConfigOverlay::default()
             }
             .apply_to(&base)
             .expect("valid overlay"),
             EditorConfig {
                 tab_width: 3,
                 scroll_off: 9,
-                file_icons: true
+                file_icons: true,
+                image_mode: "auto".to_owned()
             }
         );
         assert_eq!(
             EditorConfigOverlay {
                 tab_width: Some(2),
                 scroll_off: Some(0),
-                file_icons: None
+                ..EditorConfigOverlay::default()
             }
             .apply_to(&base)
             .expect("valid overlay"),
             EditorConfig {
                 tab_width: 2,
                 scroll_off: 0,
-                file_icons: true
+                file_icons: true,
+                image_mode: "auto".to_owned()
             },
             "scroll_off = 0 is a meaningful set value, not unset"
         );
         // A set `file_icons` overrides the base; unset preserves it (above).
         let icons_off = EditorConfigOverlay {
-            tab_width: None,
-            scroll_off: None,
             file_icons: Some(false),
+            ..EditorConfigOverlay::default()
         };
         assert!(!icons_off.is_empty());
         assert_eq!(
@@ -620,15 +704,15 @@ mod tests {
             EditorConfig {
                 tab_width: 8,
                 scroll_off: 9,
-                file_icons: false
+                file_icons: false,
+                image_mode: "auto".to_owned()
             },
             "file_icons = false is a meaningful set value, not unset"
         );
         assert!(
             EditorConfigOverlay {
-                tab_width: None,
-                scroll_off: None,
                 file_icons: Some(true),
+                ..EditorConfigOverlay::default()
             }
             .apply_to(&EditorConfig {
                 file_icons: false,
@@ -643,7 +727,8 @@ mod tests {
             EditorConfig {
                 tab_width: 8,
                 scroll_off: 9,
-                file_icons: true
+                file_icons: true,
+                image_mode: "auto".to_owned()
             }
         );
     }
@@ -675,6 +760,7 @@ mod tests {
                 tab_width: Some(MAX_TAB_WIDTH),
                 scroll_off: Some(0),
                 file_icons: Some(false),
+                image_mode: Some("card".to_owned()),
             }),
             log_level: Some("trace".to_owned()),
             ..ConfigOverlay::default()
@@ -703,6 +789,7 @@ mod tests {
                 tab_width: MAX_TAB_WIDTH + 5,
                 scroll_off: 3,
                 file_icons: true,
+                image_mode: "auto".to_owned(),
             },
             ..Config::default()
         };
@@ -721,5 +808,65 @@ mod tests {
             theme_and_log.problems(),
             vec![ConfigError::EmptyTheme, ConfigError::EmptyLogLevel]
         );
+    }
+
+    #[test]
+    fn image_mode_overlay_merges_and_unknown_values_are_allowed() {
+        let base = Config {
+            editor: EditorConfig {
+                image_mode: "halfblock".to_owned(),
+                ..EditorConfig::default()
+            },
+            terminal: TerminalConfig {
+                kitty_graphics: Some(true),
+                osc8: Some(false),
+                ..TerminalConfig::default()
+            },
+            ..Config::default()
+        };
+        // A set `image_mode` replaces the base; the terminal section
+        // (which has no overlay layer) is preserved untouched.
+        let overlay = ConfigOverlay {
+            editor: Some(EditorConfigOverlay {
+                image_mode: Some("card".to_owned()),
+                ..EditorConfigOverlay::default()
+            }),
+            ..ConfigOverlay::default()
+        };
+        assert!(!overlay.is_empty());
+        let merged = overlay.apply_to(&base).expect("valid overlay");
+        assert_eq!(merged.editor.image_mode, "card");
+        assert_eq!(merged.terminal, base.terminal);
+
+        // Unset preserves the base value.
+        let merged = ConfigOverlay::default()
+            .apply_to(&base)
+            .expect("empty overlay");
+        assert_eq!(merged.editor.image_mode, "halfblock");
+
+        // Unknown values are not rejected here: consumers treat them
+        // as "auto", so validation has nothing to say about them.
+        let unknown = EditorConfigOverlay {
+            image_mode: Some("bogus".to_owned()),
+            ..EditorConfigOverlay::default()
+        };
+        assert!(!unknown.is_empty());
+        assert_eq!(unknown.validate(), Ok(()));
+        assert_eq!(
+            unknown
+                .apply_to(&base.editor)
+                .expect("unknown image_mode applies")
+                .image_mode,
+            "bogus"
+        );
+    }
+
+    #[test]
+    fn terminal_config_defaults_all_none() {
+        let terminal = TerminalConfig::default();
+        assert!(terminal.kitty_graphics.is_none());
+        assert!(terminal.sixel.is_none());
+        assert!(terminal.osc8.is_none());
+        assert!(terminal.kitty_keyboard.is_none());
     }
 }

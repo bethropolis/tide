@@ -20,6 +20,16 @@ It requires a Nerd Font as the terminal font (e.g. an OpenMonoNerd bundle); set
 `render`/`save` write the key like the other known keys, and the overlay loaders
 treat an absent key as "keep the base value".
 
+`[editor] image_mode` (default `"auto"` via `DEFAULT_IMAGE_MODE`; recognised
+`auto`/`halfblock`/`card`, unknown values treated as `auto` by consumers) is always
+written by `render`/`save` — the one deliberate change to default render output —
+and merged by the overlay loaders like the other editor keys. `[terminal]` keys
+(`kitty_graphics`, `sixel`, `osc8`, `kitty_keyboard`, each an optional `bool`
+override, `None` = no override) load from `[terminal]` in `load`/`load_str` and are
+written by `render`/`save` only when `Some`. Old files without either key load the
+defaults. There is no terminal overlay layer yet, so the merged-over loaders ignore
+`[terminal]` keys in an overlay document and keep the base terminal value.
+
 Errors are one taxonomy, `ConfigTomlError`: `Io { path, source }`,
 `Parse { path: Option<PathBuf>, source }` (`None` for in-memory strings),
 `ExistingDocumentParse { source }` (render-only), `Invalid(ConfigError)`, and the

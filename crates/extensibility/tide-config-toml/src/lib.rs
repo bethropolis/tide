@@ -10,6 +10,16 @@
 //!   without the key keep Nerd Font file/folder icons on. It requires a
 //!   Nerd Font as the terminal font (e.g. an OpenMonoNerd bundle); set
 //!   `file_icons = false` on terminals without one to avoid tofu.
+//! - `[editor] image_mode` defaults to `"auto"`
+//!   ([`tide_config_model::DEFAULT_IMAGE_MODE`]); recognised values are
+//!   `auto`/`halfblock`/`card`, and unknown values are treated as
+//!   `auto` by consumers. `[terminal]` keys (`kitty_graphics`, `sixel`,
+//!   `osc8`, `kitty_keyboard`) are optional `bool` overrides: absent
+//!   (the default) means no override/auto-detect. Old documents without
+//!   either key still load with these defaults. Note the merged-over
+//!   loaders go through `ConfigOverlay`, which has no terminal layer
+//!   yet, so `[terminal]` keys in an overlay document are ignored and
+//!   the base terminal value is kept (see `load_merged_over`).
 //! - [`save`] / [`render`] preserve unknown keys and comments already in
 //!   the file by editing the document in place with `toml_edit`, updating
 //!   only the known keys. An existing file that does not parse is an error
@@ -29,8 +39,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use tide_config_model::{
-    Config, ConfigError, ConfigOverlay, DEFAULT_FILE_ICONS, DEFAULT_LOG_LEVEL, DEFAULT_SCROLL_OFF,
-    DEFAULT_TAB_WIDTH, DEFAULT_THEME, EditorConfig, EditorConfigOverlay, MAX_TAB_WIDTH,
+    Config, ConfigError, ConfigOverlay, DEFAULT_FILE_ICONS, DEFAULT_IMAGE_MODE, DEFAULT_LOG_LEVEL,
+    DEFAULT_SCROLL_OFF, DEFAULT_TAB_WIDTH, DEFAULT_THEME, EditorConfig, EditorConfigOverlay,
+    MAX_TAB_WIDTH, TerminalConfig,
 };
 
 /// Errors returned by TOML load/save operations.
@@ -179,7 +190,9 @@ pub fn load_str(text: &str) -> Result<Config, ConfigTomlError> {
 /// Loads configuration from `path` merged over `base` (rather than over
 /// [`Config::default`]): keys present in the file replace the base's;
 /// absent keys keep the base's values. A missing file yields `base`
-/// unchanged. Unknown keys are ignored, as in [`load`].
+/// unchanged. Unknown keys are ignored, as in [`load`] — this includes
+/// `[terminal]` keys, for which there is no overlay layer yet: the
+/// base's terminal overrides are always kept by this loader.
 ///
 /// # Errors
 ///
@@ -333,8 +346,13 @@ fn copy_permissions(_target: &Path, _temp_path: &Path) -> io::Result<()> {
 /// unknown keys and comments survive a save round-trip.
 ///
 /// Only the known keys (`theme`, `log_level`, `editor.tab_width`,
-/// `editor.scroll_off`, `editor.file_icons`) are written; everything else
-/// in `existing` is kept verbatim by `toml_edit`.
+/// `editor.scroll_off`, `editor.file_icons`, `editor.image_mode`) are
+/// always written, plus each `[terminal]` key that is `Some` in
+/// `config` (`None` terminal keys are not written, so rendering a
+/// default config adds only the `image_mode` line compared with
+/// earlier output). Everything else in `existing` is kept verbatim by
+/// `toml_edit` — including any `[terminal]` keys already in `existing`
+/// when the rendered config leaves them `None`.
 ///
 /// # Errors
 ///
@@ -366,6 +384,20 @@ pub fn render(config: &Config, existing: Option<&str>) -> Result<String, ConfigT
     document["editor"]["tab_width"] = toml_edit::value(tab_width);
     document["editor"]["scroll_off"] = toml_edit::value(scroll_off);
     document["editor"]["file_icons"] = toml_edit::value(config.editor.file_icons);
+    document["editor"]["image_mode"] = toml_edit::value(config.editor.image_mode.clone());
+
+    if let Some(kitty_graphics) = config.terminal.kitty_graphics {
+        document["terminal"]["kitty_graphics"] = toml_edit::value(kitty_graphics);
+    }
+    if let Some(sixel) = config.terminal.sixel {
+        document["terminal"]["sixel"] = toml_edit::value(sixel);
+    }
+    if let Some(osc8) = config.terminal.osc8 {
+        document["terminal"]["osc8"] = toml_edit::value(osc8);
+    }
+    if let Some(kitty_keyboard) = config.terminal.kitty_keyboard {
+        document["terminal"]["kitty_keyboard"] = toml_edit::value(kitty_keyboard);
+    }
 
     Ok(document.to_string())
 }
@@ -408,9 +440,16 @@ mod tests {
                 tab_width: 2,
                 scroll_off: 5,
                 file_icons: false,
+                image_mode: "card".to_owned(),
             },
             theme: "solarized-dark".to_owned(),
             log_level: "debug".to_owned(),
+            terminal: TerminalConfig {
+                kitty_graphics: Some(true),
+                sixel: Some(false),
+                osc8: None,
+                kitty_keyboard: Some(true),
+            },
         }
     }
 
@@ -428,6 +467,8 @@ mod tests {
         assert_eq!(config.editor.tab_width, 4);
         assert_eq!(config.editor.scroll_off, 3);
         assert!(config.editor.file_icons);
+        assert_eq!(config.editor.image_mode, "auto");
+        assert_eq!(config.terminal, TerminalConfig::default());
         assert_eq!(config.log_level, "info");
     }
 
@@ -437,6 +478,8 @@ mod tests {
         assert_eq!(config.editor.tab_width, 8);
         assert_eq!(config.editor.scroll_off, 3);
         assert!(config.editor.file_icons);
+        assert_eq!(config.editor.image_mode, "auto");
+        assert_eq!(config.terminal, TerminalConfig::default());
     }
 
     #[test]
@@ -665,9 +708,14 @@ mod tests {
                 tab_width: 8,
                 scroll_off: 7,
                 file_icons: false,
+                image_mode: "halfblock".to_owned(),
             },
             theme: "base-theme".to_owned(),
             log_level: "warn".to_owned(),
+            terminal: TerminalConfig {
+                kitty_graphics: Some(false),
+                ..TerminalConfig::default()
+            },
         };
         let merged = load_str_merged_over("[editor]\ntab_width = 2\ntheme = \"x\"\n", &base)
             .expect("merged parses");
@@ -675,6 +723,8 @@ mod tests {
         assert_eq!(merged.editor.tab_width, 2);
         assert_eq!(merged.editor.scroll_off, 7);
         assert!(!merged.editor.file_icons);
+        assert_eq!(merged.editor.image_mode, "halfblock");
+        assert_eq!(merged.terminal, base.terminal);
         // `theme` is a top-level key, not an editor key: the stray editor
         // entry is ignored by the overlay shape, base theme survives.
         assert_eq!(merged.theme, "base-theme");
@@ -710,6 +760,15 @@ mod tests {
     fn defaults_round_trip() {
         let text = render(&Config::default(), None).expect("renders defaults");
         assert_eq!(load_str(&text).expect("parses"), Config::default());
+        // The one deliberate render-output change for default configs:
+        // `image_mode` is always written. No `[terminal]` section (or
+        // keys) appears while every override is `None`.
+        assert!(text.contains("image_mode = \"auto\""), "{text}");
+        assert!(!text.contains("[terminal]"), "{text}");
+        assert!(!text.contains("kitty_graphics"), "{text}");
+        assert!(!text.contains("sixel"), "{text}");
+        assert!(!text.contains("osc8"), "{text}");
+        assert!(!text.contains("kitty_keyboard"), "{text}");
     }
 
     #[test]
@@ -721,9 +780,14 @@ mod tests {
                 tab_width: 8,
                 scroll_off: 7,
                 file_icons: false,
+                image_mode: "halfblock".to_owned(),
             },
             theme: "base-theme".to_owned(),
             log_level: "warn".to_owned(),
+            terminal: TerminalConfig {
+                sixel: Some(true),
+                ..TerminalConfig::default()
+            },
         };
 
         // Present file: only the named top-level key is replaced.
@@ -735,6 +799,8 @@ mod tests {
         assert_eq!(merged.editor.tab_width, 8);
         assert_eq!(merged.editor.scroll_off, 7);
         assert!(!merged.editor.file_icons);
+        assert_eq!(merged.editor.image_mode, "halfblock");
+        assert_eq!(merged.terminal, base.terminal);
 
         // Malformed file via the path loader reports Parse with the path.
         std::fs::write(&path, "log_level = [\n").expect("write bad fixture");
@@ -904,5 +970,97 @@ mod tests {
             "failed save must not leave its temporary sibling behind"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_format_without_new_keys_loads_new_defaults() {
+        // Fixture in the pre-image_mode/[terminal] format: no
+        // `image_mode` key and no `[terminal]` section at all.
+        let old_format = "theme = \"gruvbox\"\nlog_level = \"debug\"\n\n[editor]\ntab_width = 8\nscroll_off = 2\nfile_icons = false\n";
+        let loaded = load_str(old_format).expect("old format parses");
+        assert_eq!(loaded.editor.tab_width, 8);
+        assert_eq!(loaded.editor.image_mode, "auto");
+        assert_eq!(loaded.editor.image_mode, DEFAULT_IMAGE_MODE);
+        assert_eq!(loaded.terminal, TerminalConfig::default());
+
+        // A bare/partial `[terminal]` table defaults the missing keys.
+        let loaded = load_str("[terminal]\nkitty_graphics = true\n").expect("partial terminal");
+        assert_eq!(loaded.terminal.kitty_graphics, Some(true));
+        assert!(loaded.terminal.sixel.is_none());
+        assert!(loaded.terminal.osc8.is_none());
+        assert!(loaded.terminal.kitty_keyboard.is_none());
+        assert_eq!(loaded.editor.image_mode, "auto");
+    }
+
+    #[test]
+    fn image_mode_and_terminal_round_trip() {
+        let mut config = custom_config();
+        config.editor.image_mode = "card".to_owned();
+        config.terminal = TerminalConfig {
+            kitty_graphics: Some(true),
+            sixel: Some(false),
+            osc8: Some(true),
+            kitty_keyboard: Some(false),
+        };
+        let text = render(&config, None).expect("renders");
+        assert!(text.contains("image_mode = \"card\""), "{text}");
+        assert!(text.contains("[terminal]"), "{text}");
+        assert!(text.contains("kitty_graphics = true"), "{text}");
+        assert!(text.contains("sixel = false"), "{text}");
+        assert!(text.contains("osc8 = true"), "{text}");
+        assert!(text.contains("kitty_keyboard = false"), "{text}");
+        assert_eq!(load_str(&text).expect("round-trips"), config);
+
+        // A `None` terminal key is omitted (and loads back as `None`),
+        // while `Some(false)` in custom_config must survive the trip.
+        let text = render(&custom_config(), None).expect("renders custom");
+        assert!(!text.contains("osc8"), "{text}");
+        assert!(text.contains("sixel = false"), "{text}");
+        assert_eq!(load_str(&text).expect("round-trips"), custom_config());
+    }
+
+    #[test]
+    fn merged_over_merges_image_mode() {
+        let base = Config {
+            editor: EditorConfig {
+                image_mode: "halfblock".to_owned(),
+                ..EditorConfig::default()
+            },
+            terminal: TerminalConfig {
+                kitty_graphics: Some(true),
+                ..TerminalConfig::default()
+            },
+            ..Config::default()
+        };
+        let merged = load_str_merged_over("[editor]\nimage_mode = \"card\"\n", &base)
+            .expect("merged parses");
+        assert_eq!(merged.editor.image_mode, "card");
+        assert_eq!(merged.terminal, base.terminal);
+
+        // Absent key keeps the base value, like the other editor keys.
+        let merged =
+            load_str_merged_over("[editor]\ntab_width = 2\n", &base).expect("merged parses");
+        assert_eq!(merged.editor.image_mode, "halfblock");
+        assert_eq!(merged.terminal, base.terminal);
+    }
+
+    #[test]
+    fn invalid_new_key_types_are_parse_errors() {
+        let err = load_str("[terminal]\nkitty_graphics = \"yes\"\n").expect_err("must fail");
+        assert!(
+            matches!(err, ConfigTomlError::Parse { path: None, .. }),
+            "{err:?}"
+        );
+        let err = load_str("[editor]\nimage_mode = 42\n").expect_err("must fail");
+        assert!(
+            matches!(err, ConfigTomlError::Parse { path: None, .. }),
+            "{err:?}"
+        );
+        let err = load_str_merged_over("[editor]\nimage_mode = 42\n", &Config::default())
+            .expect_err("must fail");
+        assert!(
+            matches!(err, ConfigTomlError::Parse { path: None, .. }),
+            "{err:?}"
+        );
     }
 }
