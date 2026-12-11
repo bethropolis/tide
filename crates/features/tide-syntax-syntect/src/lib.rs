@@ -11,7 +11,10 @@
 
 #![forbid(unsafe_code)]
 
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use syntect::parsing::{ParseState, ScopeStack, SyntaxSet};
 use tide_syntax_api::{ByteOffset, HighlightedSpan, SourceRange, SyntaxHighlighter, style};
@@ -25,25 +28,73 @@ fn syntax_set() -> &'static SyntaxSet {
     SYNTAX_SET.get_or_init(SyntaxSet::load_defaults_newlines)
 }
 
+/// Maximum number of entries in a [`SyntectHighlighter`] cache.
+///
+/// When an insert arrives while the cache already holds this many
+/// entries (and the key is absent), the whole cache is cleared
+/// before inserting (clear-then-insert eviction). The cache length
+/// therefore never exceeds this bound.
+const MAX_CACHE_ENTRIES: usize = 64;
+
+/// Highlight cache key: content hash plus the language hint exactly
+/// as passed by the caller (`None` for an absent hint). Different
+/// spellings of one language (`"rs"` vs `"Rust"`) are distinct keys;
+/// that costs hit rate, never correctness.
+type CacheKey = (u64, Option<String>);
+
+type HighlightCache = HashMap<CacheKey, Vec<HighlightedSpan>>;
+
 /// Syntax highlighter backed by the `syntect` crate's bundled
 /// default syntaxes.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct SyntectHighlighter;
-
-impl SyntectHighlighter {
-    /// Creates a highlighter. The shared syntax set is loaded lazily
-    /// on first use.
-    #[must_use]
-    pub fn new() -> Self {
-        Self
-    }
+///
+/// Results are cached per instance by content hash and language
+/// hint (guide §7.4/§10.3), bounded to [`MAX_CACHE_ENTRIES`] entries
+/// with clear-then-insert eviction, so repeated layout passes over
+/// unchanged code blocks do not re-run syntect. Instances are not
+/// `Clone`/`Copy` (each owns its cache); share one behind `Arc`, as
+/// bootstrap does, to share the cache across callers/threads.
+#[derive(Debug, Default)]
+pub struct SyntectHighlighter {
+    cache: Mutex<HighlightCache>,
 }
 
-impl SyntaxHighlighter for SyntectHighlighter {
-    fn highlight(&self, source: &str, language_hint: Option<&str>) -> Vec<HighlightedSpan> {
-        if source.is_empty() {
-            return Vec::new();
+impl SyntectHighlighter {
+    /// Creates a highlighter with an empty cache. The shared syntax
+    /// set is loaded lazily on first use.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            cache: Mutex::new(HashMap::new()),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cache_len(&self) -> usize {
+        self.lock_cache().len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_cache(&self) {
+        self.lock_cache().clear();
+    }
+
+    /// Locks the cache, recovering from poisoning: a panicked
+    /// previous holder (only a clone/insert can panic while held,
+    /// and `HashMap` stays structurally valid across such a panic)
+    /// must not turn highlighting into a panic, which the trait
+    /// contract forbids.
+    fn lock_cache(&self) -> MutexGuard<'_, HighlightCache> {
+        self.cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Computes spans by running syntect, bypassing the cache.
+    fn highlight_uncached(
+        &self,
+        source: &str,
+        language_hint: Option<&str>,
+    ) -> Vec<HighlightedSpan> {
         let set = syntax_set();
         let Some(syntax) = find_syntax(set, language_hint) else {
             return self.highlight_plain(source);
@@ -68,6 +119,43 @@ impl SyntaxHighlighter for SyntectHighlighter {
         }
         spans
     }
+}
+
+impl SyntaxHighlighter for SyntectHighlighter {
+    fn highlight(&self, source: &str, language_hint: Option<&str>) -> Vec<HighlightedSpan> {
+        // Empty source yields no spans and is not cached.
+        if source.is_empty() {
+            return Vec::new();
+        }
+        let key = cache_key(source, language_hint);
+        {
+            let cache = self.lock_cache();
+            if let Some(hit) = cache.get(&key) {
+                return hit.clone();
+            }
+        }
+        // Compute without holding the lock (fresh `ParseState` etc.
+        // inside), so concurrent misses compute in parallel and a
+        // slow parse never blocks cache readers.
+        let spans = self.highlight_uncached(source, language_hint);
+        let mut cache = self.lock_cache();
+        if cache.len() >= MAX_CACHE_ENTRIES && !cache.contains_key(&key) {
+            cache.clear();
+        }
+        cache.insert(key, spans.clone());
+        spans
+    }
+}
+
+/// Cache key for `(source, language_hint)`: std `DefaultHasher` over
+/// the source bytes plus the byte length (the length keeps short
+/// inputs whose bytes could otherwise align in the hasher distinct
+/// even before mixing), paired with the hint as passed.
+fn cache_key(source: &str, language_hint: Option<&str>) -> CacheKey {
+    let mut hasher = DefaultHasher::new();
+    hasher.write(source.as_bytes());
+    source.len().hash(&mut hasher);
+    (hasher.finish(), language_hint.map(str::to_owned))
 }
 
 fn find_syntax<'a>(
@@ -576,5 +664,104 @@ mod tests {
             .unwrap_or_else(|| panic!("comment span in {spans:?}"));
         assert_eq!(comment_span.style, "comment", "{spans:?}");
         assert!(comment_span.text.starts_with("//"), "{comment_span:?}");
+    }
+
+    #[test]
+    fn identical_content_and_hint_is_a_cache_hit() {
+        let highlighter = SyntectHighlighter::new();
+        let source = "pub fn main() {}\n";
+        let first = highlighter.highlight(source, Some("rs"));
+        assert_eq!(highlighter.cache_len(), 1);
+        let second = highlighter.highlight(source, Some("rs"));
+        assert_eq!(
+            highlighter.cache_len(),
+            1,
+            "second identical call must be a cache hit"
+        );
+        assert_eq!(first, second);
+        assert_partitions(source, &second);
+    }
+
+    #[test]
+    fn different_content_or_hint_misses() {
+        let highlighter = SyntectHighlighter::new();
+        let source_a = "pub fn a() {}\n";
+        let first_a = highlighter.highlight(source_a, Some("rs"));
+        assert_eq!(highlighter.cache_len(), 1);
+
+        let _other_content = highlighter.highlight("pub fn b() {}\n", Some("rs"));
+        assert_eq!(highlighter.cache_len(), 2, "different content must miss");
+
+        let _other_hint = highlighter.highlight(source_a, Some("py"));
+        assert_eq!(
+            highlighter.cache_len(),
+            3,
+            "different language hint must miss"
+        );
+
+        let _no_hint = highlighter.highlight(source_a, None);
+        assert_eq!(highlighter.cache_len(), 4, "absent hint must miss");
+
+        // The original entry survives and still hits identically.
+        let repeat_a = highlighter.highlight(source_a, Some("rs"));
+        assert_eq!(highlighter.cache_len(), 4);
+        assert_eq!(first_a, repeat_a);
+    }
+
+    #[test]
+    fn cache_is_bounded_with_clear_then_insert_eviction() {
+        let highlighter = SyntectHighlighter::new();
+        // One distinct content past the bound, plus a few more.
+        let inserted = MAX_CACHE_ENTRIES + 10;
+        for i in 0..inserted {
+            let source = format!("let value_{i} = {i};\n");
+            let spans = highlighter.highlight(&source, Some("rs"));
+            assert_partitions(&source, &spans);
+            let len = highlighter.cache_len();
+            assert!(
+                len <= MAX_CACHE_ENTRIES,
+                "cache_len {len} must never exceed the bound {}",
+                MAX_CACHE_ENTRIES
+            );
+        }
+        // Entries 1..=64 fill the cache; entry 65 clears it and
+        // inserts (len 1); the remaining 9 inserts grow it to 10.
+        assert_eq!(highlighter.cache_len(), 10);
+    }
+
+    #[test]
+    fn cached_output_matches_fresh_highlighter() {
+        let source = "// café\npub fn main() { let s = \"hi\"; }\n";
+        let cached = SyntectHighlighter::new();
+        let first = cached.highlight(source, Some("rs"));
+        let hit = cached.highlight(source, Some("rs"));
+        assert_eq!(cached.cache_len(), 1);
+
+        let fresh = SyntectHighlighter::new();
+        let fresh_spans = fresh.highlight(source, Some("rs"));
+
+        assert_eq!(first, hit, "cache hit must equal the computing call");
+        assert_eq!(hit, fresh_spans, "cache hit must equal a fresh compute");
+        assert_partitions(source, &hit);
+    }
+
+    #[test]
+    fn empty_source_is_not_cached() {
+        let highlighter = SyntectHighlighter::new();
+        assert!(highlighter.highlight("", Some("rs")).is_empty());
+        assert!(highlighter.highlight("", None).is_empty());
+        assert_eq!(highlighter.cache_len(), 0);
+    }
+
+    #[test]
+    fn clearing_cache_forces_recomputation_with_same_output() {
+        let highlighter = SyntectHighlighter::new();
+        let source = "let n = 42;\n";
+        let first = highlighter.highlight(source, Some("rs"));
+        highlighter.clear_cache();
+        assert_eq!(highlighter.cache_len(), 0);
+        let second = highlighter.highlight(source, Some("rs"));
+        assert_eq!(highlighter.cache_len(), 1);
+        assert_eq!(first, second);
     }
 }
