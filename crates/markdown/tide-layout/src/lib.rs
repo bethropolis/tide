@@ -13,6 +13,17 @@
 //! cursor is inside the block and reveal is enabled, and otherwise
 //! (fenced or indented, width permitting) they render as cards.
 //!
+//! A block whose only content is one image (`![alt](dest)` alone in
+//! a paragraph, including the standalone-`<img>` conversion and
+//! quote-stamped paragraphs) becomes a
+//! [`tide_render_model::ImageSlot`] instead of alt-text lines: the
+//! block reserves `slot.rows` empty placeholder lines and the slot
+//! geometry/pixels ride on the model for a later renderer slice.
+//! Images mixed with other text keep their inline alt-text
+//! rendering (a documented limitation). Revealing the block under
+//! the cursor, or a width too narrow for a slot, keeps the usual
+//! source/alt-text path.
+//!
 //! `<details>` blocks are the one HTML exception in rendered mode:
 //! Open/Close emit nothing (an Open without a Summary sibling emits
 //! a synthetic `▾ Details`/`▸ Details` label), a Summary renders its
@@ -31,8 +42,8 @@ mod tables;
 
 pub use cache::{CacheStats, DEFAULT_LAYOUT_CACHE_CAPACITY, LayoutCache};
 
-use tide_document::{Block, BlockKind, DetailsPart, Document};
-use tide_render_model::{Line, RenderModel, Span};
+use tide_document::{Block, BlockKind, DetailsPart, Document, InlineKind};
+use tide_render_model::{DecodedPixels, ImageSlot, Line, RenderModel, Span};
 use tide_syntax_api::SyntaxHighlighter;
 use tide_types::{ByteOffset, SourceRange};
 use unicode_segmentation::UnicodeSegmentation;
@@ -42,6 +53,25 @@ use selection::apply_selection;
 use source_lines::{code_card_lines, code_lines, revealed_code_lines, source_lines};
 use spans::{grapheme_width, point_span, style_name};
 use tables::{is_table_cell, table_column_widths, table_grid_lines};
+
+/// How block-level images are slotted by layout.
+///
+/// `Auto` and `HalfBlock` both draw from supplied pixels when
+/// available (half-block glyphs are the only pixel renderer for
+/// now); the modes differ only in intent for later slices.
+/// `Card` never uses pixels and always reserves a card-sized slot.
+/// Without pixels in the map, every mode produces the card slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LayoutImageMode {
+    /// Pixels when supplied, card otherwise.
+    #[default]
+    Auto,
+    /// Pixel (half-block) rendering when pixels are supplied,
+    /// card otherwise.
+    HalfBlock,
+    /// Always the card slot; supplied pixels are ignored.
+    Card,
+}
 
 /// Options controlling layout.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,6 +102,14 @@ pub struct LayoutOptions {
     /// parse), so a caller must re-derive them from the current
     /// document after an edit that renumbers details elements.
     pub collapsed_details: std::collections::HashSet<u64>,
+    /// Decoded pixels for block images, keyed by destination
+    /// exactly as written in the source. Layout downscales them
+    /// into slots; it never fetches or decodes anything itself.
+    /// Empty (the default) slots every block image as a card.
+    pub images: std::collections::HashMap<String, DecodedPixels>,
+    /// How block images are slotted (see [`LayoutImageMode`]).
+    /// [`LayoutImageMode::Auto`] by default.
+    pub image_mode: LayoutImageMode,
 }
 
 impl LayoutOptions {
@@ -85,6 +123,8 @@ impl LayoutOptions {
             selection: None,
             reveal_active_block: false,
             collapsed_details: std::collections::HashSet::new(),
+            images: std::collections::HashMap::new(),
+            image_mode: LayoutImageMode::Auto,
         }
     }
 }
@@ -161,6 +201,25 @@ pub fn layout_with_syntax(
     let mut index = 0;
     let mut first_unit = true;
     while index < document.blocks.len() {
+        // Block-image slot for this unit, if any (see
+        // `pending_image_slot`): computed before the unit branch so
+        // its placeholder lines can ride the normal per-block
+        // separator/selection handling below, and stamped with
+        // `line_start` only after the separator is pushed. Table
+        // runs never slot (their cells are `TableCell` blocks, so
+        // the detector declines them too); hidden units are
+        // excluded here and would also `continue` past the stamp.
+        let pending_slot = if hidden_details[index] {
+            None
+        } else {
+            let block = &document.blocks[index];
+            let revealed = opts.reveal_active_block
+                && cursor.is_some_and(|position| block.source.contains(position));
+            pending_image_slot(block, &opts, revealed)
+        };
+        let slot_lines: Vec<Line> = pending_slot
+            .as_ref()
+            .map_or_else(Vec::new, |slot| vec![Line::new(); usize::from(slot.rows)]);
         // `emit_unit == false` covers hidden (collapsed-projection)
         // units and rendered-mode details Open/Close units that
         // produce nothing: neither lines nor a blank separator, and
@@ -273,6 +332,11 @@ pub fn layout_with_syntax(
                         ),
                     }
                 }
+                // Block image: reserve the slot's placeholder
+                // lines (empty spans; selection splitting below
+                // tolerates them) and stamp the slot after the
+                // separator handling.
+                _ if pending_slot.is_some() => (slot_lines, true),
                 _ => (
                     block_lines(
                         block,
@@ -299,6 +363,18 @@ pub fn layout_with_syntax(
             for line in &mut lines {
                 apply_selection(line, selection);
             }
+        }
+        if let Some(slot) = pending_slot {
+            model.images.push(ImageSlot {
+                source: slot.source,
+                destination: slot.destination,
+                alt: slot.alt,
+                line_start: model.lines.len(),
+                col_offset: slot.col_offset,
+                cols: slot.cols,
+                rows: slot.rows,
+                pixels: slot.pixels,
+            });
         }
         model.lines.extend(lines);
         index = next_index;
@@ -386,6 +462,178 @@ fn block_lines(
             source_lines(block, source, &style_name(&block.kind), opts.tab_width)
         }
         _ => rendered_lines(block, opts, table_column_width, false),
+    }
+}
+
+/// A block-image slot before `line_start` is known (it depends on
+/// the separator preceding the block, stamped in
+/// [`layout_with_syntax`] once the line index is final).
+struct PendingImageSlot {
+    source: SourceRange,
+    destination: String,
+    alt: String,
+    col_offset: u16,
+    cols: u16,
+    rows: u16,
+    pixels: Option<DecodedPixels>,
+}
+
+/// Display width of `text` in terminal cells (grapheme-width sum).
+fn text_display_width(text: &str) -> usize {
+    text.graphemes(true).map(grapheme_width).sum()
+}
+
+fn cells_to_u16(cells: usize) -> u16 {
+    u16::try_from(cells).unwrap_or(u16::MAX)
+}
+
+/// The slot for `block`, if it is a block-level image.
+///
+/// A block qualifies when it is a paragraph or blockquote
+/// paragraph (including quote-stamped paragraphs and the
+/// standalone-`<img>` conversion, which arrives as a paragraph)
+/// whose inlines are exactly one `Image` span with a destination.
+/// `revealed` (reveal on and cursor inside the block) declines so
+/// the existing source-lines path shows the markup; images mixed
+/// with other inline content never reach here and keep their
+/// inline alt-text rendering.
+///
+/// Geometry (available width `A` = `width - 2 * quote_level`):
+/// with pixels in `opts.images` (exact destination key) and mode
+/// not `Card`, `cols0 = min(A, pixel_w)`,
+/// `rows0 = ceil(pixel_h * cols0 / pixel_w / 2)` (halved for
+/// half-block cells), capped at 20 rows with width recomputed as
+/// `min(A, max(1, 40 * pixel_w / pixel_h))`; slot pixels are the
+/// source downscaled (nearest neighbour) to `cols x rows*2`.
+/// Without usable pixels (or in `Card` mode): `rows = 3`,
+/// `cols = clamp(dest_width + alt_width + 6, 12, min(A, 48))`,
+/// `pixels = None`. `A < 4` declines the slot altogether.
+fn pending_image_slot(
+    block: &Block,
+    opts: &LayoutOptions,
+    revealed: bool,
+) -> Option<PendingImageSlot> {
+    if revealed
+        || !matches!(
+            block.kind,
+            BlockKind::Paragraph | BlockKind::BlockQuote { .. }
+        )
+    {
+        return None;
+    }
+    let span = block.inlines.first()?;
+    if block.inlines.len() != 1 || span.kind != InlineKind::Image {
+        return None;
+    }
+    let destination = span.destination.clone()?;
+    // Quote bars cost two cells per level: the kind carries the
+    // level for blockquote paragraphs, the stamped field for
+    // every other (quote-stamped) paragraph.
+    let quote_level = match &block.kind {
+        BlockKind::BlockQuote { level, .. } => *level,
+        _ => block.quote_level,
+    };
+    let col_offset = 2 * usize::from(quote_level);
+    let available = opts.width.max(1).saturating_sub(col_offset);
+    if available < 4 {
+        return None;
+    }
+    let source_pixels = match opts.image_mode {
+        LayoutImageMode::Card => None,
+        LayoutImageMode::Auto | LayoutImageMode::HalfBlock => opts
+            .images
+            .get(&destination)
+            .filter(|pixels| pixels.width > 0 && pixels.height > 0),
+    };
+    let (cols, rows, pixels) = match source_pixels {
+        Some(source) => {
+            let available64 = u64::try_from(available).unwrap_or(u64::MAX);
+            let cols0 = available64.min(u64::from(source.width));
+            let rows0 = (u64::from(source.height) * cols0).div_ceil(2 * u64::from(source.width));
+            let (cols64, rows64) = if rows0 > 20 {
+                let capped = (40 * u64::from(source.width) / u64::from(source.height)).max(1);
+                (capped.min(available64), 20)
+            } else {
+                (cols0, rows0.max(1))
+            };
+            let cols32 = u32::try_from(cols64).unwrap_or(u32::MAX);
+            let rows32 = u32::try_from(rows64).unwrap_or(u32::MAX);
+            let downscaled = downscale_nearest(source, cols32, rows32 * 2);
+            (
+                cells_to_u16(cols64 as usize),
+                cells_to_u16(rows64 as usize),
+                Some(downscaled),
+            )
+        }
+        None => {
+            // Card slot. When `min(available, 48) < 12` the spec's
+            // `clamp(..., 12, upper)` would invert, so the upper
+            // bound wins (the slot still fits the line).
+            let desired = text_display_width(&destination) + text_display_width(&span.text) + 6;
+            let upper = available.min(48);
+            let cols = if upper >= 12 {
+                desired.clamp(12, upper)
+            } else {
+                upper
+            };
+            (cells_to_u16(cols), 3, None)
+        }
+    };
+    Some(PendingImageSlot {
+        source: span.source,
+        destination,
+        alt: span.text.clone(),
+        col_offset: cells_to_u16(col_offset),
+        cols,
+        rows,
+        pixels,
+    })
+}
+
+/// Nearest-neighbour resample of `source` to exactly
+/// `width` x `height` pixels: destination pixel `(x, y)` copies
+/// source pixel `(x * source_w / width, y * source_h / height)`
+/// (floor mapping). A same-size source is cloned untouched;
+/// out-of-range samples (zero-sized source, short buffer) read
+/// as opaque black through [`DecodedPixels::pixel`].
+pub(crate) fn downscale_nearest(source: &DecodedPixels, width: u32, height: u32) -> DecodedPixels {
+    if source.width == width && source.height == height {
+        return source.clone();
+    }
+    if width == 0 || height == 0 {
+        return DecodedPixels {
+            width,
+            height,
+            rgba: Vec::new(),
+        };
+    }
+    let capacity = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    let mut rgba = Vec::with_capacity(capacity);
+    for y in 0..height {
+        let source_y = if source.height == 0 {
+            0
+        } else {
+            u32::try_from(u64::from(y) * u64::from(source.height) / u64::from(height))
+                .unwrap_or(u32::MAX)
+                .min(source.height - 1)
+        };
+        for x in 0..width {
+            let source_x = if source.width == 0 {
+                0
+            } else {
+                u32::try_from(u64::from(x) * u64::from(source.width) / u64::from(width))
+                    .unwrap_or(u32::MAX)
+                    .min(source.width - 1)
+            };
+            rgba.extend_from_slice(&source.pixel(source_x, source_y));
+        }
+    }
+    DecodedPixels {
+        width,
+        height,
+        rgba,
     }
 }
 
@@ -2430,5 +2678,515 @@ mod tests {
         let only_first = opts_with(&[1]);
         let _ = cached_model(&mut cache, &doc, DETAILS_SOURCE, None, &only_first, None, 0);
         assert_counters(&cache, 1, 3, 3);
+    }
+
+    fn solid_pixels(width: u32, height: u32) -> DecodedPixels {
+        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+        for index in 0..width * height {
+            let byte = index as u8;
+            rgba.extend_from_slice(&[byte, byte.wrapping_add(40), byte.wrapping_add(80), 255]);
+        }
+        DecodedPixels {
+            width,
+            height,
+            rgba,
+        }
+    }
+
+    fn image_opts(
+        width: usize,
+        images: std::collections::HashMap<String, DecodedPixels>,
+        mode: LayoutImageMode,
+    ) -> LayoutOptions {
+        let mut opts = LayoutOptions::new(width);
+        opts.images = images;
+        opts.image_mode = mode;
+        opts
+    }
+
+    fn single_image_map(
+        destination: &str,
+        pixels: DecodedPixels,
+    ) -> std::collections::HashMap<String, DecodedPixels> {
+        std::collections::HashMap::from([(destination.to_owned(), pixels)])
+    }
+
+    #[test]
+    fn block_image_with_pixels_slots_geometry_placeholders_and_source() {
+        let source = "![alt](img.png)\n";
+        let doc = parse_doc(source, Revision::INITIAL);
+        let span_source = doc.blocks[0].inlines[0].source;
+        let opts = image_opts(
+            40,
+            single_image_map("img.png", solid_pixels(100, 50)),
+            LayoutImageMode::Auto,
+        );
+        let model = layout(&doc, source, None, opts);
+        // cols0 = min(40, 100) = 40; rows = ceil(50*40/100/2) = 10.
+        assert_eq!(model.images.len(), 1, "model: {model:?}");
+        let slot = &model.images[0];
+        assert_eq!(slot.source, span_source);
+        assert_eq!(slot.destination, "img.png");
+        assert_eq!(slot.alt, "alt");
+        assert_eq!(slot.line_start, 0);
+        assert_eq!(slot.col_offset, 0);
+        assert_eq!((slot.cols, slot.rows), (40, 10));
+        let pixels = slot.pixels.as_ref().expect("pixel slot carries pixels");
+        assert_eq!((pixels.width, pixels.height), (40, 20));
+        assert_eq!(pixels.rgba.len(), 40 * 20 * 4);
+        // Exactly `rows` empty placeholder lines, no separators.
+        assert_eq!(model.lines.len(), 10, "model: {model:?}");
+        assert!(
+            model
+                .lines
+                .iter()
+                .all(|line| line.spans.is_empty() && line.text().is_empty()),
+            "placeholders are empty lines: {model:?}"
+        );
+
+        // 20-row cap: a tall image keeps its aspect at 20 rows.
+        // cols0 = 10; rows0 = ceil(100*10/10/2) = 50 > 20, so
+        // cols = max(1, 40*10/100) = 4, rows = 20.
+        let capped = layout(
+            &doc,
+            source,
+            None,
+            image_opts(
+                40,
+                single_image_map("img.png", solid_pixels(10, 100)),
+                LayoutImageMode::Auto,
+            ),
+        );
+        let slot = &capped.images[0];
+        assert_eq!((slot.cols, slot.rows), (4, 20));
+        let pixels = slot.pixels.as_ref().expect("capped slot pixels");
+        assert_eq!((pixels.width, pixels.height), (4, 40));
+        assert_eq!(capped.lines.len(), 20);
+
+        // Selection splitting over the placeholder lines is a
+        // no-op, not a panic: slots and empty lines unchanged.
+        let mut selecting = image_opts(
+            40,
+            single_image_map("img.png", solid_pixels(100, 50)),
+            LayoutImageMode::Auto,
+        );
+        selecting.selection = Some(span_source);
+        let selected = layout(&doc, source, None, selecting);
+        assert_eq!(selected.lines.len(), 10);
+        assert_eq!(selected.images.len(), 1);
+        assert!(selected.lines.iter().all(|line| line.is_empty()));
+    }
+
+    #[test]
+    fn downscale_nearest_samples_by_floor_and_clones_same_size() {
+        let mut rgba = Vec::new();
+        for index in 0..16_u8 {
+            rgba.extend_from_slice(&[index, index, index, 255]);
+        }
+        let source = DecodedPixels {
+            width: 4,
+            height: 4,
+            rgba,
+        };
+        let down = downscale_nearest(&source, 2, 2);
+        assert_eq!((down.width, down.height), (2, 2));
+        // (0,0)<-(0,0)=0, (1,0)<-(2,0)=2, (0,1)<-(0,2)=8, (1,1)<-(2,2)=10.
+        assert_eq!(down.pixel(0, 0), [0, 0, 0, 255]);
+        assert_eq!(down.pixel(1, 0), [2, 2, 2, 255]);
+        assert_eq!(down.pixel(0, 1), [8, 8, 8, 255]);
+        assert_eq!(down.pixel(1, 1), [10, 10, 10, 255]);
+        // Already at target size: cloned untouched.
+        assert_eq!(downscale_nearest(&source, 4, 4), source);
+    }
+
+    #[test]
+    fn quote_wrapped_block_image_offsets_and_reduces_available_width() {
+        let pixels = || single_image_map("img.png", solid_pixels(100, 50));
+        // Level 1: bars cost 2 cells, available 40-2 = 38,
+        // rows = ceil(50*38/100/2) = 10.
+        let source = "> ![alt](img.png)\n";
+        let doc = parse_doc(source, Revision::INITIAL);
+        let model = layout(
+            &doc,
+            source,
+            None,
+            image_opts(40, pixels(), LayoutImageMode::Auto),
+        );
+        assert_eq!(model.images.len(), 1, "model: {model:?}");
+        assert_eq!(model.images[0].col_offset, 2);
+        assert_eq!(
+            (model.images[0].cols, model.images[0].rows),
+            (38, 10),
+            "slot: {:?}",
+            model.images[0]
+        );
+        assert_eq!(model.lines.len(), 10);
+
+        // Level 2: offset 4, available 36, rows = ceil(50*36/100/2) = 9.
+        let source = "> > ![alt](img.png)\n";
+        let doc = parse_doc(source, Revision::INITIAL);
+        let model = layout(
+            &doc,
+            source,
+            None,
+            image_opts(40, pixels(), LayoutImageMode::Auto),
+        );
+        assert_eq!(model.images.len(), 1, "model: {model:?}");
+        assert_eq!(model.images[0].col_offset, 4);
+        assert_eq!(
+            (model.images[0].cols, model.images[0].rows),
+            (36, 9),
+            "slot: {:?}",
+            model.images[0]
+        );
+        assert_eq!(model.lines.len(), 9);
+    }
+
+    #[test]
+    fn block_image_without_pixels_is_a_card_slot_with_clamped_cols() {
+        assert_eq!(LayoutOptions::new(40).image_mode, LayoutImageMode::Auto);
+        assert!(LayoutOptions::new(40).images.is_empty());
+
+        // dest 22 + alt 5 + 6 = 33, inside [12, min(80, 48)].
+        let source = "![hello](some/long/path/img.png)\n";
+        let doc = parse_doc(source, Revision::INITIAL);
+        let model = layout(
+            &doc,
+            source,
+            None,
+            image_opts(80, std::collections::HashMap::new(), LayoutImageMode::Auto),
+        );
+        assert_eq!(model.images.len(), 1, "model: {model:?}");
+        let slot = &model.images[0];
+        assert_eq!(slot.destination, "some/long/path/img.png");
+        assert_eq!(slot.alt, "hello");
+        assert_eq!((slot.cols, slot.rows), (33, 3));
+        assert_eq!(slot.pixels, None);
+        assert_eq!(model.lines.len(), 3);
+        assert!(model.lines.iter().all(|line| line.spans.is_empty()));
+
+        // Upper clamp: a long destination pins cols at 48.
+        let source = format!("![alt]({})\n", "x".repeat(60));
+        let doc = parse_doc(&source, Revision::INITIAL);
+        let model = layout(
+            &doc,
+            &source,
+            None,
+            image_opts(80, std::collections::HashMap::new(), LayoutImageMode::Auto),
+        );
+        assert_eq!(model.images[0].cols, 48, "slot: {:?}", model.images[0]);
+
+        // Lower clamp: alt 1 + dest 5 + 6 = 12.
+        let source = "![a](i.png)\n";
+        let doc = parse_doc(source, Revision::INITIAL);
+        let model = layout(
+            &doc,
+            source,
+            None,
+            image_opts(80, std::collections::HashMap::new(), LayoutImageMode::Auto),
+        );
+        assert_eq!(model.images[0].cols, 12, "slot: {:?}", model.images[0]);
+        assert_eq!(model.images[0].rows, 3);
+    }
+
+    #[test]
+    fn image_mode_card_ignores_pixels_and_halfblock_without_pixels_cards() {
+        let source = "![alt](img.png)\n";
+        let doc = parse_doc(source, Revision::INITIAL);
+
+        // Card mode with pixels present: still a card slot.
+        // cols = clamp(3 + 7 + 6, 12, 40) = 16.
+        let model = layout(
+            &doc,
+            source,
+            None,
+            image_opts(
+                40,
+                single_image_map("img.png", solid_pixels(10, 10)),
+                LayoutImageMode::Card,
+            ),
+        );
+        assert_eq!(model.images.len(), 1, "model: {model:?}");
+        assert_eq!((model.images[0].cols, model.images[0].rows), (16, 3));
+        assert_eq!(model.images[0].pixels, None);
+        assert_eq!(model.lines.len(), 3);
+
+        // HalfBlock without pixels: also a card slot.
+        let model = layout(
+            &doc,
+            source,
+            None,
+            image_opts(
+                40,
+                std::collections::HashMap::new(),
+                LayoutImageMode::HalfBlock,
+            ),
+        );
+        assert_eq!((model.images[0].cols, model.images[0].rows), (16, 3));
+        assert_eq!(model.images[0].pixels, None);
+
+        // HalfBlock with pixels: the pixel path (10x10 source at
+        // width 40 -> cols 10, rows ceil(10*10/10/2) = 5).
+        let model = layout(
+            &doc,
+            source,
+            None,
+            image_opts(
+                40,
+                single_image_map("img.png", solid_pixels(10, 10)),
+                LayoutImageMode::HalfBlock,
+            ),
+        );
+        assert_eq!((model.images[0].cols, model.images[0].rows), (10, 5));
+        let pixels = model.images[0].pixels.as_ref().expect("halfblock pixels");
+        assert_eq!((pixels.width, pixels.height), (10, 10));
+    }
+
+    #[test]
+    fn inline_image_mixed_with_text_stays_inline_without_slot() {
+        // Documented limitation: only a lone block image slots;
+        // an image inside prose keeps its styled alt text even
+        // when pixels for its destination were supplied.
+        let source = "See ![alt](img.png) end\n";
+        let doc = parse_doc(source, Revision::INITIAL);
+        let model = layout(
+            &doc,
+            source,
+            None,
+            image_opts(
+                80,
+                single_image_map("img.png", solid_pixels(10, 10)),
+                LayoutImageMode::Auto,
+            ),
+        );
+        assert!(model.images.is_empty(), "model: {model:?}");
+        assert_eq!(model_texts(&model), vec!["See alt end".to_owned()]);
+        let images = spans_with_style(&model, "image");
+        assert_eq!(images.len(), 1, "model: {model:?}");
+        assert_eq!(images[0].destination.as_deref(), Some("img.png"));
+    }
+
+    #[test]
+    fn reveal_cursor_inside_block_image_keeps_source_lines() {
+        let source = "![alt](img.png)\n";
+        let doc = parse_doc(source, Revision::INITIAL);
+        let mut opts = image_opts(
+            40,
+            single_image_map("img.png", solid_pixels(10, 10)),
+            LayoutImageMode::Auto,
+        );
+        opts.reveal_active_block = true;
+
+        // Cursor inside the block (byte 2 is within `![`): the
+        // existing source path wins over the slot.
+        let revealed = layout(&doc, source, Some(2), opts.clone());
+        assert!(revealed.images.is_empty(), "model: {revealed:?}");
+        assert_eq!(model_texts(&revealed), vec!["![alt](img.png)".to_owned()]);
+
+        // Reveal on but cursor absent: not revealed, so it slots.
+        let slotted = layout(&doc, source, None, opts);
+        assert_eq!(slotted.images.len(), 1, "model: {slotted:?}");
+    }
+
+    #[test]
+    fn image_destination_keys_are_exact_including_fragment_and_remote() {
+        // Fragment destination misses a map keyed by the bare path.
+        let source = "![alt](img.png#frag)\n";
+        let doc = parse_doc(source, Revision::INITIAL);
+        let model = layout(
+            &doc,
+            source,
+            None,
+            image_opts(
+                40,
+                single_image_map("img.png", solid_pixels(10, 10)),
+                LayoutImageMode::Auto,
+            ),
+        );
+        assert_eq!(model.images.len(), 1, "model: {model:?}");
+        assert_eq!(model.images[0].destination, "img.png#frag");
+        assert_eq!(model.images[0].pixels, None);
+        assert_eq!(model.images[0].rows, 3);
+
+        // A remote destination hits only its exact string…
+        let source = "![alt](https://example.com/img.png)\n";
+        let doc = parse_doc(source, Revision::INITIAL);
+        let hit = layout(
+            &doc,
+            source,
+            None,
+            image_opts(
+                40,
+                single_image_map("https://example.com/img.png", solid_pixels(20, 10)),
+                LayoutImageMode::Auto,
+            ),
+        );
+        assert_eq!(hit.images.len(), 1, "model: {hit:?}");
+        assert_eq!((hit.images[0].cols, hit.images[0].rows), (20, 5));
+        assert!(hit.images[0].pixels.is_some());
+
+        // …and misses a map keyed by just the file name.
+        let miss = layout(
+            &doc,
+            source,
+            None,
+            image_opts(
+                40,
+                single_image_map("img.png", solid_pixels(20, 10)),
+                LayoutImageMode::Auto,
+            ),
+        );
+        assert_eq!(miss.images[0].pixels, None);
+        assert_eq!(miss.images[0].rows, 3);
+    }
+
+    #[test]
+    fn two_block_images_slot_in_order_with_blank_separators_preserved() {
+        let source = "Before\n\n![a](x.png)\n\nAfter\n\n![b](y.png)\n";
+        let doc = parse_doc(source, Revision::INITIAL);
+        let model = layout(
+            &doc,
+            source,
+            None,
+            image_opts(40, std::collections::HashMap::new(), LayoutImageMode::Auto),
+        );
+        assert_eq!(model.images.len(), 2, "model: {model:?}");
+        let destinations: Vec<&str> = model
+            .images
+            .iter()
+            .map(|slot| slot.destination.as_str())
+            .collect();
+        assert_eq!(destinations, ["x.png", "y.png"]);
+        let alts: Vec<&str> = model.images.iter().map(|slot| slot.alt.as_str()).collect();
+        assert_eq!(alts, ["a", "b"]);
+        // Before(0) blank(1) slot(2..5) blank(5) After(6) blank(7) slot(8..11).
+        assert_eq!(
+            model
+                .images
+                .iter()
+                .map(|slot| slot.line_start)
+                .collect::<Vec<_>>(),
+            [2, 8]
+        );
+        assert!(
+            model
+                .images
+                .iter()
+                .all(|slot| slot.rows == 3 && slot.cols == 12),
+            "slots: {:?}",
+            model.images
+        );
+        assert_eq!(
+            model_texts(&model),
+            vec![
+                "Before".to_owned(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                "After".to_owned(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+            ],
+            "separators around slots preserved exactly: {model:?}"
+        );
+    }
+
+    #[test]
+    fn standalone_img_html_block_slots_as_image_paragraph() {
+        // The sole-`<img>` conversion arrives as a Paragraph with
+        // one Image inline; it slots like a markdown image.
+        let source = "<img src=\"i.png\" alt=\"A\">\n";
+        let doc = parse_doc(source, Revision::INITIAL);
+        let model = layout(
+            &doc,
+            source,
+            None,
+            image_opts(40, std::collections::HashMap::new(), LayoutImageMode::Auto),
+        );
+        assert_eq!(model.images.len(), 1, "model: {model:?}");
+        assert_eq!(model.images[0].destination, "i.png");
+        assert_eq!(model.images[0].alt, "A");
+        // cols = clamp(1 + 5 + 6, 12, 40) = 12.
+        assert_eq!((model.images[0].cols, model.images[0].rows), (12, 3));
+        assert_eq!(model.lines.len(), 3);
+    }
+
+    #[test]
+    fn block_image_with_available_width_under_four_falls_back_to_alt_text() {
+        let images = || single_image_map("img.png", solid_pixels(10, 10));
+        // Plain width 3: available 3 < 4, no slot, alt text path.
+        let source = "![alt](img.png)\n";
+        let doc = parse_doc(source, Revision::INITIAL);
+        let model = layout(
+            &doc,
+            source,
+            None,
+            image_opts(3, images(), LayoutImageMode::Auto),
+        );
+        assert!(model.images.is_empty(), "model: {model:?}");
+        assert_eq!(model_texts(&model), vec!["alt".to_owned()]);
+
+        // Quoted width 5: available 5-2 = 3 < 4, barred alt text.
+        let source = "> ![alt](img.png)\n";
+        let doc = parse_doc(source, Revision::INITIAL);
+        let model = layout(
+            &doc,
+            source,
+            None,
+            image_opts(5, images(), LayoutImageMode::Auto),
+        );
+        assert!(model.images.is_empty(), "model: {model:?}");
+        assert_eq!(model_texts(&model), vec!["│ alt".to_owned()]);
+    }
+
+    #[test]
+    fn cache_image_map_and_mode_changes_miss() {
+        let source = "![alt](img.png)\n";
+        let doc = parse_doc(source, Revision::INITIAL);
+        let mut cache = LayoutCache::new();
+        let base = image_opts(40, std::collections::HashMap::new(), LayoutImageMode::Auto);
+
+        let card = cached_model(&mut cache, &doc, source, None, &base, None, 0);
+        assert_counters(&cache, 0, 1, 1);
+        assert_eq!(card.images[0].pixels, None);
+        let _ = cached_model(&mut cache, &doc, source, None, &base, None, 0);
+        assert_counters(&cache, 1, 1, 1);
+
+        // Supplying pixels changes the hash: miss, pixel slot.
+        let with_pixels = image_opts(
+            40,
+            single_image_map("img.png", solid_pixels(10, 10)),
+            LayoutImageMode::Auto,
+        );
+        let slotted = cached_model(&mut cache, &doc, source, None, &with_pixels, None, 0);
+        assert_counters(&cache, 1, 2, 2);
+        assert!(slotted.images[0].pixels.is_some());
+        let _ = cached_model(&mut cache, &doc, source, None, &with_pixels, None, 0);
+        assert_counters(&cache, 2, 2, 2);
+
+        // Mode change alone (same pixels) must also miss.
+        let mut card_mode = with_pixels.clone();
+        card_mode.image_mode = LayoutImageMode::Card;
+        let carded = cached_model(&mut cache, &doc, source, None, &card_mode, None, 0);
+        assert_counters(&cache, 2, 3, 3);
+        assert_eq!(carded.images[0].pixels, None);
+
+        // One changed RGBA byte (same mode) must miss too.
+        let mut changed = solid_pixels(10, 10);
+        changed.rgba[0] ^= 0xFF;
+        let changed_opts = image_opts(
+            40,
+            single_image_map("img.png", changed),
+            LayoutImageMode::Auto,
+        );
+        let _ = cached_model(&mut cache, &doc, source, None, &changed_opts, None, 0);
+        assert_counters(&cache, 2, 4, 4);
+        // …and the same changed inputs hit again.
+        let _ = cached_model(&mut cache, &doc, source, None, &changed_opts, None, 0);
+        assert_counters(&cache, 3, 4, 4);
     }
 }

@@ -86,6 +86,83 @@ pub struct Line {
     pub spans: Vec<Span>,
 }
 
+/// Decoded RGBA pixels for one image destination.
+///
+/// `rgba` is row-major, top row first, four bytes per pixel
+/// (red, green, blue, alpha); a well-formed buffer holds exactly
+/// `width * height * 4` bytes. Layout never fetches or decodes
+/// images itself: producers supply these through
+/// `tide_layout::LayoutOptions::images`, keyed by the destination
+/// string exactly as written in the source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedPixels {
+    /// Image width in pixels.
+    pub width: u32,
+    /// Image height in pixels.
+    pub height: u32,
+    /// Row-major RGBA bytes, four per pixel.
+    pub rgba: Vec<u8>,
+}
+
+impl DecodedPixels {
+    /// The `[r, g, b, a]` pixel at `(x, y)`.
+    ///
+    /// Coordinates outside the image (including a short `rgba`
+    /// buffer) return opaque black, `[0, 0, 0, 255]`, rather than
+    /// panicking — samplers (layout's nearest-neighbour downscale)
+    /// can then treat every source as total.
+    #[must_use]
+    pub fn pixel(&self, x: u32, y: u32) -> [u8; 4] {
+        if x >= self.width || y >= self.height {
+            return [0, 0, 0, 255];
+        }
+        let index = (y as usize)
+            .checked_mul(self.width as usize)
+            .and_then(|row| row.checked_add(x as usize))
+            .and_then(|pixel| pixel.checked_mul(4));
+        match index.and_then(|at| self.rgba.get(at..at + 4)) {
+            Some(bytes) => [bytes[0], bytes[1], bytes[2], bytes[3]],
+            None => [0, 0, 0, 255],
+        }
+    }
+}
+
+/// One block-level image placed by layout: slot *metadata* plus
+/// (when decoded pixels were supplied) the pixels to draw there.
+///
+/// The slot occupies `rows` placeholder lines starting at visual
+/// line `line_start` (each an empty [`Line`] in
+/// [`RenderModel::lines`]); a later renderer slice draws over
+/// those rows — half-blocks from `pixels`, or a card from
+/// `destination`/`alt` when `pixels` is `None`. Slots are rebuilt
+/// by every layout pass, so `line_start` is only meaningful for
+/// the model instance that carries it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageSlot {
+    /// Source range of the image inline span (`![alt](dest)`),
+    /// markup included.
+    pub source: SourceRange,
+    /// Image destination exactly as written in the source (the
+    /// key layout used for its pixel lookup).
+    pub destination: String,
+    /// Alt text (the image inline's plain text).
+    pub alt: String,
+    /// Index in [`RenderModel::lines`] of the first placeholder
+    /// line reserved for this slot.
+    pub line_start: usize,
+    /// Terminal cells from the line start to the slot's left edge
+    /// (blockquote bars: `2 * quote_level`, else `0`).
+    pub col_offset: u16,
+    /// Slot width in terminal cells.
+    pub cols: u16,
+    /// Slot height in terminal cells (also the placeholder-line
+    /// count). Half-block drawing renders `rows * 2` pixel rows.
+    pub rows: u16,
+    /// Downscaled pixels at exactly `cols` × `rows * 2`, or `None`
+    /// for a card slot (no pixels supplied, or card mode).
+    pub pixels: Option<DecodedPixels>,
+}
+
 impl Line {
     /// Creates an empty line.
     #[must_use]
@@ -137,6 +214,11 @@ pub struct RenderModel {
     pub width: usize,
     /// Visual lines, top to bottom.
     pub lines: Vec<Line>,
+    /// Block-level image slots in document order. Each slot's
+    /// `line_start`/`rows` refer to placeholder lines in `lines`;
+    /// empty when the document has no block images (or every one
+    /// was revealed as source).
+    pub images: Vec<ImageSlot>,
 }
 
 impl RenderModel {
@@ -147,6 +229,7 @@ impl RenderModel {
             revision,
             width,
             lines: Vec::new(),
+            images: Vec::new(),
         }
     }
 
@@ -236,5 +319,66 @@ mod tests {
         assert_eq!(model.line_count(), 0);
         assert_eq!(model.revision, Revision(7));
         assert_eq!(model.width, 80);
+        assert!(model.images.is_empty());
+    }
+
+    #[test]
+    fn decoded_pixels_pixel_reads_rgba_and_blackens_out_of_range() {
+        let pixels = DecodedPixels {
+            width: 2,
+            height: 2,
+            rgba: vec![
+                10, 11, 12, 255, //
+                20, 21, 22, 255, //
+                30, 31, 32, 200, //
+                40, 41, 42, 255,
+            ],
+        };
+        assert_eq!(pixels.pixel(0, 0), [10, 11, 12, 255]);
+        assert_eq!(pixels.pixel(1, 0), [20, 21, 22, 255]);
+        assert_eq!(pixels.pixel(0, 1), [30, 31, 32, 200]);
+        assert_eq!(pixels.pixel(1, 1), [40, 41, 42, 255]);
+        // Out-of-range coordinates (either axis) and short buffers
+        // are opaque black, never a panic.
+        assert_eq!(pixels.pixel(2, 0), [0, 0, 0, 255]);
+        assert_eq!(pixels.pixel(0, 2), [0, 0, 0, 255]);
+        assert_eq!(pixels.pixel(u32::MAX, 0), [0, 0, 0, 255]);
+        let short = DecodedPixels {
+            width: 2,
+            height: 1,
+            rgba: vec![1, 2, 3, 255],
+        };
+        assert_eq!(short.pixel(1, 0), [0, 0, 0, 255]);
+        let empty = DecodedPixels {
+            width: 0,
+            height: 0,
+            rgba: Vec::new(),
+        };
+        assert_eq!(empty.pixel(0, 0), [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn image_slot_carries_card_metadata() {
+        let source = SourceRange {
+            start: ByteOffset(3),
+            end: ByteOffset(18),
+        };
+        let slot = ImageSlot {
+            source,
+            destination: "img.png".to_owned(),
+            alt: "alt".to_owned(),
+            line_start: 4,
+            col_offset: 2,
+            cols: 16,
+            rows: 3,
+            pixels: None,
+        };
+        assert_eq!(slot.source, source);
+        assert_eq!(slot.line_start, 4);
+        assert_eq!((slot.col_offset, slot.cols, slot.rows), (2, 16, 3));
+
+        let mut model = RenderModel::new(Revision::INITIAL, 40);
+        model.images.push(slot.clone());
+        assert_eq!(model.images, vec![slot]);
     }
 }

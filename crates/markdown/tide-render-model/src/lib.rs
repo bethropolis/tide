@@ -14,7 +14,7 @@
 mod model;
 mod overlay;
 
-pub use model::{Line, RenderModel, Span};
+pub use model::{DecodedPixels, ImageSlot, Line, RenderModel, Span};
 pub use overlay::{
     OverlayData, PaletteBox, PaletteData, SidebarRow, palette_box, sidebar_width, visible_window,
 };
