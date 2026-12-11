@@ -123,6 +123,13 @@ pub fn build_app_with_config(
         .with_workspace(workspace)
         .with_syntax_highlighter(Arc::new(syntax_highlighter()))
         .with_fuzzy_matcher(Arc::new(fuzzy_matcher()));
+    // External-link opener (unix only): spawn `xdg-open` with the URL
+    // as a single argv entry — never through a shell. Non-unix targets
+    // leave the app's default opener (`None`) untouched.
+    #[cfg(unix)]
+    let app = app.with_link_opener(Arc::new(|url: &str| {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }));
     let app = match rebuild_explorer_and_files(&root) {
         Some((tree, files)) => app
             .with_explorer(tree)

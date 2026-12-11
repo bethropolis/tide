@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::Context;
 use tide_app::Action;
 use tide_bootstrap::{build_app_with_config, build_terminal, theme_for_config};
-use tide_terminal_api::Terminal;
+use tide_terminal_api::{Terminal, TerminalCursorShape};
 use usage_rs::Cli;
 
 /// Tide — a lightweight, Markdown-first terminal workspace.
@@ -199,7 +199,7 @@ fn main() -> anyhow::Result<()> {
     let result = run(&mut terminal, path, config);
     let stop_result = terminal.stop().context("failed to restore terminal");
 
-    // Clean exit (the run loop returned the app via Ctrl+Q/Esc):
+    // Clean exit (the run loop returned the app via Ctrl+Q):
     // persist the session and workspace once the terminal stop has
     // been attempted. A failed save is a warning on stderr only — it
     // must never fail the exit code — and a failed stop must not lose
@@ -235,7 +235,7 @@ where
     stop_result
 }
 
-/// Runs the editor loop. Returns the app on a clean exit (Ctrl+Q/Esc)
+/// Runs the editor loop. Returns the app on a clean exit (Ctrl+Q)
 /// so the caller can persist the session after the terminal stop;
 /// editor errors propagate via `?` and no session save is attempted
 /// on failure.
@@ -276,9 +276,22 @@ fn run(
         }
         {
             let view = app.view();
+            // `cursor_shape` is `Copy`, so capture it from this view
+            // before drawing and apply it after the draw (ratatui may
+            // show/move its own cursor during `draw`, so the requested
+            // shape only takes effect once applied). The view borrows
+            // `app`, which is disjoint from `terminal`, and is dropped
+            // at the end of this block as before, before any event
+            // handling mutates the app.
+            let shape = view.cursor_shape;
             terminal
                 .draw(|frame| tide_bootstrap::draw_frame(frame, &view, &theme))
                 .context("failed to draw frame")?;
+            if let Err(err) =
+                terminal.set_cursor_shape(shape.unwrap_or(TerminalCursorShape::Hidden))
+            {
+                tracing::warn!(error = %err, "failed to set cursor shape");
+            }
         }
 
         // Poll with a timeout so watcher events are drained promptly
