@@ -10,7 +10,8 @@
 //! (syntax visible, mapping exact); other blocks are laid out from
 //! their plain text (syntax hidden, wrapping applied). Code blocks
 //! always show their literal contents; fences appear only while the
-//! cursor is inside the block and reveal is enabled.
+//! cursor is inside the block and reveal is enabled, and otherwise
+//! (fenced or indented, width permitting) they render as cards.
 
 mod cache;
 mod inline_style;
@@ -30,7 +31,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use rendered::rendered_lines;
 use selection::apply_selection;
-use source_lines::{code_lines, revealed_code_lines, source_lines};
+use source_lines::{code_card_lines, code_lines, revealed_code_lines, source_lines};
 use spans::style_name;
 use tables::table_column_widths;
 
@@ -160,6 +161,12 @@ fn block_lines(
                     Some(spans) => revealed_code_lines(block, source, spans, opts.tab_width),
                     None => source_lines(block, source, "source", opts.tab_width),
                 }
+            } else if opts.width.max(1) >= 8 {
+                // Rendered code: a left-bar card (borders, optional
+                // language label, `code_bg` padding) spanning the
+                // layout width. Below width 8 the card would be
+                // garbage, so narrow layouts degrade to plain lines.
+                code_card_lines(block, opts.tab_width, syntax.as_deref(), opts.width.max(1))
             } else {
                 // Literal code contents, one visual line per source line.
                 code_lines(block, opts.tab_width, syntax.as_deref())
@@ -301,14 +308,38 @@ mod tests {
     }
 
     #[test]
-    fn heading_prefix_and_code_fence() {
+    fn heading_has_no_marker_and_code_renders_as_card() {
         let src = "## Head\n\n```rust\nlet x = 1;\n```";
         let model = lay(src, None, 40);
         let texts: Vec<String> = model.lines.iter().map(|l| l.text()).collect();
-        assert!(texts.iter().any(|t| t == "## Head"), "{texts:?}");
-        assert!(texts.iter().any(|t| t == "let x = 1;"), "{texts:?}");
+        // Heading markers are hidden; the text keeps heading2 style.
+        assert!(texts.iter().any(|t| t == "Head"), "{texts:?}");
+        assert!(texts.iter().all(|t| !t.starts_with("#")), "{texts:?}");
+        let headings = spans_with_style(&model, "heading2");
+        assert_eq!(headings.len(), 1, "model: {model:?}");
+        assert_eq!(headings[0].text, "Head");
+        // Rendered (non-revealed) code is a card, not fence lines:
+        // top border carries the language, the body is left-barred
+        // and padded, and there is a bottom border.
         assert!(texts.iter().all(|t| !t.starts_with("```")), "{texts:?}");
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.starts_with("┌") && t.contains(" rust ") && t.ends_with("┐")),
+            "top border with language: {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.trim_end().starts_with("│ let x = 1;")),
+            "card body: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.starts_with("└") && t.ends_with("┘")),
+            "{texts:?}"
+        );
 
+        // Revealed fenced code is unchanged: source fence lines.
         let revealed = lay(src, Some(src.find("let x").expect("code offset")), 40);
         let rtexts: Vec<String> = revealed.lines.iter().map(|l| l.text()).collect();
         assert!(rtexts.iter().any(|t| t == "```rust"), "{rtexts:?}");
@@ -379,7 +410,14 @@ mod tests {
         let highlighter = tide_syntax_syntect::SyntectHighlighter::new();
         let model = lay_with(CODE_SOURCE, None, 40, None, Some(&highlighter));
         let texts: Vec<String> = model.lines.iter().map(|l| l.text()).collect();
-        assert!(texts.iter().any(|t| t == "fn main() {}"), "{texts:?}");
+        // Rendered code is a card: body line carries the code after
+        // the left bar, padded with `code_bg` spaces.
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.trim_end().starts_with("│ fn main() {}")),
+            "{texts:?}"
+        );
         assert!(
             spans_with_style(&model, "code").is_empty(),
             "highlighted code must not keep the plain code style: {model:?}"
@@ -400,6 +438,12 @@ mod tests {
         let code_spans = spans_with_style(&model, "code");
         assert_eq!(code_spans.len(), 1, "model: {model:?}");
         assert_eq!(code_spans[0].text, "fn main() {}");
+        // Card body graphemes compose the background under the code
+        // style; `style` remains the strongest entry.
+        assert_eq!(
+            code_spans[0].styles,
+            vec!["code_bg".to_owned(), "code".to_owned()]
+        );
         let start = CODE_SOURCE.find("fn main").expect("fn offset");
         assert_eq!(
             code_spans[0].grapheme_sources,
@@ -489,7 +533,13 @@ mod tests {
         let source = "```\r\nlet x = 1;\r\n```";
         let model = lay(source, None, 40);
         let texts: Vec<String> = model.lines.iter().map(|l| l.text()).collect();
-        assert!(texts.iter().any(|t| t == "let x = 1;"), "{texts:?}");
+        // Card body line (prefix + code + padding) with no CR.
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.trim_end().starts_with("│ let x = 1;")),
+            "{texts:?}"
+        );
         assert!(texts.iter().all(|t| !t.contains('\r')), "{texts:?}");
     }
 
@@ -741,7 +791,7 @@ mod tests {
     }
 
     #[test]
-    fn link_and_image_spans_use_link_style() {
+    fn link_and_image_spans_use_link_and_image_styles() {
         let source = "See [example](https://example.com) and ![alt](img.png) end";
         let model = lay(source, None, 80);
         let texts: Vec<String> = model.lines.iter().map(|l| l.text()).collect();
@@ -749,15 +799,26 @@ mod tests {
 
         let links = spans_with_style(&model, "link");
         let link_texts: Vec<&str> = links.iter().map(|s| s.text.as_str()).collect();
-        assert_eq!(link_texts, ["example", "alt"]);
+        assert_eq!(link_texts, ["example"]);
         let example = source.find("example").expect("example offset");
         assert_eq!(links[0].grapheme_sources, byte_ranges(example, "example"));
 
+        // Images get the dedicated "image" style (strongest), with
+        // the paragraph body style as the weakest composed layer.
+        let images = spans_with_style(&model, "image");
+        assert_eq!(images.len(), 1, "model: {model:?}");
+        assert_eq!(images[0].text, "alt");
+        assert_eq!(
+            images[0].styles,
+            vec!["text".to_owned(), "image".to_owned()]
+        );
+
         // Destinations flow from the document model's inline spans
-        // onto the render spans (styles stay single-entry for now).
+        // onto the render spans; `style` is the styles' last entry.
         assert_eq!(links[0].destination.as_deref(), Some("https://example.com"));
-        assert_eq!(links[1].destination.as_deref(), Some("img.png"));
-        assert_eq!(links[0].styles, vec!["link".to_owned()]);
+        assert_eq!(images[0].destination.as_deref(), Some("img.png"));
+        assert_eq!(links[0].styles, vec!["text".to_owned(), "link".to_owned()]);
+        assert_eq!(links[0].style, "link");
         assert!(
             spans_with_style(&model, "text")
                 .iter()
@@ -847,31 +908,51 @@ mod tests {
         let source = "- [x] done\n- [ ] todo\n- plain\n";
         let model = lay(source, None, 80);
         let texts: Vec<String> = model.lines.iter().map(|l| l.text()).collect();
+        // Unordered markers become bullets and the `[x]`/`[ ]`
+        // marker collapses to a single checkbox grapheme.
         assert_eq!(
             texts,
             vec![
-                "- [x] done".to_owned(),
+                "• ☑ done".to_owned(),
                 String::new(),
-                "- [ ] todo".to_owned(),
+                "• ☐ todo".to_owned(),
                 String::new(),
-                "- plain".to_owned(),
+                "• plain".to_owned(),
             ]
         );
 
         let checked = spans_with_style(&model, "task_checked");
         assert_eq!(checked.len(), 1, "model: {model:?}");
-        assert_eq!(checked[0].text, "[x] ");
-        assert_eq!(checked[0].grapheme_sources.len(), 4);
-        // Marker graphemes keep their per-grapheme checkbox sources.
-        let x_range = checked[0].grapheme_sources[1];
-        assert_eq!(&source[x_range.to_std_range()], "x");
+        assert_eq!(checked[0].text, "☑ ");
+        assert_eq!(checked[0].styles, vec!["task_checked".to_owned()]);
+        // One source per rendered grapheme: the glyph points at the
+        // `[` byte, the space keeps its own (point) source.
+        assert_eq!(checked[0].grapheme_sources.len(), 2);
         let bracket_range = checked[0].grapheme_sources[0];
         assert_eq!(&source[bracket_range.to_std_range()], "[");
+        let space_at = source.find("] ").expect("marker end") + 1;
+        assert_eq!(checked[0].grapheme_sources[1].start, ByteOffset(space_at));
 
         let unchecked = spans_with_style(&model, "task_unchecked");
         assert_eq!(unchecked.len(), 1, "model: {model:?}");
-        assert_eq!(unchecked[0].text, "[ ] ");
-        assert_eq!(unchecked[0].grapheme_sources.len(), 4);
+        assert_eq!(unchecked[0].text, "☐ ");
+        assert_eq!(unchecked[0].grapheme_sources.len(), 2);
+
+        // Every rendered line's sources match its grapheme count.
+        for line in &model.lines {
+            let sources: usize = line.spans.iter().map(|s| s.grapheme_sources.len()).sum();
+            assert_eq!(sources, line.text().graphemes(true).count(), "{line:?}");
+        }
+
+        // Reveal mode still shows the raw `[x]` source marker for
+        // the block under the cursor (the other item stays rendered).
+        let revealed = lay(source, Some(source.find("[x]").expect("marker") + 1), 80);
+        let rtexts: Vec<String> = revealed.lines.iter().map(|l| l.text()).collect();
+        assert!(
+            rtexts.iter().any(|t| t.contains("[x] done")),
+            "revealed source marker: {rtexts:?}"
+        );
+        assert!(rtexts.iter().any(|t| t == "• ☐ todo"), "{rtexts:?}");
     }
 
     #[test]
@@ -987,11 +1068,11 @@ mod tests {
         assert_eq!(
             texts,
             vec![
-                "- aaaa".to_owned(),
+                "• aaaa".to_owned(),
                 "  bbbb".to_owned(),
                 "  cccc".to_owned(),
                 String::new(),
-                "  - dddd".to_owned(),
+                "  – dddd".to_owned(),
                 "    eeee".to_owned(),
                 "    ffff".to_owned(),
             ]
@@ -1007,18 +1088,28 @@ mod tests {
             end: ByteOffset(tab_at + 1),
         };
 
-        // Rendered code lines (no cursor): tabs expand to tab_width
-        // spaces, every space keeping the tab's own source range.
+        // Rendered code (no cursor) is a card: tabs expand to
+        // tab_width spaces inside the body span (after the "│ "
+        // border span, before `code_bg` padding), every space
+        // keeping the tab's own source range.
         for (tab_width, expected) in [(1_usize, " let x;"), (8, "        let x;")] {
             let model = lay_with_tab(source, None, 40, tab_width);
             let line = model
                 .lines
                 .iter()
-                .find(|l| l.text() == expected)
+                .find(|l| l.text().trim_end().ends_with(expected))
                 .unwrap_or_else(|| panic!("tab_width {tab_width}: {model:?}"));
-            assert_eq!(line.spans.len(), 1, "tab_width {tab_width}: {line:?}");
-            assert_eq!(line.spans[0].grapheme_sources.len(), expected.len());
-            for source_range in &line.spans[0].grapheme_sources[..tab_width] {
+            assert_eq!(line.spans[0].text, "│ ", "tab_width {tab_width}: {line:?}");
+            assert_eq!(line.spans[0].style, "code_border");
+            let code_span = &line.spans[1];
+            assert_eq!(code_span.text, expected, "tab_width {tab_width}: {line:?}");
+            assert_eq!(code_span.grapheme_sources.len(), expected.len());
+            assert_eq!(
+                code_span.styles,
+                vec!["code_bg".to_owned(), "code".to_owned()],
+                "tab_width {tab_width}: {line:?}"
+            );
+            for source_range in &code_span.grapheme_sources[..tab_width] {
                 assert_eq!(
                     *source_range, tab_range,
                     "expanded spaces keep the tab source"
@@ -1026,7 +1117,7 @@ mod tests {
             }
             let let_at = source.find("let").expect("let offset");
             assert_eq!(
-                line.spans[0].grapheme_sources[tab_width],
+                code_span.grapheme_sources[tab_width],
                 SourceRange {
                     start: ByteOffset(let_at),
                     end: ByteOffset(let_at + 1)
@@ -1213,6 +1304,276 @@ mod tests {
                 end: ByteOffset(closing + 1)
             }
         );
+    }
+
+    #[test]
+    fn composed_inline_styles_are_weakest_to_strongest() {
+        // Link inside strong: the link style defers after strong, so
+        // the stack is [body, strong, link] with style == "link".
+        let source = "**[link](https://example.com)** and ~~gone~~ and `code`";
+        let model = lay(source, None, 80);
+        let link = spans_with_style(&model, "link")
+            .into_iter()
+            .find(|span| span.text == "link")
+            .unwrap_or_else(|| panic!("link span: {model:?}"));
+        assert_eq!(
+            link.styles,
+            vec!["text".to_owned(), "strong".to_owned(), "link".to_owned()]
+        );
+        assert_eq!(link.style, "link");
+        assert_eq!(link.destination.as_deref(), Some("https://example.com"));
+
+        let struck = spans_with_style(&model, "strikethrough");
+        assert_eq!(struck.len(), 1, "model: {model:?}");
+        assert_eq!(struck[0].text, "gone");
+        assert_eq!(
+            struck[0].styles,
+            vec!["text".to_owned(), "strikethrough".to_owned()]
+        );
+
+        let code = spans_with_style(&model, "inline_code");
+        assert_eq!(code.len(), 1, "model: {model:?}");
+        assert_eq!(code[0].text, "code");
+        assert_eq!(
+            code[0].styles,
+            vec!["text".to_owned(), "inline_code".to_owned()]
+        );
+
+        // Nested emphasis inside strong composes in `inlines` order
+        // (innermost finishes first): [body, emphasis, strong].
+        let model = lay("**bold *italic* end**", None, 80);
+        let italic = model
+            .lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .find(|span| span.text == "italic")
+            .unwrap_or_else(|| panic!("italic span: {model:?}"));
+        assert_eq!(
+            italic.styles,
+            vec![
+                "text".to_owned(),
+                "emphasis".to_owned(),
+                "strong".to_owned()
+            ]
+        );
+        assert_eq!(italic.style, "strong");
+        // Every span keeps the Phase 0 invariant.
+        for line in &model.lines {
+            for span in &line.spans {
+                assert_eq!(
+                    span.style.as_str(),
+                    span.styles.last().expect("non-empty styles")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn quote_bar_nested_alert_and_heading_rendering() {
+        // Plain and nested quotes: bars repeat per level, styled
+        // quote_bar with point sources at the block start.
+        let model = lay("> shallow words here\n\n> > deep\n", None, 80);
+        let texts: Vec<String> = model.lines.iter().map(|l| l.text()).collect();
+        assert!(
+            texts.iter().any(|t| t == "│ shallow words here"),
+            "{texts:?}"
+        );
+        assert!(texts.iter().any(|t| t == "│ │ deep"), "{texts:?}");
+        let bars = spans_with_style(&model, "quote_bar");
+        assert!(bars.iter().any(|s| s.text == "│ "), "bars: {bars:?}");
+        assert!(
+            bars.iter().any(|s| s.text == "│ │ "),
+            "nested bars: {bars:?}"
+        );
+        for bar in &bars {
+            assert!(
+                bar.grapheme_sources.iter().all(|range| range.is_empty()),
+                "bar sources are point ranges: {bar:?}"
+            );
+        }
+        // Body style stays blockquote for quote paragraphs.
+        assert!(
+            !spans_with_style(&model, "blockquote").is_empty(),
+            "model: {model:?}"
+        );
+
+        // Wrapped quote lines keep bars (not spaces) on continuations.
+        let model = lay("> aaaa bbbb cccc dddd", None, 10);
+        let texts: Vec<String> = model.lines.iter().map(|l| l.text()).collect();
+        assert!(texts.len() > 1, "{texts:?}");
+        assert!(
+            texts.iter().all(|t| t.starts_with("│ ")),
+            "every wrapped line is barred: {texts:?}"
+        );
+
+        // Alerts: label on the first line only, styled alert_<kind>;
+        // continuation lines carry bars only.
+        let model = lay("> [!NOTE]\n> Heads up\n", None, 80);
+        let texts: Vec<String> = model.lines.iter().map(|l| l.text()).collect();
+        assert!(texts.iter().any(|t| t == "│ NOTE Heads up"), "{texts:?}");
+        let labels = spans_with_style(&model, "alert_note");
+        assert_eq!(labels.len(), 1, "model: {model:?}");
+        assert_eq!(labels[0].text, "NOTE");
+
+        let model = lay("> [!WARNING]\n> aaaa bbbb cccc dddd eeee", None, 20);
+        let texts: Vec<String> = model.lines.iter().map(|l| l.text()).collect();
+        assert!(texts[0].starts_with("│ WARNING "), "{texts:?}");
+        assert!(
+            texts[1..]
+                .iter()
+                .all(|t| t.starts_with("│ ") && !t.contains("WARNING")),
+            "continuations are bars only: {texts:?}"
+        );
+        assert_eq!(
+            spans_with_style(&model, "alert_warning").len(),
+            1,
+            "model: {model:?}"
+        );
+
+        // Heading inside a quote: bars plus heading-styled body, no
+        // `#` markers.
+        let model = lay("> # Quoted\n", None, 80);
+        let texts: Vec<String> = model.lines.iter().map(|l| l.text()).collect();
+        assert_eq!(texts, vec!["│ Quoted".to_owned()]);
+        assert_eq!(spans_with_style(&model, "heading1")[0].text, "Quoted");
+    }
+
+    #[test]
+    fn heading_wrap_has_no_continuation_indent() {
+        let model = lay("# aaaa bbbb cccc dddd", None, 10);
+        let texts: Vec<String> = model.lines.iter().map(|l| l.text()).collect();
+        assert_eq!(texts, vec!["aaaa bbbb".to_owned(), "cccc dddd".to_owned()]);
+    }
+
+    #[test]
+    fn list_bullet_progression_and_ordered_prefixes() {
+        // Depth 1 → •, 2 → –, ≥3 → · (indent kept); ordered numeric
+        // prefixes pass through unchanged.
+        let model = lay("- a\n  - b\n    - c\n", None, 80);
+        let texts: Vec<String> = model.lines.iter().map(|l| l.text()).collect();
+        assert!(texts.iter().any(|t| t == "• a"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "  – b"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "    · c"), "{texts:?}");
+
+        let model = lay("3. three\n4. four\n", None, 80);
+        let texts: Vec<String> = model.lines.iter().map(|l| l.text()).collect();
+        assert!(texts.iter().any(|t| t == "3. three"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "4. four"), "{texts:?}");
+    }
+
+    #[test]
+    fn code_card_geometry_label_padding_and_narrow_degrade() {
+        let source = "```rust\nfn main() {}\nlet y = 2;\n```";
+        let model = lay(source, None, 40);
+        assert_eq!(model.lines.len(), 4, "top + 2 body + bottom: {model:?}");
+        let top = &model.lines[0];
+        assert_eq!(top.text().graphemes(true).count(), 40, "{top:?}");
+        assert!(
+            top.text().starts_with("┌") && top.text().ends_with("┐"),
+            "{top:?}"
+        );
+        let top_styles: Vec<&str> = top.spans.iter().map(|s| s.style.as_str()).collect();
+        assert_eq!(
+            top_styles,
+            ["code_border", "code_lang", "code_border"],
+            "{top:?}"
+        );
+        assert_eq!(top.spans[1].text, " rust ");
+
+        let body = &model.lines[1];
+        assert_eq!(
+            body.text().graphemes(true).count(),
+            40,
+            "padded to width: {body:?}"
+        );
+        assert_eq!(body.spans[0].text, "│ ");
+        assert_eq!(body.spans[0].style, "code_border");
+        assert_eq!(body.spans[1].text, "fn main() {}");
+        assert_eq!(
+            body.spans[1].styles,
+            vec!["code_bg".to_owned(), "code".to_owned()]
+        );
+        assert_eq!(body.spans[2].style, "code_bg", "padding span: {body:?}");
+        let line_end = source.find("fn main").expect("code") + "fn main() {}".len();
+        assert!(
+            body.spans[2]
+                .grapheme_sources
+                .iter()
+                .all(|range| *range == SourceRange::point(ByteOffset(line_end))),
+            "padding points at the source line end: {body:?}"
+        );
+
+        let bottom = &model.lines[3];
+        assert_eq!(bottom.text().graphemes(true).count(), 40, "{bottom:?}");
+        assert!(
+            bottom.text().starts_with("└") && bottom.text().ends_with("┘"),
+            "{bottom:?}"
+        );
+        assert!(
+            bottom.spans.iter().all(|s| s.style == "code_border"),
+            "{bottom:?}"
+        );
+
+        // Source-map invariant holds on every card line.
+        for line in &model.lines {
+            let sources: usize = line.spans.iter().map(|s| s.grapheme_sources.len()).sum();
+            assert_eq!(sources, line.text().graphemes(true).count(), "{line:?}");
+        }
+
+        // Indented code renders a card with no language label.
+        let model = lay("    let x = 1;\n", None, 20);
+        assert_eq!(model.lines.len(), 3, "top + body + bottom: {model:?}");
+        assert!(
+            model.lines[0]
+                .spans
+                .iter()
+                .all(|s| s.style == "code_border"),
+            "no label segment: {:?}",
+            model.lines[0]
+        );
+        assert_eq!(model.lines[0].text().graphemes(true).count(), 20);
+        assert!(
+            model.lines[1].text().trim_end().starts_with("│ let x = 1;"),
+            "{:?}",
+            model.lines[1]
+        );
+
+        // Below width 8 the card degrades to plain code lines.
+        let model = lay("```rust\nlet x = 1;\n```", None, 7);
+        let texts: Vec<String> = model.lines.iter().map(|l| l.text()).collect();
+        assert_eq!(texts, vec!["let x = 1;".to_owned()], "{texts:?}");
+        let code = spans_with_style(&model, "code");
+        assert_eq!(code.len(), 1, "model: {model:?}");
+        assert_eq!(code[0].styles, vec!["code".to_owned()]);
+    }
+
+    #[test]
+    fn table_header_style_appends_last_in_composition() {
+        let source = "| **Name** | Age |\n|---|---|\n| Bo | 7 |\n";
+        let doc = parse_doc(source, Revision::INITIAL);
+        let model = layout(&doc, source, None, LayoutOptions::new(80));
+        let name = model
+            .lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .find(|span| span.text == "Name")
+            .unwrap_or_else(|| panic!("header span: {model:?}"));
+        assert_eq!(
+            name.styles,
+            vec![
+                "table".to_owned(),
+                "strong".to_owned(),
+                "table_header".to_owned()
+            ]
+        );
+        assert_eq!(name.style, "table_header");
+        let bo = model
+            .lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .find(|span| span.text == "Bo")
+            .unwrap_or_else(|| panic!("body span: {model:?}"));
+        assert_eq!(bo.styles, vec!["table".to_owned()]);
     }
 
     #[test]

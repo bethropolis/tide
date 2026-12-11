@@ -151,6 +151,15 @@ pub enum BlockInvariantError {
     MissingTableCellInfo,
     #[error("footnote_label is only valid on Other (footnote definition) blocks")]
     FootnoteLabelOnWrongKind,
+    #[error(
+        "quote_level {quote_level} / quote_kind {quote_kind:?} incoherent with kind {kind:?}: \
+         blockquote blocks mirror their kind, other blocks need Plain when quote_level is 0"
+    )]
+    QuoteContext {
+        kind: BlockKind,
+        quote_level: u8,
+        quote_kind: QuoteKind,
+    },
     #[error("grapheme_sources has {actual} entries for {expected} graphemes of text")]
     GraphemeSourcesMismatch { expected: usize, actual: usize },
 }
@@ -162,7 +171,11 @@ pub enum BlockInvariantError {
 /// items (where it is 1-based); `task` is `Some` only on list items;
 /// `table_cell` is `Some` exactly on table cells; `footnote_label` is
 /// `Some` only on [`BlockKind::Other`] footnote definitions; heading
-/// levels are 1–6 and blockquote levels >= 1.
+/// levels are 1–6 and blockquote levels >= 1. `quote_level`/`quote_kind`
+/// record blockquote ancestry for *every* block kind (0/`Plain` when not
+/// quoted): on [`BlockKind::BlockQuote`] blocks they mirror the kind's
+/// level/kind, and on other blocks a non-`Plain` kind requires a
+/// non-zero level.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Block {
     pub kind: BlockKind,
@@ -182,6 +195,17 @@ pub struct Block {
     pub table_cell: Option<TableCellInfo>,
     /// Footnote label if this block is a footnote definition, else `None`.
     pub footnote_label: Option<String>,
+    /// Blockquote nesting depth enclosing this block: `0` when not
+    /// quoted, 1-based otherwise. Mirrors the level of
+    /// [`BlockKind::BlockQuote`] on blockquote-paragraph blocks; on
+    /// other kinds (a heading, list item, code block, or table cell
+    /// inside a quote) it records the ancestry the kind cannot.
+    pub quote_level: u8,
+    /// GFM alert kind of the innermost enclosing blockquote, or
+    /// [`QuoteKind::Plain`] when there is none (or it is a plain
+    /// quote). Mirrors the kind of [`BlockKind::BlockQuote`] on
+    /// blockquote-paragraph blocks.
+    pub quote_kind: QuoteKind,
 }
 
 impl Block {
@@ -190,8 +214,15 @@ impl Block {
     /// All optional metadata starts empty/`None`, coherent with any kind.
     #[must_use]
     pub fn new(kind: BlockKind, source: SourceRange) -> Self {
+        let kind = kind.normalized();
+        // Quote fields default to 0/`Plain`, except on blockquote
+        // blocks where they mirror the (normalised) kind from birth.
+        let (quote_level, quote_kind) = match &kind {
+            BlockKind::BlockQuote { level, kind } => (*level, *kind),
+            _ => (0, QuoteKind::Plain),
+        };
         Self {
-            kind: kind.normalized(),
+            kind,
             source,
             text: String::new(),
             grapheme_sources: Vec::new(),
@@ -200,6 +231,8 @@ impl Block {
             task: None,
             table_cell: None,
             footnote_label: None,
+            quote_level,
+            quote_kind,
         }
     }
 
@@ -234,6 +267,19 @@ impl Block {
         }
         if self.footnote_label.is_some() && !matches!(self.kind, BlockKind::Other) {
             return Err(BlockInvariantError::FootnoteLabelOnWrongKind);
+        }
+        let quote_incoherent = match &self.kind {
+            BlockKind::BlockQuote { level, kind } => {
+                self.quote_level != *level || self.quote_kind != *kind
+            }
+            _ => self.quote_level == 0 && self.quote_kind != QuoteKind::Plain,
+        };
+        if quote_incoherent {
+            return Err(BlockInvariantError::QuoteContext {
+                kind: self.kind.clone(),
+                quote_level: self.quote_level,
+                quote_kind: self.quote_kind,
+            });
         }
         let expected = self.grapheme_count();
         if self.grapheme_sources.len() != expected {
@@ -288,6 +334,35 @@ impl Block {
         }
         self.footnote_label = label;
         true
+    }
+
+    /// Sets blockquote ancestry (`quote_level`/`quote_kind`). On a
+    /// [`BlockKind::BlockQuote`] block the kind is rewritten to mirror
+    /// the new values (level raised to at least 1), keeping the fields
+    /// and the kind in lockstep. On other blocks any level is allowed
+    /// with any kind, except that level `0` requires
+    /// [`QuoteKind::Plain`] (returns `false`, unchanged, otherwise).
+    pub fn set_quote_context(&mut self, level: u8, kind: QuoteKind) -> bool {
+        match &mut self.kind {
+            BlockKind::BlockQuote {
+                level: kind_level,
+                kind: kind_kind,
+            } => {
+                *kind_level = level.max(1);
+                *kind_kind = kind;
+                self.quote_level = *kind_level;
+                self.quote_kind = *kind_kind;
+                true
+            }
+            _ => {
+                if level == 0 && kind != QuoteKind::Plain {
+                    return false;
+                }
+                self.quote_level = level;
+                self.quote_kind = kind;
+                true
+            }
+        }
     }
 
     /// Number of graphemes in the block's plain text (a count).
@@ -385,6 +460,8 @@ mod tests {
         assert_eq!(block.task, None);
         assert_eq!(block.table_cell, None);
         assert_eq!(block.footnote_label, None);
+        assert_eq!(block.quote_level, 0, "unquoted blocks start at level 0");
+        assert_eq!(block.quote_kind, QuoteKind::Plain);
         assert_eq!(TableAlign::default(), TableAlign::None);
         assert_eq!(QuoteKind::default(), QuoteKind::Plain);
         let info = TableCellInfo {
@@ -444,6 +521,41 @@ mod tests {
                 kind: QuoteKind::Plain
             }
         );
+        assert_eq!(q.quote_level, 1, "blockquote fields mirror the kind");
+        assert_eq!(q.quote_kind, QuoteKind::Plain);
+        // The setter keeps a blockquote's fields and kind in lockstep,
+        // and records ancestry on other kinds (a quoted heading).
+        let mut q2 = q.clone();
+        assert!(q2.set_quote_context(3, QuoteKind::Warning));
+        assert_eq!(
+            q2.kind,
+            BlockKind::BlockQuote {
+                level: 3,
+                kind: QuoteKind::Warning
+            }
+        );
+        assert_eq!((q2.quote_level, q2.quote_kind), (3, QuoteKind::Warning));
+        assert!(q2.validate().is_ok());
+        let mut quoted_heading = h.clone();
+        assert!(quoted_heading.set_quote_context(2, QuoteKind::Note));
+        assert_eq!(
+            quoted_heading.kind,
+            BlockKind::Heading { level: 6 },
+            "non-blockquote kinds are untouched by quote stamping"
+        );
+        assert_eq!(
+            (quoted_heading.quote_level, quoted_heading.quote_kind),
+            (2, QuoteKind::Note)
+        );
+        assert!(quoted_heading.validate().is_ok());
+        assert!(
+            !quoted_heading.set_quote_context(0, QuoteKind::Note),
+            "level 0 with an alert kind is incoherent"
+        );
+        assert_eq!(
+            quoted_heading.quote_level, 2,
+            "rejected stamp leaves fields unchanged"
+        );
 
         let mut p = Block::new(BlockKind::Paragraph, SourceRange::point(ByteOffset(0)));
         assert!(!p.set_task(Some(TaskState::Checked)));
@@ -493,6 +605,27 @@ mod tests {
         assert!(matches!(
             bad3.validate(),
             Err(BlockInvariantError::MissingTableCellInfo)
+        ));
+
+        // Direct field mutation desynchronising quote context from the
+        // kind (or pairing an alert kind with level 0) is caught.
+        let mut bad_quote = Block::new(
+            BlockKind::BlockQuote {
+                level: 1,
+                kind: QuoteKind::Plain,
+            },
+            SourceRange::point(ByteOffset(0)),
+        );
+        bad_quote.quote_level = 2;
+        assert!(matches!(
+            bad_quote.validate(),
+            Err(BlockInvariantError::QuoteContext { quote_level: 2, .. })
+        ));
+        let mut bad_quote2 = Block::new(BlockKind::Paragraph, SourceRange::point(ByteOffset(0)));
+        bad_quote2.quote_kind = QuoteKind::Tip;
+        assert!(matches!(
+            bad_quote2.validate(),
+            Err(BlockInvariantError::QuoteContext { .. })
         ));
     }
 }

@@ -35,7 +35,7 @@ fn is_task_marker_grapheme(
 /// Link/image destination for one grapheme of a rendered block: the
 /// destination of the first destined Link/Image inline span whose
 /// source contains the grapheme's source, else `None`. Mirrors the
-/// containment test in [`grapheme_render_style`] (footnote
+/// containment test in [`grapheme_render_styles`] (footnote
 /// references carry no destination, so they never contribute one).
 pub(crate) fn grapheme_destination(block: &Block, source: Option<SourceRange>) -> Option<String> {
     let source = source?;
@@ -51,37 +51,54 @@ pub(crate) fn grapheme_destination(block: &Block, source: Option<SourceRange>) -
         .and_then(|span| span.destination.clone())
 }
 
-/// Render style for one grapheme of a rendered block: task markers,
-/// footnote references and destined links/images override the block's
-/// body style; header table cells use `"table_header"`.
-pub(crate) fn grapheme_render_style(
+/// Composed render styles for one grapheme of a rendered block,
+/// weakest to strongest:
+///
+/// `[body_style] + [kind styles for every covering inline, in
+/// `block.inlines` order]`, where Emphasis→`"emphasis"`,
+/// Strong→`"strong"`, Strikethrough→`"strikethrough"`,
+/// Code→`"inline_code"`, Image→`"image"`, Link→`"link"`, and
+/// FootnoteReference→`"footnote"`. Link/footnote styles are deferred
+/// after every other covering inline's style (keeping their relative
+/// order) so a link inside strong text still ends strongest.
+/// Header table-cell graphemes append `"table_header"` last.
+///
+/// Task-marker graphemes are the one exception: their stack is the
+/// single task style (`"task_checked"`/`"task_unchecked"`), with no
+/// body or inline styles layered under or over it.
+pub(crate) fn grapheme_render_styles(
     block: &Block,
     index: usize,
     grapheme: &str,
     source: Option<SourceRange>,
     body_style: &str,
     task_style: Option<&str>,
-) -> String {
+) -> Vec<String> {
     if is_task_marker_grapheme(block, index, grapheme, task_style) {
         // `is_task_marker_grapheme` is true only when `task_style` is
         // `Some`; fall through to the body style defensively otherwise.
-        return task_style.map_or_else(|| body_style.to_owned(), ToOwned::to_owned);
+        return vec![task_style.map_or_else(|| body_style.to_owned(), ToOwned::to_owned)];
     }
+    let mut styles = vec![body_style.to_owned()];
     if let Some(source) = source {
+        let mut deferred: Vec<&'static str> = Vec::new();
         for span in &block.inlines {
             if span.source.start <= source.start && source.end <= span.source.end {
                 match span.kind {
-                    InlineKind::FootnoteReference => return "footnote".to_owned(),
-                    InlineKind::Link | InlineKind::Image if span.destination.is_some() => {
-                        return "link".to_owned();
-                    }
-                    _ => {}
+                    InlineKind::Emphasis => styles.push("emphasis".to_owned()),
+                    InlineKind::Strong => styles.push("strong".to_owned()),
+                    InlineKind::Strikethrough => styles.push("strikethrough".to_owned()),
+                    InlineKind::Code => styles.push("inline_code".to_owned()),
+                    InlineKind::Image => styles.push("image".to_owned()),
+                    InlineKind::Link => deferred.push("link"),
+                    InlineKind::FootnoteReference => deferred.push("footnote"),
                 }
             }
         }
+        styles.extend(deferred.into_iter().map(ToOwned::to_owned));
     }
     if block.table_cell.is_some_and(|info| info.header) {
-        return "table_header".to_owned();
+        styles.push("table_header".to_owned());
     }
-    body_style.to_owned()
+    styles
 }

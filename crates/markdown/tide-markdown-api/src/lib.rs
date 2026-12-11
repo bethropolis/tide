@@ -142,6 +142,8 @@ mod tests {
         assert_eq!(b.task, None);
         assert_eq!(b.table_cell, None);
         assert_eq!(b.footnote_label, None);
+        assert_eq!(b.quote_level, 0);
+        assert_eq!(b.quote_kind, QuoteKind::Plain);
         b.inlines = vec![
             span(InlineKind::Link, Some("https://example.com")),
             span(InlineKind::Image, Some("img.png")),
