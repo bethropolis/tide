@@ -167,9 +167,9 @@ impl TextBuffer for CropBuffer {
             return None;
         }
         text.grapheme_indices(true)
+            .rev()
             .map(|(start, _)| start)
-            .filter(|&start| start < snapped)
-            .last()
+            .find(|&start| start < snapped)
             .map(ByteOffset)
     }
 

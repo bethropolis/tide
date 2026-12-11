@@ -27,6 +27,14 @@ pub fn to_ratatui(style: Style) -> RatatuiStyle {
     if attrs.contains(Attributes::UNDERLINED) {
         out = out.add_modifier(Modifier::UNDERLINED);
     }
+    if attrs.contains(Attributes::STRIKETHROUGH) {
+        out = out.add_modifier(Modifier::CROSSED_OUT);
+    }
+    if let Some((r, g, b)) = style.underline_color {
+        out = out.underline_color(Color::Rgb(r, g, b));
+    }
+    // underline_style (Curly/Dotted/Dashed/Double) has no Ratatui
+    // equivalent; it degrades to the plain underline above.
     out
 }
 
@@ -39,16 +47,23 @@ mod tests {
         let style = Style::new(
             Some((10, 20, 30)),
             Some((200, 210, 220)),
-            Attributes::BOLD | Attributes::ITALIC | Attributes::DIM | Attributes::UNDERLINED,
-        );
+            Attributes::BOLD
+                | Attributes::ITALIC
+                | Attributes::DIM
+                | Attributes::UNDERLINED
+                | Attributes::STRIKETHROUGH,
+        )
+        .with_underline_color((1, 2, 3));
         let out = to_ratatui(style);
         assert_eq!(out.fg, Some(Color::Rgb(10, 20, 30)));
         assert_eq!(out.bg, Some(Color::Rgb(200, 210, 220)));
+        assert_eq!(out.underline_color, Some(Color::Rgb(1, 2, 3)));
         for m in [
             Modifier::BOLD,
             Modifier::ITALIC,
             Modifier::DIM,
             Modifier::UNDERLINED,
+            Modifier::CROSSED_OUT,
         ] {
             assert!(out.add_modifier.contains(m), "missing {m:?}");
         }

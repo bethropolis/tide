@@ -106,7 +106,7 @@ fn directory_argument_opens_empty_unbound_buffer_rooted_there() {
     let view = app.view();
     let sidebar = &view.overlay.sidebar;
     assert!(
-        sidebar.iter().any(|line| line.contains("note.md")),
+        sidebar.iter().any(|line| line.text().contains("note.md")),
         "sidebar must contain the seeded file: {sidebar:?}"
     );
     assert_eq!(

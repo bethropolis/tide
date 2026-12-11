@@ -55,12 +55,6 @@ pub fn draw(frame: &mut Frame, model: &RenderModel, theme: &Theme, params: &Fram
             height: body_height,
             ..area
         };
-        let base = to_ratatui(theme.style(style_name::TEXT));
-        let selected_style = to_ratatui(
-            theme
-                .style(style_name::TEXT)
-                .overlay(theme.style(style_name::SELECTION)),
-        );
         // Window so the selected row is always drawn (formerly only
         // the first `body_height` rows were drawn, hiding a deep
         // selection below the fold).
@@ -69,7 +63,7 @@ pub fn draw(frame: &mut Frame, model: &RenderModel, theme: &Theme, params: &Fram
             .min(overlay.sidebar.len().saturating_sub(1));
         let (start, end) =
             visible_window(overlay.sidebar.len(), selected, 0, usize::from(body_height));
-        let lines = sidebar_lines(overlay, start, end, base, selected_style, selected);
+        let lines = sidebar_lines(overlay, start, end, theme, selected);
         frame.render_widget(Paragraph::new(lines), sidebar_area);
     }
 
@@ -136,15 +130,25 @@ fn sidebar_lines(
     overlay: &OverlayData,
     start: usize,
     end: usize,
-    base: ratatui::style::Style,
-    selected_style: ratatui::style::Style,
+    theme: &Theme,
     selected: usize,
 ) -> Vec<UiLine<'static>> {
     (start..end)
-        .filter_map(|i| overlay.sidebar.get(i).map(|text| (i, text)))
-        .map(|(i, text)| {
-            let style = if i == selected { selected_style } else { base };
-            UiLine::from(UiSpan::styled(text.clone(), style))
+        .filter_map(|i| overlay.sidebar.get(i).map(|row| (i, row)))
+        .map(|(i, row)| {
+            let selection = theme.style(style_name::SELECTION);
+            let spans: Vec<UiSpan<'static>> = row
+                .segments
+                .iter()
+                .map(|(text, style_name)| {
+                    let mut style = theme.style(style_name);
+                    if i == selected {
+                        style = style.overlay(selection);
+                    }
+                    UiSpan::styled(text.clone(), to_ratatui(style))
+                })
+                .collect();
+            UiLine::from(spans)
         })
         .collect()
 }
@@ -153,7 +157,7 @@ fn sidebar_lines(
 mod tests {
     use super::*;
     use ratatui::{Terminal, backend::TestBackend};
-    use tide_render_model::{Line, PaletteData, Span};
+    use tide_render_model::{Line, PaletteData, SidebarRow, Span};
     use tide_theme::Theme;
     use tide_types::{ByteOffset, Revision, SourceRange};
 
@@ -273,7 +277,7 @@ mod tests {
     fn sidebar_shifts_body_windows_to_selection_and_highlights_it() {
         let model = model_with(vec![Line::with_spans(vec![span("BODY", "text")])], 60);
         let overlay = OverlayData {
-            sidebar: vec!["a.md".to_owned(), "b.md".to_owned()],
+            sidebar: vec![SidebarRow::plain("a.md"), SidebarRow::plain("b.md")],
             sidebar_selected: 1,
             palette: None,
         };
@@ -300,7 +304,9 @@ mod tests {
         // Deep selection: 20 rows, height 4 (body 3) — selected row
         // must be in the drawn window (windowed, not first-rows-only).
         let deep = OverlayData {
-            sidebar: (0..20).map(|i| format!("row-{i:02}.md")).collect(),
+            sidebar: (0..20)
+                .map(|i| SidebarRow::plain(format!("row-{i:02}.md")))
+                .collect(),
             sidebar_selected: 15,
             palette: None,
         };
@@ -404,7 +410,7 @@ mod tests {
                     usize::from(width),
                 );
                 let overlay = OverlayData {
-                    sidebar: vec!["a.md".to_owned(), "b.md".to_owned()],
+                    sidebar: vec![SidebarRow::plain("a.md"), SidebarRow::plain("b.md")],
                     sidebar_selected: 1,
                     palette: Some(PaletteData {
                         query: "a".to_owned(),
@@ -422,7 +428,7 @@ mod tests {
         // Width 1: sidebar yields the only cell to the body.
         let model = model_with(vec![Line::with_spans(vec![span("B", "text")])], 1);
         let overlay = OverlayData {
-            sidebar: vec!["a.md".to_owned()],
+            sidebar: vec![SidebarRow::plain("a.md")],
             sidebar_selected: 0,
             palette: None,
         };

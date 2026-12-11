@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use tide_buffer_api::{ByteOffset, SourceRange};
+use tide_render_model::SidebarRow;
 use tide_session::{DocumentViewState, Session};
 use tide_terminal_api::TerminalEvent;
 use tide_workspace::Workspace;
@@ -801,7 +802,14 @@ fn explorer_toggle_navigate_and_enter_opens_file() {
     assert!(app.is_explorer_open());
     {
         let view = app.view();
-        assert_eq!(view.overlay.sidebar, vec!["\u{E73E} a.md", "\u{E73E} b.md"]);
+        assert_eq!(
+            view.overlay
+                .sidebar
+                .iter()
+                .map(SidebarRow::text)
+                .collect::<Vec<_>>(),
+            vec!["\u{E73E} a.md", "\u{E73E} b.md"]
+        );
         assert_eq!(view.overlay.sidebar_selected, 0);
     }
     app.handle_event(key(KC::Down)).expect("down");
@@ -813,7 +821,12 @@ fn explorer_toggle_navigate_and_enter_opens_file() {
     assert_eq!(app.buffer_text(), "bbb");
     assert_eq!(app.path(), Some(&dir.join("b.md")));
     assert_eq!(
-        app.view().overlay.sidebar,
+        app.view()
+            .overlay
+            .sidebar
+            .iter()
+            .map(SidebarRow::text)
+            .collect::<Vec<_>>(),
         vec!["\u{E73E} a.md", "\u{E73E} b.md"]
     );
     assert_eq!(app.view().overlay.sidebar_selected, 1);
@@ -840,7 +853,12 @@ fn explorer_can_start_open_with_explorer_open() {
         .with_explorer_open(true);
     assert!(app.is_explorer_open());
     assert_eq!(
-        app.view().overlay.sidebar,
+        app.view()
+            .overlay
+            .sidebar
+            .iter()
+            .map(SidebarRow::text)
+            .collect::<Vec<_>>(),
         vec![
             format!("{} a.txt", txt_file_icon()),
             format!("{} b.txt", txt_file_icon())
@@ -865,7 +883,12 @@ fn explorer_sidebar_indents_and_marks_directories() {
     let mut app = make_app("").with_explorer(tree);
     app.handle_event(ctrl_key('e')).expect("open");
     assert_eq!(
-        app.view().overlay.sidebar,
+        app.view()
+            .overlay
+            .sidebar
+            .iter()
+            .map(SidebarRow::text)
+            .collect::<Vec<_>>(),
         vec![
             "\u{F07C} src/".to_string(),
             format!("  {} main.rs", rs_file_icon()),
@@ -1096,7 +1119,12 @@ fn explorer_left_collapses_right_expands_and_enter_toggles() {
     app.handle_event(ctrl_key('e')).expect("open");
     // Default expand-all: everything visible, `src` first.
     assert_eq!(
-        app.view().overlay.sidebar,
+        app.view()
+            .overlay
+            .sidebar
+            .iter()
+            .map(SidebarRow::text)
+            .collect::<Vec<_>>(),
         vec![
             "\u{F07C} src/".to_string(),
             format!("  {} lib.rs", rs_file_icon()),
@@ -1108,7 +1136,12 @@ fn explorer_left_collapses_right_expands_and_enter_toggles() {
     // Left collapses the selected directory.
     app.handle_event(key(KC::Left)).expect("collapse");
     assert_eq!(
-        app.view().overlay.sidebar,
+        app.view()
+            .overlay
+            .sidebar
+            .iter()
+            .map(SidebarRow::text)
+            .collect::<Vec<_>>(),
         vec![
             "\u{F07B} src/".to_string(),
             format!("{} a.txt", txt_file_icon())
@@ -1122,7 +1155,12 @@ fn explorer_left_collapses_right_expands_and_enter_toggles() {
     app.handle_event(key(KC::Enter)).expect("toggle");
     assert!(app.is_explorer_open());
     assert_eq!(
-        app.view().overlay.sidebar,
+        app.view()
+            .overlay
+            .sidebar
+            .iter()
+            .map(SidebarRow::text)
+            .collect::<Vec<_>>(),
         vec![
             "\u{F07B} src/".to_string(),
             format!("{} a.txt", txt_file_icon())
@@ -1219,7 +1257,12 @@ fn explorer_click_selects_then_second_click_on_file_opens_it() {
     assert_eq!(app.path(), Some(&other));
     assert!(app.is_explorer_open());
     assert_eq!(
-        app.view().overlay.sidebar,
+        app.view()
+            .overlay
+            .sidebar
+            .iter()
+            .map(SidebarRow::text)
+            .collect::<Vec<_>>(),
         vec![
             format!("{} a.txt", txt_file_icon()),
             "\u{E73E} other.md".to_string()
@@ -1257,7 +1300,12 @@ fn explorer_opening_file_keeps_sidebar_open_for_enter_and_second_click() {
     assert_eq!(app.buffer_text(), "bbb");
     assert_eq!(app.path(), Some(&b));
     assert_eq!(
-        app.view().overlay.sidebar,
+        app.view()
+            .overlay
+            .sidebar
+            .iter()
+            .map(SidebarRow::text)
+            .collect::<Vec<_>>(),
         vec!["\u{E73E} a.md", "\u{E73E} b.md"]
     );
     assert_eq!(app.view().overlay.sidebar_selected, 1);
@@ -1275,7 +1323,12 @@ fn explorer_opening_file_keeps_sidebar_open_for_enter_and_second_click() {
     assert_eq!(app.buffer_text(), "aaa");
     assert_eq!(app.path(), Some(&a));
     assert_eq!(
-        app.view().overlay.sidebar,
+        app.view()
+            .overlay
+            .sidebar
+            .iter()
+            .map(SidebarRow::text)
+            .collect::<Vec<_>>(),
         vec!["\u{E73E} a.md", "\u{E73E} b.md"]
     );
     assert_eq!(app.view().overlay.sidebar_selected, 0);
@@ -1295,7 +1348,12 @@ fn explorer_second_click_on_directory_toggles_it() {
     let mut app = make_app("hello").with_explorer(tree);
     app.handle_event(ctrl_key('e')).expect("open explorer");
     assert_eq!(
-        app.view().overlay.sidebar,
+        app.view()
+            .overlay
+            .sidebar
+            .iter()
+            .map(SidebarRow::text)
+            .collect::<Vec<_>>(),
         vec![
             "\u{F07C} src/".to_string(),
             format!("  {} main.rs", rs_file_icon()),
@@ -1308,7 +1366,12 @@ fn explorer_second_click_on_directory_toggles_it() {
         .expect("click selected dir");
     assert!(app.is_explorer_open());
     assert_eq!(
-        app.view().overlay.sidebar,
+        app.view()
+            .overlay
+            .sidebar
+            .iter()
+            .map(SidebarRow::text)
+            .collect::<Vec<_>>(),
         vec![
             "\u{F07B} src/".to_string(),
             format!("{} a.txt", txt_file_icon())
@@ -1587,7 +1650,12 @@ fn explorer_down_uses_visible_entries_after_collapse() {
     app.handle_event(ctrl_key('e')).expect("open");
     app.handle_event(key(KC::Enter)).expect("collapse src");
     assert_eq!(
-        app.view().overlay.sidebar,
+        app.view()
+            .overlay
+            .sidebar
+            .iter()
+            .map(SidebarRow::text)
+            .collect::<Vec<_>>(),
         vec![
             "\u{F07B} src/".to_string(),
             format!("{} a.txt", txt_file_icon()),
@@ -1711,7 +1779,12 @@ fn refresh_explorer_and_files_preserves_collapsed_state_and_stays_functional() {
     // Collapse `src` (selected row 0) via the explorer keys.
     app.handle_event(key(KC::Left)).expect("collapse src");
     assert_eq!(
-        app.view().overlay.sidebar,
+        app.view()
+            .overlay
+            .sidebar
+            .iter()
+            .map(SidebarRow::text)
+            .collect::<Vec<_>>(),
         vec![
             "\u{F07B} src/".to_string(),
             format!("{} a.txt", txt_file_icon())
@@ -1741,7 +1814,12 @@ fn refresh_explorer_and_files_preserves_collapsed_state_and_stays_functional() {
     // selection stays on `src/` (row 0), sidebar still shown.
     assert!(app.is_explorer_open());
     assert_eq!(
-        app.view().overlay.sidebar,
+        app.view()
+            .overlay
+            .sidebar
+            .iter()
+            .map(SidebarRow::text)
+            .collect::<Vec<_>>(),
         vec![
             "\u{F07B} src/".to_string(),
             format!("{} a.txt", txt_file_icon()),
@@ -1774,7 +1852,12 @@ fn refresh_explorer_and_files_without_previous_explorer_expands_all() {
     app.refresh_explorer_and_files(tree, vec![root.join("src/main.rs")]);
     app.handle_event(ctrl_key('e')).expect("open explorer");
     assert_eq!(
-        app.view().overlay.sidebar,
+        app.view()
+            .overlay
+            .sidebar
+            .iter()
+            .map(SidebarRow::text)
+            .collect::<Vec<_>>(),
         vec![
             "\u{F07C} src/".to_string(),
             format!("  {} main.rs", rs_file_icon())
@@ -2074,7 +2157,12 @@ fn file_icons_on_by_default_sidebar_uses_nerd_font_glyphs() {
     assert!(app.config().editor.file_icons, "icons on by default");
     app.handle_event(ctrl_key('e')).expect("open explorer");
     assert_eq!(
-        app.view().overlay.sidebar,
+        app.view()
+            .overlay
+            .sidebar
+            .iter()
+            .map(SidebarRow::text)
+            .collect::<Vec<_>>(),
         vec![
             "\u{F07C} src/".to_string(),
             format!("  {} main.rs", rs_file_icon()),
@@ -2084,11 +2172,16 @@ fn file_icons_on_by_default_sidebar_uses_nerd_font_glyphs() {
     // Collapsing `src` (selected row 0) flips it to the closed glyph.
     app.handle_event(key(KC::Left)).expect("collapse src");
     assert_eq!(
-        app.view().overlay.sidebar,
+        app.view()
+            .overlay
+            .sidebar
+            .iter()
+            .map(SidebarRow::text)
+            .collect::<Vec<_>>(),
         vec!["\u{F07B} src/".to_string(), "\u{E73E} note.md".to_string()]
     );
     assert!(
-        app.view().overlay.sidebar[0].starts_with('\u{F07B}'),
+        app.view().overlay.sidebar[0].text().starts_with('\u{F07B}'),
         "collapsed dir line must start with U+F07B: {:?}",
         app.view().overlay.sidebar
     );
@@ -2112,11 +2205,24 @@ fn file_icons_off_sidebar_shows_plain_names() {
     assert!(!app.config().editor.file_icons);
     app.handle_event(ctrl_key('e')).expect("open explorer");
     assert_eq!(
-        app.view().overlay.sidebar,
+        app.view()
+            .overlay
+            .sidebar
+            .iter()
+            .map(SidebarRow::text)
+            .collect::<Vec<_>>(),
         vec!["src/", "  main.rs", "note.md"]
     );
     app.handle_event(key(KC::Left)).expect("collapse src");
-    assert_eq!(app.view().overlay.sidebar, vec!["src/", "note.md"]);
+    assert_eq!(
+        app.view()
+            .overlay
+            .sidebar
+            .iter()
+            .map(SidebarRow::text)
+            .collect::<Vec<_>>(),
+        vec!["src/", "note.md"]
+    );
 }
 
 #[test]
@@ -2166,7 +2272,7 @@ fn toggling_expansion_flips_folder_glyph_in_sidebar_view() {
     app.handle_event(ctrl_key('e')).expect("open explorer");
     // Expand-all wiring: `src` starts expanded (folder-open glyph).
     assert_eq!(
-        app.view().overlay.sidebar[0],
+        app.view().overlay.sidebar[0].text(),
         "\u{F07C} src/".to_string(),
         "expanded dir must use U+F07C"
     );
@@ -2174,14 +2280,14 @@ fn toggling_expansion_flips_folder_glyph_in_sidebar_view() {
     app.handle_event(key(KC::Enter)).expect("toggle collapse");
     assert!(app.is_explorer_open());
     assert_eq!(
-        app.view().overlay.sidebar[0],
+        app.view().overlay.sidebar[0].text(),
         "\u{F07B} src/".to_string(),
         "collapsed dir must use U+F07B"
     );
     // Toggling again flips back to folder-open.
     app.handle_event(key(KC::Enter)).expect("toggle expand");
     assert_eq!(
-        app.view().overlay.sidebar[0],
+        app.view().overlay.sidebar[0].text(),
         "\u{F07C} src/".to_string(),
         "re-expanded dir must use U+F07C again"
     );

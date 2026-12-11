@@ -7,7 +7,7 @@ use tide_buffer_api::TextBuffer;
 use tide_hit_test::position_of_source;
 use tide_layout::LayoutOptions;
 use tide_markdown_api::MarkdownParser;
-use tide_render_model::{OverlayData, PaletteData, RenderModel};
+use tide_render_model::{OverlayData, PaletteData, RenderModel, SidebarRow};
 use tide_text::{grapheme_at_byte, grapheme_to_byte};
 use tide_types::ByteOffset;
 
@@ -38,11 +38,13 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                 Some(_tree) => {
                     let flat = self.visible_explorer_entries();
                     let file_icons = self.config.editor.file_icons;
-                    let lines: Vec<String> = flat
+                    let active_path = self.path().cloned();
+                    let modified = self.is_modified();
+                    let rows: Vec<SidebarRow> = flat
                         .iter()
                         .map(|entry| {
                             let indent = "  ".repeat(entry.depth.saturating_sub(1));
-                            if file_icons {
+                            let text = if file_icons {
                                 if entry.is_dir {
                                     let icon = tide_explorer::folder_icon(
                                         self.explorer_expansion.is_expanded(&entry.path),
@@ -56,15 +58,22 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                                 format!("{indent}{}/", entry.name)
                             } else {
                                 format!("{indent}{}", entry.name)
+                            };
+                            let is_active = active_path.as_deref() == Some(entry.path.as_path());
+                            SidebarRow {
+                                segments: vec![(text, "text".to_owned())],
+                                is_dir: entry.is_dir,
+                                is_active,
+                                is_modified: is_active && modified,
                             }
                         })
                         .collect();
-                    let selected = if lines.is_empty() {
+                    let selected = if rows.is_empty() {
                         0
                     } else {
-                        self.explorer_selected.min(lines.len() - 1)
+                        self.explorer_selected.min(rows.len() - 1)
                     };
-                    (lines, selected)
+                    (rows, selected)
                 }
                 None => (Vec::new(), 0),
             }
@@ -152,6 +161,9 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         self.document = self.parser.parse_cached(&source, self.buffer.revision())?;
         let mut options = LayoutOptions::new(usize::from(self.width.max(1)));
         options.tab_width = self.config.editor.tab_width;
+        // Phase 0 interim: pre-modal always-reveal behaviour. Phase 1 sets
+        // this from EditorMode (Insert reveals, Normal renders).
+        options.reveal_active_block = true;
         options.selection = self.selection();
         self.model = self.layout_cache.layout_cached(
             &self.document,
