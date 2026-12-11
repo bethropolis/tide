@@ -6,8 +6,8 @@ use ratatui::{
     text::{Line as UiLine, Span as UiSpan},
     widgets::Paragraph,
 };
-use tide_render_model::{OverlayData, RenderModel, sidebar_width, visible_window};
-use tide_theme::{Theme, style_name};
+use tide_render_model::{OverlayData, RenderModel, Span, sidebar_width, visible_window};
+use tide_theme::{Style, Theme, style_name};
 
 use crate::palette::draw_palette;
 use crate::style::to_ratatui;
@@ -83,7 +83,7 @@ pub fn draw(frame: &mut Frame, model: &RenderModel, theme: &Theme, params: &Fram
             }
             spans.push(UiSpan::styled(
                 span.text.clone(),
-                to_ratatui(theme.style(&span.style)),
+                to_ratatui(span_style(theme, span)),
             ));
         }
         ui_lines.push(UiLine::from(spans));
@@ -124,6 +124,23 @@ pub fn draw(frame: &mut Frame, model: &RenderModel, theme: &Theme, params: &Fram
             frame.set_cursor_position(Position { x, y });
         }
     }
+}
+
+/// Resolves a model span's composed styles, weakest to strongest
+/// (`styles[0]` is weakest; otherwise `style == styles.last()`).
+/// An empty `styles` falls back to the single `style` field.
+/// Folding via [`Style::overlay`] unions attributes and lets later
+/// foreground/background win when set. Layout currently emits
+/// `styles == ["selection"]` for selected runs, so those fold to
+/// exactly the selection style — the previous look, unchanged.
+fn span_style(theme: &Theme, span: &Span) -> Style {
+    let mut styles = span.styles.iter();
+    let Some(first) = styles.next() else {
+        return theme.style(&span.style);
+    };
+    styles.fold(theme.style(first), |acc, next| {
+        acc.overlay(theme.style(next))
+    })
 }
 
 fn sidebar_lines(
@@ -271,6 +288,65 @@ mod tests {
                 .modifier
                 .contains(ratatui::style::Modifier::REVERSED)
         );
+    }
+
+    #[test]
+    fn composed_styles_fold_weakest_to_strongest() {
+        use ratatui::style::{Color, Modifier};
+        use tide_theme::{Attributes, Style};
+
+        // Built-in `emphasis`/`strong` share a foreground, so give
+        // emphasis a distinct one: the cell fg then proves the
+        // strongest (last) style wins, not just that both applied.
+        let theme = Theme::dark()
+            .with_style(
+                style_name::EMPHASIS,
+                Style::fg((1, 2, 3)).with_attributes(Attributes::ITALIC),
+            )
+            .with_style(
+                style_name::STRONG,
+                Style::fg((4, 5, 6)).with_attributes(Attributes::BOLD),
+            );
+        let mut composed = span("hi", style_name::STRONG);
+        composed.styles = vec![
+            style_name::EMPHASIS.to_owned(),
+            style_name::STRONG.to_owned(),
+        ];
+        let model = model_with(vec![Line::with_spans(vec![composed])], 20);
+        let overlay = OverlayData::default();
+        let buffer = draw_with(TestBackend::new(20, 4), &model, &theme, &params(&overlay));
+        assert_eq!(buffer[(0, 0)].symbol(), "h");
+        assert_eq!(buffer[(1, 0)].symbol(), "i");
+        for x in 0..2_u16 {
+            let cell = &buffer[(x, 0)];
+            assert!(
+                cell.modifier.contains(Modifier::BOLD | Modifier::ITALIC),
+                "cell {x} modifier {:?} must union BOLD+ITALIC",
+                cell.modifier
+            );
+            assert_eq!(cell.fg, Color::Rgb(4, 5, 6));
+        }
+    }
+
+    #[test]
+    fn empty_styles_falls_back_to_style_field() {
+        use ratatui::style::{Color, Modifier};
+
+        let mut fallback = span("hi", style_name::STRONG);
+        fallback.styles = Vec::new();
+        let model = model_with(vec![Line::with_spans(vec![fallback])], 20);
+        let overlay = OverlayData::default();
+        let theme = Theme::dark();
+        let buffer = draw_with(TestBackend::new(20, 4), &model, &theme, &params(&overlay));
+        assert_eq!(buffer[(0, 0)].symbol(), "h");
+        let strong_fg = theme
+            .style(style_name::STRONG)
+            .foreground
+            .expect("strong fg");
+        let cell = &buffer[(0, 0)];
+        assert!(cell.modifier.contains(Modifier::BOLD));
+        assert!(!cell.modifier.contains(Modifier::ITALIC));
+        assert_eq!(cell.fg, Color::Rgb(strong_fg.0, strong_fg.1, strong_fg.2));
     }
 
     #[test]
