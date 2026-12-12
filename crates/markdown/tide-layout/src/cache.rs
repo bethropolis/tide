@@ -189,6 +189,15 @@ struct LayoutCacheKey {
     images: u64,
     /// Whether block images slot as pixels or cards.
     image_mode: LayoutImageMode,
+    /// Plain-text (code file) mode: changes the whole layout shape.
+    plain_text: bool,
+    /// Syntax hint used in plain-text mode; different hints can
+    /// highlight differently, so it is part of the identity.
+    plain_language: Option<String>,
+    /// Blank cells before content (and before the plain-mode gutter).
+    left_padding: usize,
+    /// Blank cells reserved after content.
+    right_padding: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -312,6 +321,10 @@ impl LayoutCache {
             syntax_epoch,
             images: images_hash(&opts.images),
             image_mode: opts.image_mode,
+            plain_text: opts.plain_text,
+            plain_language: opts.plain_language.clone(),
+            left_padding: opts.left_padding,
+            right_padding: opts.right_padding,
         };
         if let Some(index) = self.entries.iter().position(|entry| entry.key == key) {
             self.hits = self.hits.saturating_add(1);
