@@ -127,32 +127,48 @@ fn watched_dir_for(file: &Path) -> PathBuf {
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
 }
 
-/// Re-aims `watcher` at `current_path`'s parent directory.
+/// The directory to watch, as `(path, recursive)`: the explorer tree
+/// root watched recursively when a tree is wired (it is fixed at
+/// startup, so this normally never changes after the first aim);
+/// otherwise the bound file's parent directory watched
+/// non-recursively (the legacy fallback, see [`watched_dir_for`]);
+/// otherwise nothing.
+fn watcher_target(
+    tree_root: Option<&Path>,
+    current_file: Option<&Path>,
+) -> Option<(PathBuf, bool)> {
+    if let Some(root) = tree_root {
+        return Some((root.to_path_buf(), true));
+    }
+    current_file.map(|file| (watched_dir_for(file), false))
+}
+
+/// Re-aims `watcher` at `desired` (see [`watcher_target`]).
 ///
-/// `watched_dir` tracks the directory currently being watched
-/// (`None` when nothing is watched). When the desired directory
-/// differs, the old one is unwatched and the new one watched
-/// (non-recursive). Watch/unwatch failures are non-fatally ignored —
-/// exactly like startup — and a failed `watch` leaves `watched_dir`
-/// as `None` so the next loop iteration retries it. When the desired
-/// directory is unchanged (including a different file in the same
-/// directory, or no path and nothing watched) this is a no-op.
+/// `watched` tracks the `(path, recursive)` pair currently being
+/// watched (`None` when nothing is watched). When the desired pair
+/// differs — including a recursiveness-only change for the same path —
+/// the old path is unwatched and the new one watched. Watch/unwatch
+/// failures are non-fatally ignored — exactly like startup — and a
+/// failed `watch` leaves `watched` as `None` so the next loop
+/// iteration retries it. When the desired pair is unchanged
+/// (including a different file under the same tree root, or no target
+/// and nothing watched) this is a no-op.
 fn reaim_watcher<W: tide_watch_api::Watcher>(
     watcher: &mut W,
-    watched_dir: &mut Option<PathBuf>,
-    current_path: Option<&Path>,
+    watched: &mut Option<(PathBuf, bool)>,
+    desired: Option<(PathBuf, bool)>,
 ) {
-    let desired = current_path.map(watched_dir_for);
-    if desired == *watched_dir {
+    if desired == *watched {
         return;
     }
-    if let Some(old) = watched_dir.take() {
+    if let Some((old, _)) = watched.take() {
         let _ = watcher.unwatch(&old);
     }
-    if let Some(dir) = desired
-        && watcher.watch(&dir, false).is_ok()
+    if let Some((path, recursive)) = desired
+        && watcher.watch(&path, recursive).is_ok()
     {
-        *watched_dir = Some(dir);
+        *watched = Some((path, recursive));
     }
 }
 
@@ -250,30 +266,48 @@ fn run(
     let mut app = build_app_with_config(path.clone(), config, width, height)
         .context("failed to build editor")?;
 
-    // Filesystem watcher: created when the backend is available, then
-    // aimed at the opened file's parent directory (non-recursive). Watch
-    // failures are non-fatal — editing continues without auto-reload.
-    // `watched_dir` tracks what is actually being watched so the loop
-    // below can re-aim when `app.path()` changes (e.g. opening a file
-    // from the palette/explorer in another directory).
-    let (mut watcher, receiver) = match tide_bootstrap::watcher() {
+    // Filesystem watcher: created when the backend is available,
+    // filtered for the explorer root it will watch, then aimed at
+    // that root recursively (see `watcher_target` for the fallback
+    // when no tree is wired). The root is the startup tree's root, or
+    // `explorer_root` of the bound file (the cwd when unbound).
+    // Creation/watch failures are non-fatal — editing continues
+    // without auto-reload. `watched_target` tracks what is actually
+    // being watched so the loop below can re-aim when the target
+    // changes (the tree root is fixed at startup, so normally it
+    // does not; the bound-file fallback can move when a file is
+    // opened from the palette/explorer in another directory).
+    let watch_root = app
+        .explorer_tree()
+        .map(|tree| tree.root().to_path_buf())
+        .unwrap_or_else(|| tide_bootstrap::explorer_root(app.path().map(PathBuf::as_path)));
+    let (mut watcher, receiver) = match tide_bootstrap::watcher_for_root(&watch_root) {
         Ok((watcher, receiver)) => (Some(watcher), Some(receiver)),
         Err(_) => (None, None),
     };
-    let mut watched_dir: Option<PathBuf> = None;
+    let mut watched_target: Option<(PathBuf, bool)> = None;
     // Watch events are coalesced per loop iteration: all currently
     // queued events are pushed in and drained once, so a burst of
     // backend events for one logical change triggers at most one
     // reload check instead of one per event. The receiver is a plain
     // `std::sync::mpsc::Receiver` (`tide_watch_api::WatchReceiver`),
     // so `try_recv` draining composes directly with the coalescer.
+    // Burst coalescing therefore rides the 200 ms poll timeout below
+    // rather than a dedicated debounce timer (guide §10.6 suggests
+    // ~75 ms as a starting point); no extra sleep is added for it.
     let mut coalescer = tide_watch_api::EventCoalescer::new();
 
     loop {
-        // Re-aim each iteration in case the event handler (or an
-        // external-change reload) changed the bound path.
+        // Re-aim each iteration from current app state, in case the
+        // event handler changed the bound path. The tree root is
+        // fixed at startup, so with a tree wired this is a no-op
+        // after the first aim.
         if let Some(watcher) = &mut watcher {
-            reaim_watcher(watcher, &mut watched_dir, app.path().map(PathBuf::as_path));
+            let target = watcher_target(
+                app.explorer_tree().map(|tree| tree.root()),
+                app.path().map(PathBuf::as_path),
+            );
+            reaim_watcher(watcher, &mut watched_target, target);
         }
         {
             let view = app.view();
@@ -323,35 +357,42 @@ fn run(
             }
         }
 
-        if let Some(receiver) = &receiver
-            && let Some(current) = app.path().cloned()
-        {
+        // Drain whenever a receiver exists, even with no file bound
+        // (e.g. a directory launch): tree/list refresh below is not
+        // gated on `app.path()`, so bursts cannot accumulate unseen
+        // in the channel until a file is opened.
+        if let Some(receiver) = &receiver {
             while let Ok(watch_event) = receiver.try_recv() {
                 coalescer.push(watch_event);
             }
             let events = coalescer.drain();
             if !events.is_empty() {
-                // Any path in the watched directory (not just the
-                // current file) may have been created/deleted/renamed,
-                // so rebuild the explorer tree + palette file list
-                // and apply them, preserving expansion/selection (see
+                // Any path in the watched tree (not just the current
+                // file) may have been created/deleted/renamed, so
+                // rebuild the explorer tree + palette file list and
+                // apply them, preserving expansion/selection (see
                 // `App::refresh_explorer_and_files`). The existing
                 // tree's root is the startup root (cwd / directory /
                 // file-parent chosen at launch) and is preserved
                 // across refreshes — only when no tree is wired does
-                // the refresh fall back to the current file's parent.
-                // A failed rebuild (`None`) is non-fatal: the old
-                // lists are kept.
+                // the refresh fall back to `explorer_root` of the
+                // bound file (or the cwd when unbound). A failed
+                // rebuild (`None`) is non-fatal: the old lists are
+                // kept.
                 let root = app
                     .explorer_tree()
                     .map(|tree| tree.root().to_path_buf())
-                    .unwrap_or_else(|| tide_bootstrap::explorer_root(Some(&current)));
+                    .unwrap_or_else(|| {
+                        tide_bootstrap::explorer_root(app.path().map(PathBuf::as_path))
+                    });
                 if let Some((tree, files)) = tide_bootstrap::rebuild_explorer_and_files(&root) {
                     app.refresh_explorer_and_files(tree, files);
                 }
-                // Current-file reload semantics are unchanged and
-                // still trigger only on a current-file match.
-                if events_match_current(&events, &current) {
+                // Current-file reload semantics are unchanged: only
+                // a bound file, and only on a current-file match.
+                if let Some(current) = app.path().cloned()
+                    && events_match_current(&events, &current)
+                {
                     app.handle_external_change()
                         .context("failed to reload externally changed file")?;
                 }
@@ -427,20 +468,97 @@ mod tests {
     }
 
     #[test]
-    fn reaim_watches_initial_then_unwatches_old_and_watches_new() {
-        let mut watcher = StubWatcher::default();
-        let mut watched: Option<PathBuf> = None;
+    fn watcher_target_matrix_tree_wins_then_file_parent_then_none() {
+        // Tree root wins over any bound file, watched recursively.
+        assert_eq!(
+            watcher_target(
+                Some(Path::new("/root")),
+                Some(Path::new("/elsewhere/note.md"))
+            ),
+            Some((PathBuf::from("/root"), true))
+        );
+        assert_eq!(
+            watcher_target(Some(Path::new("/root")), None),
+            Some((PathBuf::from("/root"), true))
+        );
+        // No tree: the bound file's parent, non-recursively (bare
+        // relative filenames still root at `.` via `watched_dir_for`).
+        assert_eq!(
+            watcher_target(None, Some(Path::new("/a/b/note.md"))),
+            Some((PathBuf::from("/a/b"), false))
+        );
+        assert_eq!(
+            watcher_target(None, Some(Path::new("note.md"))),
+            Some((PathBuf::from("."), false))
+        );
+        // Neither: nothing to watch.
+        assert_eq!(watcher_target(None, None), None);
+    }
 
-        reaim_watcher(&mut watcher, &mut watched, Some(Path::new("/a/note.md")));
-        assert_eq!(watched, Some(PathBuf::from("/a")));
+    #[test]
+    fn reaim_watches_tree_root_recursively() {
+        let mut watcher = StubWatcher::default();
+        let mut watched: Option<(PathBuf, bool)> = None;
+
+        reaim_watcher(
+            &mut watcher,
+            &mut watched,
+            watcher_target(
+                Some(Path::new("/root")),
+                Some(Path::new("/elsewhere/note.md")),
+            ),
+        );
+        assert_eq!(watched, Some((PathBuf::from("/root"), true)));
+        assert_eq!(watcher.calls, vec!["watch /root recursive=true"]);
+
+        // A different bound file does not move the target: the tree
+        // root is fixed, so re-aiming is a no-op (no calls).
+        reaim_watcher(
+            &mut watcher,
+            &mut watched,
+            watcher_target(
+                Some(Path::new("/root")),
+                Some(Path::new("/root/src/other.md")),
+            ),
+        );
+        assert_eq!(watcher.calls.len(), 1);
+
+        // No tree and no file: unwatches and watches nothing.
+        reaim_watcher(&mut watcher, &mut watched, watcher_target(None, None));
+        assert_eq!(
+            watcher.calls.last().map(String::as_str),
+            Some("unwatch /root")
+        );
+        assert_eq!(watched, None);
+    }
+
+    #[test]
+    fn reaim_watches_file_parent_non_recursively_when_no_tree() {
+        let mut watcher = StubWatcher::default();
+        let mut watched: Option<(PathBuf, bool)> = None;
+
+        reaim_watcher(
+            &mut watcher,
+            &mut watched,
+            watcher_target(None, Some(Path::new("/a/note.md"))),
+        );
+        assert_eq!(watched, Some((PathBuf::from("/a"), false)));
         assert_eq!(watcher.calls, vec!["watch /a recursive=false"]);
 
         // Same directory, different file: no calls.
-        reaim_watcher(&mut watcher, &mut watched, Some(Path::new("/a/other.md")));
+        reaim_watcher(
+            &mut watcher,
+            &mut watched,
+            watcher_target(None, Some(Path::new("/a/other.md"))),
+        );
         assert_eq!(watcher.calls.len(), 1);
 
         // New directory: unwatch old, watch new.
-        reaim_watcher(&mut watcher, &mut watched, Some(Path::new("/b/note.md")));
+        reaim_watcher(
+            &mut watcher,
+            &mut watched,
+            watcher_target(None, Some(Path::new("/b/note.md"))),
+        );
         assert_eq!(
             watcher.calls,
             vec![
@@ -449,12 +567,40 @@ mod tests {
                 "watch /b recursive=false"
             ]
         );
-        assert_eq!(watched, Some(PathBuf::from("/b")));
+        assert_eq!(watched, Some((PathBuf::from("/b"), false)));
 
         // No path: unwatches and watches nothing.
-        reaim_watcher(&mut watcher, &mut watched, None);
+        reaim_watcher(&mut watcher, &mut watched, watcher_target(None, None));
         assert_eq!(watcher.calls.last().map(String::as_str), Some("unwatch /b"));
         assert_eq!(watched, None);
+    }
+
+    #[test]
+    fn reaim_rewatches_when_recursiveness_changes_for_same_path() {
+        let mut watcher = StubWatcher::default();
+        let mut watched: Option<(PathBuf, bool)> = None;
+
+        // Legacy fallback first: /a non-recursively.
+        reaim_watcher(
+            &mut watcher,
+            &mut watched,
+            watcher_target(None, Some(Path::new("/a/note.md"))),
+        );
+        // The same path as a tree root must be re-watched recursively.
+        reaim_watcher(
+            &mut watcher,
+            &mut watched,
+            watcher_target(Some(Path::new("/a")), Some(Path::new("/a/note.md"))),
+        );
+        assert_eq!(
+            watcher.calls,
+            vec![
+                "watch /a recursive=false",
+                "unwatch /a",
+                "watch /a recursive=true"
+            ]
+        );
+        assert_eq!(watched, Some((PathBuf::from("/a"), true)));
     }
 
     #[test]
@@ -463,12 +609,20 @@ mod tests {
             fail_watch: true,
             ..StubWatcher::default()
         };
-        let mut watched: Option<PathBuf> = None;
-        reaim_watcher(&mut watcher, &mut watched, Some(Path::new("/a/note.md")));
+        let mut watched: Option<(PathBuf, bool)> = None;
+        reaim_watcher(
+            &mut watcher,
+            &mut watched,
+            watcher_target(Some(Path::new("/root")), None),
+        );
         assert_eq!(watched, None, "failed watch must not mark watched");
         watcher.fail_watch = false;
-        reaim_watcher(&mut watcher, &mut watched, Some(Path::new("/a/note.md")));
-        assert_eq!(watched, Some(PathBuf::from("/a")));
+        reaim_watcher(
+            &mut watcher,
+            &mut watched,
+            watcher_target(Some(Path::new("/root")), None),
+        );
+        assert_eq!(watched, Some((PathBuf::from("/root"), true)));
     }
 
     #[test]

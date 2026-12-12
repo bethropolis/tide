@@ -484,6 +484,31 @@ pub fn watcher()
     NotifyWatcher::open(tide_watch_api::WatchFilter::default())
 }
 
+/// Watch filter for a recursively watched explorer root: accept every
+/// kind and path except those equal to or under the noisy directories
+/// `root/.git`, `root/target`, and `root/node_modules` (path-less
+/// events always pass; see `WatchFilter::accepts`).
+///
+/// `WatchFilter::excluding` accumulates — each call pushes onto its
+/// excluded-prefix list — so the three chained calls retain all three
+/// prefixes; no `under` restriction is set.
+#[must_use]
+pub fn explorer_watch_filter(root: &Path) -> tide_watch_api::WatchFilter {
+    tide_watch_api::WatchFilter::new()
+        .excluding(root.join(".git"))
+        .excluding(root.join("target"))
+        .excluding(root.join("node_modules"))
+}
+
+/// Filesystem watcher for `root` (notify behind `tide-watch-api`),
+/// filtered by [`explorer_watch_filter`], with its event channel
+/// receiver.
+pub fn watcher_for_root(
+    root: &Path,
+) -> Result<(NotifyWatcher, tide_watch_api::WatchReceiver), tide_watch_api::WatchError> {
+    NotifyWatcher::open(explorer_watch_filter(root))
+}
+
 /// Draws one frame through the Ratatui adapter.
 ///
 /// Bootstrap is the composition root, so naming the concrete `Frame` type
@@ -650,6 +675,55 @@ mod tests {
         // A missing root rebuilds to None (callers keep old lists).
         assert!(rebuild_explorer_and_files(&dir.join("missing")).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explorer_watch_filter_excludes_noisy_dirs_and_accepts_the_rest() {
+        use tide_watch_api::{WatchEvent, WatchKind};
+
+        let root = Path::new("/proj");
+        let filter = explorer_watch_filter(root);
+        let event =
+            |kind, paths: &[&str]| WatchEvent::new(kind, paths.iter().map(PathBuf::from).collect());
+
+        // All three chained `.excluding()` calls accumulate, in order.
+        assert_eq!(
+            filter.excluded_prefixes(),
+            [
+                PathBuf::from("/proj/.git"),
+                PathBuf::from("/proj/target"),
+                PathBuf::from("/proj/node_modules"),
+            ]
+            .as_slice()
+        );
+        assert_eq!(filter.under_prefix(), None);
+
+        // Events equal to or under a noisy directory are rejected,
+        // whatever their kind.
+        for noisy in [
+            "/proj/.git",
+            "/proj/.git/config",
+            "/proj/target",
+            "/proj/target/debug/tide",
+            "/proj/node_modules",
+            "/proj/node_modules/pkg/index.js",
+        ] {
+            assert!(
+                !filter.accepts(&event(WatchKind::Changed, &[noisy])),
+                "{noisy:?} must be filtered out"
+            );
+        }
+
+        // Ordinary paths under the root (and, accept-all, elsewhere)
+        // are accepted, as is a path merely sharing a textual prefix
+        // with an excluded directory (`targetx` is not under `target`).
+        assert!(filter.accepts(&event(WatchKind::Created, &["/proj/src/a.md"])));
+        assert!(filter.accepts(&event(WatchKind::Removed, &["/proj/README.md"])));
+        assert!(filter.accepts(&event(WatchKind::Changed, &["/proj/targetx"])));
+        assert!(filter.accepts(&event(WatchKind::Changed, &["/elsewhere/a.md"])));
+
+        // Path-less (rescan) events pass path filters.
+        assert!(filter.accepts(&event(WatchKind::Other, &[])));
     }
 
     #[test]
