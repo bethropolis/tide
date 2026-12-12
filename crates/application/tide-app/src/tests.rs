@@ -130,6 +130,51 @@ fn typing_inserts_and_backspace_deletes_grapheme() {
 }
 
 #[test]
+fn cursor_grapheme_navigation_across_clusters_lines_and_edges() {
+    // Cursor movement/deletion resolve grapheme boundaries through
+    // the buffer (`grapheme_before`/`grapheme_after`), including
+    // the `None` cases at the document edges where the former
+    // snapshot helpers returned their 0 / len sentinels.
+    let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+    let source = format!("a{family}\r\nb e\u{301}\u{302}\n");
+    let mut app = make_app(&source);
+    // Left at the document start stays at 0.
+    app.handle_event(key(KC::Left)).expect("left at start");
+    assert_eq!(app.cursor_byte(), 0);
+    // Right over 'a', then over the whole ZWJ family as one grapheme.
+    app.handle_event(key(KC::Right)).expect("right");
+    app.handle_event(key(KC::Right)).expect("right");
+    assert_eq!(app.cursor_byte(), 1 + family.len());
+    // Right crosses the CRLF as a single grapheme.
+    app.handle_event(key(KC::Right)).expect("right over crlf");
+    assert_eq!(app.cursor_byte(), 1 + family.len() + 2);
+    // Backspace at the line start deletes the CRLF grapheme.
+    app.handle_event(key(KC::Backspace))
+        .expect("backspace crlf");
+    assert_eq!(app.buffer_text(), format!("a{family}b e\u{301}\u{302}\n"));
+    assert_eq!(app.cursor_byte(), 1 + family.len());
+    // Right over 'b' and the space, then Delete removes the
+    // combining sequence (e + two marks) as one grapheme.
+    app.handle_event(key(KC::Right)).expect("right");
+    app.handle_event(key(KC::Right)).expect("right");
+    app.handle_event(key(KC::Delete))
+        .expect("delete combining cluster");
+    assert_eq!(app.buffer_text(), format!("a{family}b \n"));
+    // Right to EOF, then Right again stays; Delete at EOF is a no-op.
+    app.handle_event(key(KC::Right)).expect("right to eof");
+    assert_eq!(app.cursor_byte(), app.buffer_text().len());
+    app.handle_event(key(KC::Right)).expect("right past eof");
+    app.handle_event(key(KC::Delete)).expect("delete at eof");
+    assert_eq!(app.buffer_text(), format!("a{family}b \n"));
+    assert_eq!(app.cursor_byte(), app.buffer_text().len());
+    // Backspace at EOF deletes the final newline grapheme.
+    app.handle_event(key(KC::Backspace))
+        .expect("backspace newline");
+    assert_eq!(app.buffer_text(), format!("a{family}b "));
+    assert_eq!(app.cursor_byte(), app.buffer_text().len());
+}
+
+#[test]
 fn undo_redo_via_keys() {
     let mut app = make_app("ab");
     app.handle_event(ctrl_key('z')).expect("undo noop");

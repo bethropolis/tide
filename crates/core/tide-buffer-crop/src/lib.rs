@@ -50,17 +50,23 @@ impl CropBuffer {
     fn check_point(&self, at: ByteOffset) -> Result<(), BufferError> {
         self.check(SourceRange::point(at))
     }
+
+    /// Clamps `at` to the buffer length and snaps it down to the
+    /// nearest char boundary (the snap step of the `grapheme_*`
+    /// contract), probing the rope only — no text snapshot.
+    fn snap_down_to_char_boundary(&self, at: ByteOffset) -> usize {
+        let mut at = at.get().min(self.byte_len());
+        while at > 0 && !self.rope.is_char_boundary(at) {
+            at -= 1;
+        }
+        at
+    }
 }
 
-/// Clamps `at` to `text`'s byte length and snaps it down to the
-/// nearest char boundary (the snap step of the `grapheme_*` contract).
-fn snap_down_to_char_boundary(text: &str, at: ByteOffset) -> usize {
-    let mut at = at.get().min(text.len());
-    while at > 0 && !text.is_char_boundary(at) {
-        at -= 1;
-    }
-    at
-}
+/// Bytes examined past the snapped offset on the first
+/// `grapheme_after` probe; doubled until the containing cluster is
+/// fully inside the window.
+const GRAPHEME_FORWARD_WINDOW: usize = 64;
 
 impl Default for CropBuffer {
     fn default() -> Self {
@@ -157,32 +163,73 @@ impl TextBuffer for CropBuffer {
         }
     }
 
-    // Correctness-first full scan over a text snapshot. A windowed
-    // rope-native segmentation must prove its window edges are real
-    // grapheme boundaries before it can replace this; deferred.
+    // Windowed segmentation instead of a full-buffer snapshot +
+    // scan. Both methods segment from a true grapheme boundary:
+    // the start of the snapped offset's rope line, which is 0 or
+    // just after a '\n' (a break by UAX #29 GB4). Segmentation
+    // restarted at a true boundary reproduces full-text
+    // segmentation from there on — regional-indicator parity and
+    // ZWJ sequences never span a line break, so their state resets
+    // with the anchor. `before` windows the offset's line (the
+    // previous line when the offset is exactly at a line start);
+    // `after` starts there too and doubles its forward window
+    // until the containing cluster ends strictly inside it, so a
+    // cluster truncated by the window edge is never reported. A
+    // document whose line is the whole buffer degrades to
+    // segmenting that line's prefix — never more copying than the
+    // former full scan, and `before` never copies past the offset.
     fn grapheme_before(&self, at: ByteOffset) -> Option<ByteOffset> {
-        let text = self.text();
-        let snapped = snap_down_to_char_boundary(&text, at);
+        let snapped = self.snap_down_to_char_boundary(at);
         if snapped == 0 {
             return None;
         }
-        text.grapheme_indices(true)
-            .rev()
-            .map(|(start, _)| start)
-            .find(|&start| start < snapped)
+        let line = self.line_of_byte(ByteOffset(snapped))?;
+        let mut anchor = self.byte_of_line(line)?.get();
+        if anchor == snapped && line > 0 {
+            anchor = self.byte_of_line(line - 1)?.get();
+        }
+        let window = self
+            .slice(SourceRange {
+                start: ByteOffset(anchor),
+                end: ByteOffset(snapped),
+            })
+            .expect("line bounds and snapped offset are char boundaries");
+        window
+            .grapheme_indices(true)
+            .map(|(start, _)| anchor + start)
+            .rfind(|&start| start < snapped)
             .map(ByteOffset)
     }
 
     fn grapheme_after(&self, at: ByteOffset) -> Option<ByteOffset> {
-        let text = self.text();
-        let snapped = snap_down_to_char_boundary(&text, at);
-        if snapped >= text.len() {
+        let len = self.byte_len();
+        let snapped = self.snap_down_to_char_boundary(at);
+        if snapped >= len {
             return None;
         }
-        text.grapheme_indices(true).find_map(|(start, cluster)| {
-            let end = start + cluster.len();
-            (end > snapped).then_some(ByteOffset(end))
-        })
+        let line = self.line_of_byte(ByteOffset(snapped))?;
+        let anchor = self.byte_of_line(line)?.get();
+        let mut forward = GRAPHEME_FORWARD_WINDOW;
+        loop {
+            let mut end = snapped.saturating_add(forward).min(len);
+            while end < len && !self.rope.is_char_boundary(end) {
+                end += 1;
+            }
+            let window = self
+                .slice(SourceRange {
+                    start: ByteOffset(anchor),
+                    end: ByteOffset(end),
+                })
+                .expect("line bounds and char-aligned end are char boundaries");
+            let found = window.grapheme_indices(true).find_map(|(start, cluster)| {
+                let cluster_end = anchor + start + cluster.len();
+                (cluster_end > snapped).then_some(cluster_end)
+            });
+            if end == len || found.is_some_and(|cluster_end| cluster_end < end) {
+                return found.map(ByteOffset);
+            }
+            forward = forward.saturating_mul(2);
+        }
     }
 }
 
@@ -481,5 +528,84 @@ mod tests {
         assert_eq!(empty.slice_around(ByteOffset(99), 5), utf8_range(0, 0));
         let abc = CropBuffer::from_text("abc");
         assert_eq!(abc.slice_around(ByteOffset(3), 10), utf8_range(0, 3));
+    }
+
+    /// Reference oracle: the former full-snapshot scan, replicated
+    /// over `text` so the windowed implementation must match it at
+    /// every byte offset (including inside scalars and past EOF).
+    fn oracle_before(text: &str, at: usize) -> Option<ByteOffset> {
+        let mut snapped = at.min(text.len());
+        while snapped > 0 && !text.is_char_boundary(snapped) {
+            snapped -= 1;
+        }
+        if snapped == 0 {
+            return None;
+        }
+        text.grapheme_indices(true)
+            .map(|(start, _)| start)
+            .rfind(|&start| start < snapped)
+            .map(ByteOffset)
+    }
+
+    fn oracle_after(text: &str, at: usize) -> Option<ByteOffset> {
+        let mut snapped = at.min(text.len());
+        while snapped > 0 && !text.is_char_boundary(snapped) {
+            snapped -= 1;
+        }
+        if snapped >= text.len() {
+            return None;
+        }
+        text.grapheme_indices(true).find_map(|(start, cluster)| {
+            let end = start + cluster.len();
+            (end > snapped).then_some(ByteOffset(end))
+        })
+    }
+
+    #[test]
+    fn windowed_grapheme_boundaries_match_full_scan_oracle() {
+        // A grapheme far larger than the first forward window
+        // (200 combining marks): forces window expansion in
+        // `grapheme_after`.
+        let giant_cluster = format!("xe{}y\nnext\n", "\u{301}".repeat(200));
+        let corpora: Vec<String> = vec![
+            String::new(),
+            "a".to_owned(),
+            "\n".to_owned(),
+            "a\nb\n".to_owned(),
+            "ab\r\ncd\ref\n".to_owned(),
+            "\r\n\r\n".to_owned(),
+            // ZWJ family, skin tone, keycap, flag, on one line.
+            "a\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}b\u{1F44B}\u{1F3FD}1\u{FE0F}\u{20E3}\u{1F1FA}\u{1F1F8}c\n"
+                .to_owned(),
+            // Odd regional-indicator run at a line start (parity
+            // must count from the line start, not a window edge
+            // inside the run) and again mid-line.
+            "\u{1F1E6}\u{1F1E7}\u{1F1E8}\u{1F1E9}\u{1F1EA}\nmid \u{1F1E6}\u{1F1E7}\u{1F1E8} tail\n"
+                .to_owned(),
+            // Hangul jamo syllable plus precomposed syllable.
+            "\u{1100}\u{1161}\u{11A8}\u{AC00}\n".to_owned(),
+            // Combining marks on a short line, then a long line.
+            "e\u{301}\u{302}x\n".to_owned(),
+            format!("{}\u{1F600}\nsecond line\n", "a".repeat(300)),
+            giant_cluster,
+            // No trailing newline; cursor at EOF is exercised by
+            // the +2 offsets below.
+            "last line e\u{301}".to_owned(),
+        ];
+        for text in &corpora {
+            let buf = CropBuffer::from_text(text.clone());
+            for at in 0..=text.len() + 2 {
+                assert_eq!(
+                    buf.grapheme_before(ByteOffset(at)),
+                    oracle_before(text, at),
+                    "before mismatch at {at} in {text:?}"
+                );
+                assert_eq!(
+                    buf.grapheme_after(ByteOffset(at)),
+                    oracle_after(text, at),
+                    "after mismatch at {at} in {text:?}"
+                );
+            }
+        }
     }
 }

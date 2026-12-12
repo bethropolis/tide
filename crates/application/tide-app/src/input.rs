@@ -21,7 +21,7 @@ use tide_buffer_api::{SourceRange, TextBuffer};
 use tide_hit_test::{CellPosition, position_of_source_snapped, source_at};
 use tide_markdown_api::MarkdownParser;
 use tide_terminal_api::{KeyCode, KeyEvent, TerminalEvent};
-use tide_text::{next_grapheme_boundary, prev_grapheme_boundary};
+use tide_text::next_grapheme_boundary;
 use tide_types::ByteOffset;
 
 use crate::App;
@@ -509,8 +509,15 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                 if let Some(range) = self.selection() {
                     self.delete_selection(range)?;
                 } else {
-                    let start =
-                        prev_grapheme_boundary(&self.buffer.text(), ByteOffset(self.cursor)).get();
+                    // `grapheme_before` returns `None` exactly
+                    // where the former snapshot helper returned
+                    // its `0` sentinel; `unwrap_or(0)` preserves
+                    // that, so the guard below is unchanged.
+                    let start = self
+                        .buffer
+                        .grapheme_before(ByteOffset(self.cursor))
+                        .map(|b| b.get())
+                        .unwrap_or(0);
                     if start < self.cursor {
                         self.history.delete(
                             &mut self.buffer,
@@ -530,8 +537,11 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                 if let Some(range) = self.selection() {
                     self.delete_selection(range)?;
                 } else {
-                    let end =
-                        next_grapheme_boundary(&self.buffer.text(), ByteOffset(self.cursor)).get();
+                    let end = self
+                        .buffer
+                        .grapheme_after(ByteOffset(self.cursor))
+                        .map(|b| b.get())
+                        .unwrap_or_else(|| self.buffer.byte_len());
                     if end > self.cursor {
                         self.history.delete(
                             &mut self.buffer,
@@ -553,8 +563,11 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                     self.selection_anchor = None;
                 } else {
                     self.prepare_move(extend);
-                    self.cursor =
-                        prev_grapheme_boundary(&self.buffer.text(), ByteOffset(self.cursor)).get();
+                    self.cursor = self
+                        .buffer
+                        .grapheme_before(ByteOffset(self.cursor))
+                        .map(|b| b.get())
+                        .unwrap_or(0);
                 }
                 self.after_cursor_move()
             }
@@ -565,8 +578,11 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                     self.selection_anchor = None;
                 } else {
                     self.prepare_move(extend);
-                    self.cursor =
-                        next_grapheme_boundary(&self.buffer.text(), ByteOffset(self.cursor)).get();
+                    self.cursor = self
+                        .buffer
+                        .grapheme_after(ByteOffset(self.cursor))
+                        .map(|b| b.get())
+                        .unwrap_or_else(|| self.buffer.byte_len());
                 }
                 self.after_cursor_move()
             }
