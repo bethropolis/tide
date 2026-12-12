@@ -101,6 +101,34 @@ fn images_hash(images: &std::collections::HashMap<String, DecodedPixels>) -> u64
     hash
 }
 
+/// Deterministic hash of the ordered find-bar match ranges: the range
+/// count, then each range's start and end as little-endian bytes,
+/// through FNV-1a 64. Unlike [`collapsed_details_hash`] the ranges are
+/// *not* sorted: order is part of the identity (the app's match order
+/// drives navigation and which range is current), so a reordered set
+/// hashes differently even though it would restyle the same bytes.
+/// Same stability contract as [`collapsed_details_hash`]: not
+/// `DefaultHasher`/SipHash.
+fn search_matches_hash(matches: &[SourceRange]) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = FNV_OFFSET;
+    let mut mix = |bytes: &[u8]| {
+        for &byte in bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+    };
+    mix(&(matches.len() as u64).to_le_bytes());
+    for range in matches {
+        let start = u64::try_from(range.start.get()).unwrap_or(u64::MAX);
+        let end = u64::try_from(range.end.get()).unwrap_or(u64::MAX);
+        mix(&start.to_le_bytes());
+        mix(&end.to_le_bytes());
+    }
+    hash
+}
+
 /// Hit/miss evidence counters for a [`LayoutCache`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CacheStats {
@@ -146,6 +174,13 @@ struct LayoutCacheKey {
     /// [`collapsed_details_hash`]).
     collapsed_details: u64,
     selection: Option<SourceRange>,
+    /// Deterministic hash of the ordered find-bar match ranges (see
+    /// [`search_matches_hash`]); any match change must miss because
+    /// matches restyle spans.
+    search_matches: u64,
+    /// Current find-bar match, restyled `"search_current"` instead of
+    /// `"search_match"`.
+    search_current: Option<SourceRange>,
     syntax_present: bool,
     syntax_epoch: u64,
     /// Deterministic hash of the sorted image entries (see
@@ -271,6 +306,8 @@ impl LayoutCache {
             reveal_active_block: opts.reveal_active_block,
             collapsed_details: collapsed_details_hash(&opts.collapsed_details),
             selection: opts.selection,
+            search_matches: search_matches_hash(&opts.search_matches),
+            search_current: opts.search_current,
             syntax_present: highlighter.is_some(),
             syntax_epoch,
             images: images_hash(&opts.images),

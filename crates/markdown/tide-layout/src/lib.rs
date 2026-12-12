@@ -35,6 +35,7 @@
 mod cache;
 mod inline_style;
 mod rendered;
+mod search;
 mod selection;
 mod source_lines;
 mod spans;
@@ -49,6 +50,7 @@ use tide_types::{ByteOffset, SourceRange};
 use unicode_segmentation::UnicodeSegmentation;
 
 use rendered::rendered_lines;
+use search::apply_search;
 use selection::apply_selection;
 use source_lines::{code_card_lines, code_lines, revealed_code_lines, source_lines};
 use spans::{grapheme_width, point_span, style_name};
@@ -370,6 +372,16 @@ pub fn layout_with_syntax(
             model.lines.push(Line::new());
         }
         first_unit = false;
+        // Find-bar highlighting is applied before the selection:
+        // both restyle the same graphemes and the selection wins.
+        // Every emitted unit flows through here (table grids and
+        // fallback cell lines included); image-slot placeholder
+        // lines have no spans, so search is a no-op for them.
+        if !opts.search_matches.is_empty() || opts.search_current.is_some() {
+            for line in &mut lines {
+                apply_search(line, &opts.search_matches, opts.search_current);
+            }
+        }
         if let Some(selection) = opts.selection {
             for line in &mut lines {
                 apply_selection(line, selection);
@@ -963,6 +975,33 @@ mod tests {
             .collect()
     }
 
+    fn range(start: usize, len: usize) -> SourceRange {
+        SourceRange {
+            start: ByteOffset(start),
+            end: ByteOffset(start + len),
+        }
+    }
+
+    /// Lays out `source` at width 80 with find-bar options (and an
+    /// optional selection) applied.
+    fn lay_search(
+        source: &str,
+        matches: &[SourceRange],
+        current: Option<SourceRange>,
+        selection: Option<SourceRange>,
+    ) -> RenderModel {
+        let buf = CropBuffer::from_text(source);
+        let text = buf.text();
+        let doc = PulldownParser::new()
+            .parse(&text, buf.revision())
+            .expect("parse");
+        let mut opts = LayoutOptions::new(80);
+        opts.search_matches = matches.to_vec();
+        opts.search_current = current;
+        opts.selection = selection;
+        layout_with_syntax(&doc, &text, None, opts, None)
+    }
+
     fn byte_ranges(start: usize, text: &str) -> Vec<SourceRange> {
         let mut ranges = Vec::new();
         let mut offset = ByteOffset(start);
@@ -1432,6 +1471,43 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(joined.contains("**brave**"), "revealed: {joined:?}");
+    }
+
+    #[test]
+    fn cache_search_options_hit_and_miss() {
+        let source = "hello world";
+        let doc = parse_doc(source, Revision::INITIAL);
+        let world = range(6, 5);
+        let mut opts = LayoutOptions::new(40);
+        opts.search_matches = vec![world];
+        let mut cache = LayoutCache::new();
+
+        let _ = cached_model(&mut cache, &doc, source, None, &opts, None, 0);
+        assert_counters(&cache, 0, 1, 1);
+        let _ = cached_model(&mut cache, &doc, source, None, &opts, None, 0);
+        assert_counters(&cache, 1, 1, 1);
+
+        // An extra match range must miss.
+        let mut extra = opts.clone();
+        extra.search_matches.push(range(0, 5));
+        let _ = cached_model(&mut cache, &doc, source, None, &extra, None, 0);
+        assert_counters(&cache, 1, 2, 2);
+
+        // Changing only the current match must miss too.
+        let mut with_current = opts.clone();
+        with_current.search_current = Some(world);
+        let _ = cached_model(&mut cache, &doc, source, None, &with_current, None, 0);
+        assert_counters(&cache, 1, 3, 3);
+
+        // The match hash is ordered: the same set as `extra` in the
+        // other order must miss (the model is identical, the key is
+        // not), then hit once retained.
+        let mut reordered = opts.clone();
+        reordered.search_matches = vec![range(0, 5), world];
+        let _ = cached_model(&mut cache, &doc, source, None, &reordered, None, 0);
+        assert_counters(&cache, 1, 4, 4);
+        let _ = cached_model(&mut cache, &doc, source, None, &reordered, None, 0);
+        assert_counters(&cache, 2, 4, 4);
     }
 
     #[test]
@@ -2218,6 +2294,160 @@ mod tests {
             "an empty selection must not split any span"
         );
         assert!(spans_with_style(&with_empty, "selection").is_empty());
+    }
+
+    #[test]
+    fn search_match_restyles_and_preserves_original_styles() {
+        let source = "hello world";
+        let world = range(source.find("world").expect("world offset"), "world".len());
+        let model = lay_search(source, &[world], None, None);
+
+        // Display text is unchanged; only styles split.
+        assert_eq!(model_texts(&model), vec![source.to_owned()]);
+
+        let matched = spans_with_style(&model, "search_match");
+        assert_eq!(matched.len(), 1, "model: {model:?}");
+        assert_eq!(matched[0].text, "world");
+        assert_eq!(
+            matched[0].styles,
+            vec!["text".to_owned(), "search_match".to_owned()],
+            "the paragraph style stays weakest, search appended strongest"
+        );
+        assert_eq!(
+            matched[0].grapheme_sources,
+            byte_ranges(world.start.get(), "world")
+        );
+
+        // The untouched prefix keeps its original span fields.
+        let plain = &model.lines[0].spans[0];
+        assert_eq!(plain.text, "hello ");
+        assert_eq!(plain.style, "text");
+        assert_eq!(plain.styles, vec!["text".to_owned()]);
+    }
+
+    #[test]
+    fn search_current_takes_precedence_over_other_matches() {
+        let source = "alpha beta gamma";
+        let alpha = range(source.find("alpha").expect("alpha"), "alpha".len());
+        let beta = range(source.find("beta").expect("beta"), "beta".len());
+        let model = lay_search(source, &[alpha, beta], Some(beta), None);
+
+        let current = spans_with_style(&model, "search_current");
+        assert_eq!(current.len(), 1, "model: {model:?}");
+        assert_eq!(current[0].text, "beta");
+
+        let matched = spans_with_style(&model, "search_match");
+        assert_eq!(matched.len(), 1, "model: {model:?}");
+        assert_eq!(matched[0].text, "alpha");
+    }
+
+    #[test]
+    fn empty_search_matches_is_a_noop() {
+        let source = "hello world";
+        let with_empty = lay_search(source, &[], None, None);
+        let without = lay(source, None, 80);
+        assert_eq!(with_empty, without);
+        assert!(spans_with_style(&with_empty, "search_match").is_empty());
+        assert!(spans_with_style(&with_empty, "search_current").is_empty());
+    }
+
+    #[test]
+    fn search_restyle_preserves_link_destination() {
+        let source = "See [example](https://example.com) end";
+        let example = range(source.find("example").expect("example"), "example".len());
+        let model = lay_search(source, &[example], None, None);
+
+        let link = spans_with_style(&model, "search_match");
+        assert_eq!(link.len(), 1, "model: {model:?}");
+        assert_eq!(link[0].text, "example");
+        assert_eq!(
+            link[0].styles,
+            vec![
+                "text".to_owned(),
+                "link".to_owned(),
+                "search_match".to_owned()
+            ]
+        );
+        assert_eq!(
+            link[0].destination.as_deref(),
+            Some("https://example.com"),
+            "restyling must not drop the destination"
+        );
+    }
+
+    #[test]
+    fn selection_wins_over_search() {
+        let source = "hello brave world";
+        let brave = range(source.find("brave").expect("brave"), "brave".len());
+        let model = lay_search(source, &[brave], Some(brave), Some(brave));
+
+        let selected = spans_with_style(&model, "selection");
+        assert_eq!(selected.len(), 1, "model: {model:?}");
+        assert_eq!(selected[0].text, "brave");
+        assert_eq!(
+            selected[0].styles,
+            vec!["selection".to_owned()],
+            "selection replaces the search style stack"
+        );
+        assert!(
+            spans_with_style(&model, "search_match")
+                .iter()
+                .chain(spans_with_style(&model, "search_current").iter())
+                .all(|span| span.text != "brave"),
+            "selected graphemes must not keep a search style: {model:?}"
+        );
+    }
+
+    #[test]
+    fn search_match_spans_graphemes_and_partially_overlaps_wide_graphemes() {
+        // "你" is 3 bytes wide: a match covering only its last byte
+        // still intersects (and restyles) the whole grapheme, and
+        // stops before the next grapheme.
+        let source = "你好世界";
+        let model = lay_search(source, &[range(2, 1)], None, None);
+        let matched: String = spans_with_style(&model, "search_match")
+            .iter()
+            .map(|span| span.text.as_str())
+            .collect();
+        assert_eq!(matched, "你", "model: {model:?}");
+
+        // A match covering two graphemes groups them into one span
+        // with per-grapheme sources in order.
+        let model = lay_search(source, &[range(3, 6)], None, None);
+        let matched = spans_with_style(&model, "search_match");
+        assert_eq!(matched.len(), 1, "model: {model:?}");
+        assert_eq!(matched[0].text, "好世");
+        assert_eq!(matched[0].grapheme_sources, byte_ranges(3, "好世"));
+    }
+
+    #[test]
+    fn zero_length_synthetic_source_inside_match_restyles() {
+        // Quote bars / padding carry point sources. The documented
+        // rule is the raw half-open inequality: a point strictly
+        // inside a match counts, a point on either edge does not.
+        let bar = || {
+            Line::with_spans(vec![Span::new(
+                "│ ",
+                "quote_bar",
+                vec![SourceRange::point(ByteOffset(3)); 2],
+            )])
+        };
+
+        let mut inside = bar();
+        apply_search(&mut inside, &[range(1, 4)], None); // 1..5
+        assert!(
+            inside.spans.iter().all(|span| span.style == "search_match"),
+            "strictly inside: {inside:?}"
+        );
+
+        for edge in [range(3, 2), range(0, 3)] {
+            let mut at_edge = bar();
+            apply_search(&mut at_edge, &[edge], None);
+            assert!(
+                at_edge.spans.iter().all(|span| span.style == "quote_bar"),
+                "edge {edge:?} must not restyle a point source: {at_edge:?}"
+            );
+        }
     }
 
     #[test]
