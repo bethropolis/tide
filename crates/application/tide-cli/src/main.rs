@@ -252,6 +252,53 @@ where
     stop_result
 }
 
+/// Idle-redraw gate for the `run` loop (guide §10.4).
+///
+/// The loop polls with a 200 ms timeout so watcher events drain
+/// promptly while the user is idle, but a poll timeout by itself
+/// changes nothing on screen. Drawing every iteration rebuilt the
+/// whole view (explorer sidebar rows included) five times a second
+/// forever, so the loop now draws only while this gate is pending:
+/// initially (the first frame), when the event handler reports
+/// [`Action::Redraw`] — its contract is that `Action::None` means
+/// "nothing changed visibly" — or when a coalesced watcher batch
+/// arrived. The external-reload path reports no `Action`, so any
+/// non-empty batch conservatively arms a draw (at most one frame per
+/// burst, however the reload itself turns out).
+struct RedrawGate {
+    pending: bool,
+}
+
+impl RedrawGate {
+    /// A gate with the first frame pending.
+    fn new() -> Self {
+        Self { pending: true }
+    }
+
+    /// Takes the pending flag, clearing it: `true` means draw now.
+    fn take_pending(&mut self) -> bool {
+        std::mem::replace(&mut self.pending, false)
+    }
+
+    /// Records a handled event's requested follow-up: only
+    /// [`Action::Redraw`] arms a frame (`Quit` breaks the loop before
+    /// any further draw).
+    fn note_action(&mut self, action: Action) {
+        if action == Action::Redraw {
+            self.pending = true;
+        }
+    }
+
+    /// Records one drained watcher batch by its event count: a
+    /// non-empty batch arms a frame, an empty drain (the usual idle
+    /// iteration) does not.
+    fn note_watcher_events(&mut self, count: usize) {
+        if count > 0 {
+            self.pending = true;
+        }
+    }
+}
+
 /// Runs the editor loop. Returns the app on a clean exit (Ctrl+Q)
 /// so the caller can persist the session after the terminal stop;
 /// editor errors propagate via `?` and no session save is attempted
@@ -296,6 +343,10 @@ fn run(
     // rather than a dedicated debounce timer (guide §10.6 suggests
     // ~75 ms as a starting point); no extra sleep is added for it.
     let mut coalescer = tide_watch_api::EventCoalescer::new();
+    // Draws happen only while the gate is pending (see `RedrawGate`):
+    // the first frame, event-handler redraw requests, and watcher
+    // batches arm it; idle 200 ms poll timeouts do not.
+    let mut redraw_gate = RedrawGate::new();
 
     loop {
         // Re-aim each iteration from current app state, in case the
@@ -309,7 +360,7 @@ fn run(
             );
             reaim_watcher(watcher, &mut watched_target, target);
         }
-        {
+        if redraw_gate.take_pending() {
             let view = app.view();
             // `cursor_shape` is `Copy`, so capture it from this view
             // before drawing and apply it after the draw (ratatui may
@@ -346,15 +397,18 @@ fn run(
         }
 
         // Poll with a timeout so watcher events are drained promptly
-        // even while the user is idle.
+        // even while the user is idle. A timeout arms no redraw by
+        // itself (see `RedrawGate`); only the handler's `Redraw` and
+        // watcher batches below do.
         let event = terminal
             .next_event_timeout(Duration::from_millis(200))
             .context("failed to read terminal event")?;
         if let Some(event) = event {
-            match app.handle_event(event).context("editor error")? {
-                Action::Quit => break,
-                Action::Redraw | Action::None => {}
+            let action = app.handle_event(event).context("editor error")?;
+            if action == Action::Quit {
+                break;
             }
+            redraw_gate.note_action(action);
         }
 
         // Drain whenever a receiver exists, even with no file bound
@@ -366,6 +420,11 @@ fn run(
                 coalescer.push(watch_event);
             }
             let events = coalescer.drain();
+            // Any non-empty batch may have changed the tree, the
+            // file list, or the bound buffer (the reload path reports
+            // no `Action`), so it arms the next frame; an empty drain
+            // is the idle case and arms nothing.
+            redraw_gate.note_watcher_events(events.len());
             if !events.is_empty() {
                 // Any path in the watched tree (not just the current
                 // file) may have been created/deleted/renamed, so
@@ -757,6 +816,66 @@ mod tests {
             "error must name the user path: {message}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redraw_gate_first_frame_pending_exactly_once() {
+        let mut gate = RedrawGate::new();
+        assert!(gate.take_pending(), "first frame must draw");
+        assert!(!gate.take_pending(), "pending clears after one draw");
+    }
+
+    #[test]
+    fn redraw_gate_idle_polls_never_rearm() {
+        // Ten empty loop iterations at the 200 ms poll timeout (2 s
+        // idle): before the gate, every one of them redrew.
+        let mut gate = RedrawGate::new();
+        assert!(gate.take_pending());
+        for _ in 0..10 {
+            assert!(!gate.take_pending(), "idle poll timeout must not redraw");
+        }
+    }
+
+    #[test]
+    fn redraw_gate_rearms_only_on_redraw_action() {
+        let mut gate = RedrawGate::new();
+        assert!(gate.take_pending());
+        // `Action::None` means nothing changed visibly.
+        gate.note_action(Action::None);
+        assert!(!gate.take_pending());
+        // Quit breaks the loop before any further draw; the gate
+        // must not resurrect a frame for it either.
+        gate.note_action(Action::Quit);
+        assert!(!gate.take_pending());
+        gate.note_action(Action::Redraw);
+        assert!(gate.take_pending());
+        assert!(!gate.take_pending());
+    }
+
+    #[test]
+    fn redraw_gate_watcher_batch_rearms_without_action() {
+        // The external-change path reports no `Action`, so a
+        // non-empty coalesced batch arms a draw by itself; an empty
+        // drain (the usual idle iteration) does not.
+        let mut gate = RedrawGate::new();
+        assert!(gate.take_pending());
+        gate.note_watcher_events(0);
+        assert!(!gate.take_pending());
+        gate.note_action(Action::None);
+        gate.note_watcher_events(3);
+        assert!(gate.take_pending());
+        assert!(!gate.take_pending());
+    }
+
+    #[test]
+    fn redraw_gate_coalesces_multiple_arms_into_one_frame() {
+        let mut gate = RedrawGate::new();
+        assert!(gate.take_pending());
+        gate.note_action(Action::Redraw);
+        gate.note_watcher_events(2);
+        gate.note_action(Action::Redraw);
+        assert!(gate.take_pending(), "coalesced arms draw once");
+        assert!(!gate.take_pending());
     }
 
     #[test]
