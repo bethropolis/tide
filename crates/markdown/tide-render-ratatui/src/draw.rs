@@ -5,7 +5,7 @@ use ratatui::{
     layout::{Position, Rect},
     style::Color,
     text::{Line as UiLine, Span as UiSpan},
-    widgets::Paragraph,
+    widgets::{Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState},
 };
 use tide_render_model::{
     DecodedPixels, ImageSlot, OverlayData, RenderModel, Span, sidebar_width_sized,
@@ -149,6 +149,14 @@ pub fn draw(frame: &mut Frame, model: &RenderModel, theme: &Theme, params: &Fram
             body_height,
             overlay.sidebar_focused,
         );
+    }
+
+    // Scrollbars are drawn after both Paragraphs and the divider so
+    // their reserved columns win over the text beneath, and before
+    // image slots/palette so those overlays can still cover them.
+    draw_body_scrollbar(frame, theme, body, model.lines.len(), params.scroll_line);
+    if sidebar_w > 0 {
+        draw_explorer_scrollbar(frame, theme, area, body, body_height, overlay);
     }
 
     // Image slots overlay their (blank) placeholder lines after the
@@ -509,6 +517,107 @@ fn draw_sidebar_divider(
         cell.set_symbol(symbol);
         cell.set_style(style);
     }
+}
+
+/// Draws the document scrollbar in the LAST body column
+/// (`body.x + body.width - 1`) whenever `model.lines` is taller than
+/// the body. While shown, that column is reserved for the scrollbar:
+/// a text line of exactly body width loses its last cell (a 1-column
+/// body is therefore all scrollbar). When the content fits, the
+/// column is left exactly as the body Paragraph drew it.
+fn draw_body_scrollbar(
+    frame: &mut Frame,
+    theme: &Theme,
+    body: Rect,
+    line_count: usize,
+    scroll_line: usize,
+) {
+    if body.width == 0 {
+        return;
+    }
+    let area = Rect {
+        x: body.x.saturating_add(body.width.saturating_sub(1)),
+        y: body.y,
+        width: 1,
+        height: body.height,
+    };
+    draw_scrollbar(
+        frame,
+        theme,
+        area,
+        line_count,
+        scroll_line,
+        usize::from(body.height),
+    );
+}
+
+/// Draws the explorer scrollbar one column LEFT of the divider
+/// (`body.x - 2`), spanning the entry rows only: row 0 is the header
+/// and the row below `body_height` is the status line, so the track
+/// is `y = area.y + 1`, `height = body_height - 1`. The position is
+/// the effective (clamped) `sidebar_scroll`, matching the window the
+/// sidebar Paragraph draws. No column exists when the sidebar is only
+/// the divider column wide.
+fn draw_explorer_scrollbar(
+    frame: &mut Frame,
+    theme: &Theme,
+    area: Rect,
+    body: Rect,
+    body_height: u16,
+    overlay: &OverlayData,
+) {
+    let capacity = usize::from(body_height).saturating_sub(1);
+    let len = overlay.sidebar.len();
+    if capacity == 0 || len <= capacity || body.x < area.x.saturating_add(2) {
+        return;
+    }
+    let start = overlay.sidebar_scroll.min(len.saturating_sub(capacity));
+    let scrollbar_area = Rect {
+        x: body.x.saturating_sub(2),
+        y: area.y.saturating_add(1),
+        width: 1,
+        height: body_height.saturating_sub(1),
+    };
+    draw_scrollbar(frame, theme, scrollbar_area, len, start, capacity);
+}
+
+/// Draws a 1-column vertical scrollbar with Ratatui's [`Scrollbar`]
+/// widget: `█` thumb on a `│` track, no arrow heads (the track must
+/// not spill into the header or status row). Both use the
+/// `explorer_guide` theme token (muted, dim) because the theme has no
+/// dedicated scrollbar token; it is the quietest existing line token.
+/// The column is reset first: the widget's `set_style` merges
+/// modifiers, so a BOLD/selected cell beneath would otherwise leak
+/// into the track/thumb (same reason `draw_image_slots` resets).
+fn draw_scrollbar(
+    frame: &mut Frame,
+    theme: &Theme,
+    area: Rect,
+    content_length: usize,
+    position: usize,
+    viewport: usize,
+) {
+    if area.width == 0 || area.height == 0 || content_length <= viewport {
+        return;
+    }
+    let right = area.x.saturating_add(area.width);
+    let bottom = area.y.saturating_add(area.height);
+    let buffer = frame.buffer_mut();
+    for y in area.y..bottom {
+        for x in area.x..right {
+            buffer[(x, y)].reset();
+        }
+    }
+    let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+        .begin_symbol(None)
+        .end_symbol(None)
+        .track_symbol(Some("│"))
+        .thumb_symbol("█")
+        .style(to_ratatui(theme.style(style_name::EXPLORER_GUIDE)));
+    let mut state = ScrollbarState::new(content_length)
+        .position(position)
+        .viewport_content_length(viewport);
+    frame.render_stateful_widget(scrollbar, area, &mut state);
 }
 
 fn sidebar_lines(
@@ -993,9 +1102,18 @@ mod tests {
             .foreground
             .expect("divider fg");
         let divider_color = ratatui::style::Color::Rgb(divider_fg.0, divider_fg.1, divider_fg.2);
+        let focused_fg_token = Theme::dark()
+            .style(style_name::EXPLORER_DIVIDER_FOCUSED)
+            .foreground
+            .expect("focused divider fg");
+        let focused_color =
+            ratatui::style::Color::Rgb(focused_fg_token.0, focused_fg_token.1, focused_fg_token.2);
+        // Unfocused uses the quiet token, not the focused one.
+        assert_ne!(divider_color, focused_color);
         for y in 0..3_u16 {
             assert_eq!(unfocused[(19, y)].symbol(), "│", "row {y}");
             assert_eq!(unfocused[(19, y)].fg, divider_color, "row {y}");
+            assert_ne!(unfocused[(19, y)].fg, focused_color, "row {y}");
         }
         // The status row below the body carries no divider.
         assert_ne!(unfocused[(19, 3)].symbol(), "│");
@@ -1010,16 +1128,185 @@ mod tests {
             &Theme::dark(),
             &params(&focused_overlay),
         );
-        let focused_fg = Theme::dark()
-            .style(style_name::EXPLORER_DIVIDER_FOCUSED)
-            .foreground
-            .expect("focused divider fg");
-        let focused_color = ratatui::style::Color::Rgb(focused_fg.0, focused_fg.1, focused_fg.2);
         for y in 0..3_u16 {
             assert_eq!(focused[(19, y)].symbol(), "┃", "row {y}");
             assert_eq!(focused[(19, y)].fg, focused_color, "row {y}");
+            // The focused token is a plain muted hairline: no bold.
+            assert!(
+                !focused[(19, y)]
+                    .modifier
+                    .contains(ratatui::style::Modifier::BOLD),
+                "row {y}: {:?}",
+                focused[(19, y)].modifier
+            );
         }
         assert_ne!(focused[(19, 3)].symbol(), "┃");
+    }
+
+    #[test]
+    fn body_scrollbar_appears_only_when_content_overflows() {
+        let overlay = OverlayData::default();
+        // 3 content rows in a 3-row body (terminal height 4): it
+        // fits, so the last body column keeps the text drawn there.
+        let fits = model_with(
+            vec![
+                Line::with_spans(vec![span("0123456789", "text")]),
+                Line::new(),
+                Line::new(),
+            ],
+            10,
+        );
+        let buffer = draw_with(
+            TestBackend::new(10, 4),
+            &fits,
+            &Theme::dark(),
+            &params(&overlay),
+        );
+        assert_eq!(row_text(&buffer, 0, 10), "0123456789");
+        assert_eq!(buffer[(9, 0)].symbol(), "9");
+
+        // 100 lines: the last body column is reserved for the
+        // scrollbar (thumb at the top for scroll 0), so the 10th
+        // character is overwritten by design.
+        let overflowing = model_with(
+            std::iter::once(Line::with_spans(vec![span("0123456789", "text")]))
+                .chain((1..100).map(|_| Line::new()))
+                .collect(),
+            10,
+        );
+        let buffer = draw_with(
+            TestBackend::new(10, 4),
+            &overflowing,
+            &Theme::dark(),
+            &params(&overlay),
+        );
+        assert_eq!(buffer[(8, 0)].symbol(), "8");
+        assert_eq!(buffer[(9, 0)].symbol(), "█");
+        assert_eq!(buffer[(9, 1)].symbol(), "│");
+        assert_eq!(buffer[(9, 2)].symbol(), "│");
+        // Never the status row.
+        assert_ne!(buffer[(9, 3)].symbol(), "│");
+        assert_ne!(buffer[(9, 3)].symbol(), "█");
+    }
+
+    #[test]
+    fn body_scrollbar_keeps_text_columns_before_the_reserved_column() {
+        let model = model_with(
+            std::iter::once(Line::with_spans(vec![span("Hello", "text")]))
+                .chain((1..100).map(|_| Line::new()))
+                .collect(),
+            10,
+        );
+        let overlay = OverlayData::default();
+        let buffer = draw_with(
+            TestBackend::new(10, 4),
+            &model,
+            &Theme::dark(),
+            &params(&overlay),
+        );
+        // Only the reserved last column is the scrollbar; a short
+        // line is otherwise untouched.
+        assert_eq!(row_text(&buffer, 0, 9), "Hello    ");
+        assert_eq!(buffer[(9, 0)].symbol(), "█");
+    }
+
+    #[test]
+    fn body_scrollbar_thumb_tracks_scroll_position() {
+        let model = model_with((0..100).map(|_| Line::new()).collect(), 10);
+        let overlay = OverlayData::default();
+        // 11 rows: body 10 rows, so the track is exactly 10 cells.
+        // Thumb start = round(position * track / (max_position +
+        // viewport)): 0 → row 0, 50 → row 5, 99 (end) → row 9.
+        for (scroll, thumb_row) in [(0_usize, 0_u16), (50, 5), (99, 9)] {
+            let mut p = params(&overlay);
+            p.scroll_line = scroll;
+            let buffer = draw_with(TestBackend::new(10, 11), &model, &Theme::dark(), &p);
+            for y in 0..10_u16 {
+                let symbol = buffer[(9, y)].symbol();
+                if y == thumb_row {
+                    assert_eq!(symbol, "█", "scroll {scroll}: thumb at {y}");
+                } else {
+                    assert_eq!(symbol, "│", "scroll {scroll}: track at {y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn explorer_scrollbar_sits_left_of_divider_and_hides_when_content_fits() {
+        let model = model_with(vec![Line::with_spans(vec![span("BODY", "text")])], 60);
+        let overlay = OverlayData {
+            sidebar: (0..20)
+                .map(|i| SidebarRow::plain(format!("row-{i:02}.md")))
+                .collect(),
+            sidebar_selected: 0,
+            palette: None,
+            ..Default::default()
+        };
+        // 60 cells → sidebar 20: divider column 19, scrollbar 18.
+        // 4 rows → body 3 → header row 0 plus entry capacity 2.
+        let buffer = draw_with(
+            TestBackend::new(60, 4),
+            &model,
+            &Theme::dark(),
+            &params(&overlay),
+        );
+        assert_eq!(buffer[(19, 1)].symbol(), "│", "divider");
+        assert_eq!(buffer[(18, 1)].symbol(), "█", "thumb at top");
+        assert_eq!(buffer[(18, 2)].symbol(), "│");
+        // The status row is never part of the track.
+        assert_ne!(buffer[(18, 3)].symbol(), "│");
+        assert_ne!(buffer[(18, 3)].symbol(), "█");
+
+        // Scroll past the end clamps like the renderer window: the
+        // thumb sits at the bottom of the track.
+        let scrolled = OverlayData {
+            sidebar_scroll: 999,
+            ..overlay.clone()
+        };
+        let buffer = draw_with(
+            TestBackend::new(60, 4),
+            &model,
+            &Theme::dark(),
+            &params(&scrolled),
+        );
+        assert_eq!(buffer[(18, 1)].symbol(), "│");
+        assert_eq!(buffer[(18, 2)].symbol(), "█");
+
+        // Content fits: neither track nor thumb in that column.
+        let fits = OverlayData {
+            sidebar: vec![SidebarRow::plain("a.md")],
+            ..Default::default()
+        };
+        let buffer = draw_with(
+            TestBackend::new(60, 4),
+            &model,
+            &Theme::dark(),
+            &params(&fits),
+        );
+        assert_eq!(buffer[(18, 1)].symbol(), " ");
+        assert_eq!(buffer[(18, 2)].symbol(), " ");
+    }
+
+    #[test]
+    fn scrollbars_on_tiny_frames_do_not_panic() {
+        let model = model_with((0..100).map(|_| Line::new()).collect(), 1);
+        for width in 1_u16..=3 {
+            for height in 1_u16..=3 {
+                let overlay = OverlayData {
+                    sidebar: (0..20).map(|i| SidebarRow::plain(format!("{i}"))).collect(),
+                    sidebar_selected: 19,
+                    sidebar_scroll: usize::MAX,
+                    ..Default::default()
+                };
+                let _ = draw_with(
+                    TestBackend::new(width, height),
+                    &model,
+                    &Theme::dark(),
+                    &params(&overlay),
+                );
+            }
+        }
     }
 
     #[test]
@@ -1586,8 +1873,10 @@ mod tests {
         let mut p = params(&overlay);
         p.scroll_line = 3;
         let buffer = draw_with(TestBackend::new(20, 4), &model, &Theme::dark(), &p);
+        // 6 lines overflow the 3-row body, so column 19 is the
+        // document scrollbar; every other column stays blank.
         for y in 0..3 {
-            assert_eq!(row_text(&buffer, y, 20).trim(), "", "row {y}");
+            assert_eq!(row_text(&buffer, y, 19).trim(), "", "row {y}");
         }
 
         // Slot starting on the last body row and extending far past
