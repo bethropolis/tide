@@ -8,11 +8,11 @@
 
 use tide_document::Document;
 use tide_markdown_api::{SourceFingerprint, document_fingerprint};
-use tide_render_model::RenderModel;
+use tide_render_model::{DecodedPixels, RenderModel};
 use tide_syntax_api::SyntaxHighlighter;
 use tide_types::{ByteOffset, SourceRange};
 
-use crate::{LayoutOptions, layout_with_syntax};
+use crate::{LayoutImageMode, LayoutOptions, layout_with_syntax};
 
 /// Default number of recent layout results a [`LayoutCache`] retains.
 pub const DEFAULT_LAYOUT_CACHE_CAPACITY: usize = 4;
@@ -42,6 +42,37 @@ fn collapsed_details_hash(collapsed: &std::collections::HashSet<u64>) -> u64 {
     mix(&(ids.len() as u64).to_le_bytes());
     for id in &ids {
         mix(&id.to_le_bytes());
+    }
+    hash
+}
+
+/// Deterministic hash of an image map: the `(key, width, height,
+/// rgba)` entries are sorted by key (so map iteration/insertion
+/// order cannot affect the result) and fed, length-prefixed,
+/// through FNV-1a 64 over their bytes — keys, dimensions, buffer
+/// length, then the full RGBA bytes (maps are few/small in
+/// practice). Same stability contract as
+/// [`collapsed_details_hash`]: not `DefaultHasher`/SipHash.
+fn images_hash(images: &std::collections::HashMap<String, DecodedPixels>) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut entries: Vec<(&String, &DecodedPixels)> = images.iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    let mut hash = FNV_OFFSET;
+    let mut mix = |bytes: &[u8]| {
+        for &byte in bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+    };
+    mix(&(entries.len() as u64).to_le_bytes());
+    for (key, pixels) in entries {
+        mix(&(key.len() as u64).to_le_bytes());
+        mix(key.as_bytes());
+        mix(&pixels.width.to_le_bytes());
+        mix(&pixels.height.to_le_bytes());
+        mix(&(pixels.rgba.len() as u64).to_le_bytes());
+        mix(&pixels.rgba);
     }
     hash
 }
@@ -77,6 +108,12 @@ struct LayoutCacheKey {
     selection: Option<SourceRange>,
     syntax_present: bool,
     syntax_epoch: u64,
+    /// Deterministic hash of the sorted image entries (see
+    /// [`images_hash`]); any pixel/key change must miss because
+    /// slot pixels are cloned into the model.
+    images: u64,
+    /// Whether block images slot as pixels or cards.
+    image_mode: LayoutImageMode,
 }
 
 #[derive(Debug, Clone)]
@@ -191,6 +228,8 @@ impl LayoutCache {
             selection: opts.selection,
             syntax_present: highlighter.is_some(),
             syntax_epoch,
+            images: images_hash(&opts.images),
+            image_mode: opts.image_mode,
         };
         if let Some(index) = self.entries.iter().position(|entry| entry.key == key) {
             self.hits = self.hits.saturating_add(1);
