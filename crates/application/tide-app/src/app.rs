@@ -291,7 +291,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// cache (for tests/diagnostics; never exceeds
     /// [`MAX_CACHED_IMAGES`] after a `refresh`).
     #[must_use]
-    pub(crate) fn cached_image_count(&self) -> usize {
+    pub fn cached_image_count(&self) -> usize {
         self.image_cache.len()
     }
 

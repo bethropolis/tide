@@ -122,7 +122,19 @@ pub fn build_app_with_config(
         .with_config(config)
         .with_workspace(workspace)
         .with_syntax_highlighter(Arc::new(syntax_highlighter()))
-        .with_fuzzy_matcher(Arc::new(fuzzy_matcher()));
+        .with_fuzzy_matcher(Arc::new(fuzzy_matcher()))
+        // Block-image decoding (tide-image behind the app's injected
+        // loader): local files only, scaled to the app's target;
+        // failures surface as Err and the app falls back to a card.
+        .with_image_loader(Arc::new(|path, max_w, max_h| {
+            tide_image::load_scaled(path, max_w, max_h)
+                .map(|image| tide_render_model::DecodedPixels {
+                    width: image.width,
+                    height: image.height,
+                    rgba: image.rgba,
+                })
+                .map_err(|err| err.to_string())
+        }));
     // External-link opener (unix only): spawn `xdg-open` with the URL
     // as a single argv entry — never through a shell. Non-unix targets
     // leave the app's default opener (`None`) untouched.
@@ -338,6 +350,28 @@ pub fn build_terminal() -> Result<CrosstermTerminal, tide_terminal_api::Terminal
     CrosstermTerminal::new()
 }
 
+/// Builds the concrete terminal with capabilities detected from the
+/// environment and the `[terminal]` configuration overrides applied
+/// (`kitty_graphics`/`sixel`/`osc8`/`kitty_keyboard`;
+/// see `tide_terminal_crossterm::apply_overrides`). Detection is
+/// conservative: anything not positively hinted or overridden stays
+/// `Unknown`, which consumers must treat as "fall back", never as
+/// support. Call before `Terminal::start`.
+pub fn build_terminal_with_config(
+    config: &tide_config_model::Config,
+) -> Result<CrosstermTerminal, tide_terminal_api::TerminalError> {
+    use tide_terminal_api::Terminal as _;
+    let mut terminal = CrosstermTerminal::new()?;
+    terminal.set_capabilities(tide_terminal_crossterm::apply_overrides(
+        terminal.capabilities(),
+        config.terminal.kitty_graphics,
+        config.terminal.sixel,
+        config.terminal.osc8,
+        config.terminal.kitty_keyboard,
+    ));
+    Ok(terminal)
+}
+
 /// The built-in dark theme.
 ///
 /// This is the default theme: [`theme_for_config`] returns it for
@@ -456,6 +490,18 @@ pub fn watcher()
 /// here (to adapt `AppView` into the render adapter's arguments) is wiring,
 /// not domain logic.
 pub fn draw_frame(frame: &mut ratatui::Frame, view: &tide_app::AppView<'_>, theme: &Theme) {
+    let _ = draw_frame_with_body(frame, view, theme);
+}
+
+/// Like [`draw_frame`], returning the body rectangle the document
+/// was drawn into (shared `tide_render_ratatui::body_rect`
+/// geometry) for post-draw presenters such as OSC 8.
+pub fn draw_frame_with_body(
+    frame: &mut ratatui::Frame,
+    view: &tide_app::AppView<'_>,
+    theme: &Theme,
+) -> ratatui::layout::Rect {
+    let area = frame.area();
     tide_render_ratatui::draw(
         frame,
         view.model,
@@ -467,6 +513,27 @@ pub fn draw_frame(frame: &mut ratatui::Frame, view: &tide_app::AppView<'_>, them
             overlay: &view.overlay,
         },
     );
+    tide_render_ratatui::body_rect(area, !view.overlay.sidebar.is_empty())
+}
+
+/// Visible hyperlink runs for `view` within `body`, mapped to the
+/// crossterm adapter's OSC 8 presenter input. The caller gates on
+/// detected/configured `osc8_hyperlinks == Support::Yes` (the
+/// presenter also no-ops unless enabled).
+#[must_use]
+pub fn osc8_links_for_view(
+    view: &tide_app::AppView<'_>,
+    body: ratatui::layout::Rect,
+) -> Vec<tide_terminal_crossterm::Osc8Link> {
+    tide_render_ratatui::link_runs(view.model, view.scroll_line, body)
+        .into_iter()
+        .map(|run| tide_terminal_crossterm::Osc8Link {
+            x: run.x,
+            y: run.y,
+            text: run.text,
+            destination: run.destination,
+        })
+        .collect()
 }
 
 #[cfg(test)]

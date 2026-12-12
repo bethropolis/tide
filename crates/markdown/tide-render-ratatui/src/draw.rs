@@ -31,6 +31,26 @@ pub struct FrameParams<'a> {
     pub overlay: &'a OverlayData,
 }
 
+/// The body rectangle [`draw`] renders the document into: the
+/// frame minus the reserved status row (all rows on a 1-row frame)
+/// and minus the sidebar when `sidebar_visible`. Shared with the
+/// composition root so post-draw presenters (OSC 8 link runs) use
+/// exactly the geometry the renderer drew with.
+#[must_use]
+pub fn body_rect(area: Rect, sidebar_visible: bool) -> Rect {
+    // Last row is the status line — except on a 1-row frame, where
+    // the body takes the only row and the status is skipped.
+    let body_height = area.height.saturating_sub(1).max(1);
+    let sidebar_w = sidebar_width(usize::from(area.width), sidebar_visible);
+    let sidebar_w = u16::try_from(sidebar_w).unwrap_or(0);
+    Rect {
+        x: area.x.saturating_add(sidebar_w),
+        width: area.width.saturating_sub(sidebar_w),
+        height: body_height,
+        ..area
+    }
+}
+
 /// Draws `model` into `frame` (see crate docs). Degenerate frames
 /// (0 cells, 1 row/column, scroll past the end, cursor off-screen)
 /// draw what fits and never panic.
@@ -39,19 +59,11 @@ pub fn draw(frame: &mut Frame, model: &RenderModel, theme: &Theme, params: &Fram
     if area.width == 0 || area.height == 0 {
         return;
     }
-    // Last row is the status line — except on a 1-row frame, where
-    // the body takes the only row and the status is skipped.
     let body_height = area.height.saturating_sub(1).max(1);
     let overlay = params.overlay;
 
-    let sidebar_w = sidebar_width(usize::from(area.width), !overlay.sidebar.is_empty());
-    let sidebar_w = u16::try_from(sidebar_w).unwrap_or(0);
-    let body = Rect {
-        x: area.x.saturating_add(sidebar_w),
-        width: area.width.saturating_sub(sidebar_w),
-        height: body_height,
-        ..area
-    };
+    let body = body_rect(area, !overlay.sidebar.is_empty());
+    let sidebar_w = body.x.saturating_sub(area.x);
 
     if sidebar_w > 0 {
         let sidebar_area = Rect {

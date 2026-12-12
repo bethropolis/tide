@@ -27,6 +27,8 @@ tide_workspace = { workspace = true }
 tide_clipboard_api = { workspace = true }
 tide_clipboard_arboard = { workspace = true }
 tide_config_model = { workspace = true }
+tide_image = { workspace = true }
+tide_render_model = { workspace = true }
 tide_explorer = { workspace = true }
 tide_vfs_api = { workspace = true }
 tide_walker_api = { workspace = true }

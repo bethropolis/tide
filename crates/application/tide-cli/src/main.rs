@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use anyhow::Context;
 use tide_app::Action;
-use tide_bootstrap::{build_app_with_config, build_terminal, theme_for_config};
-use tide_terminal_api::{Terminal, TerminalCursorShape};
+use tide_bootstrap::{build_app_with_config, build_terminal_with_config, theme_for_config};
+use tide_terminal_api::{Support, Terminal, TerminalCursorShape};
 use usage_rs::Cli;
 
 /// Tide — a lightweight, Markdown-first terminal workspace.
@@ -193,7 +193,8 @@ fn main() -> anyhow::Result<()> {
     // on stdout. A double-initialisation error is ignored there.
     tide_bootstrap::init_logging(&config);
 
-    let mut terminal = build_terminal().context("failed to initialise terminal")?;
+    let mut terminal =
+        build_terminal_with_config(&config).context("failed to initialise terminal")?;
     terminal.start().context("failed to start terminal")?;
 
     let result = run(&mut terminal, path, config);
@@ -284,9 +285,25 @@ fn run(
             // at the end of this block as before, before any event
             // handling mutates the app.
             let shape = view.cursor_shape;
+            let mut body = None;
             terminal
-                .draw(|frame| tide_bootstrap::draw_frame(frame, &view, &theme))
+                .draw(|frame| {
+                    body = Some(tide_bootstrap::draw_frame_with_body(frame, &view, &theme));
+                })
                 .context("failed to draw frame")?;
+            // OSC 8 hyperlinks: only when positively detected or
+            // explicitly configured (`[terminal] osc8 = true`); the
+            // presenter itself also no-ops unless enabled. Runs are
+            // presented after the draw so the terminal associates
+            // them with the cells just written.
+            if terminal.capabilities().osc8_hyperlinks == Support::Yes
+                && let Some(body) = body
+            {
+                let runs = tide_bootstrap::osc8_links_for_view(&view, body);
+                if let Err(err) = terminal.present_links(&runs) {
+                    tracing::warn!(error = %err, "failed to present hyperlinks");
+                }
+            }
             if let Err(err) =
                 terminal.set_cursor_shape(shape.unwrap_or(TerminalCursorShape::Hidden))
             {

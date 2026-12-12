@@ -1456,7 +1456,9 @@ dependencies = [
  "tide-clipboard-arboard",
  "tide-config-model",
  "tide-explorer",
+ "tide-image",
  "tide-markdown-pulldown",
+ "tide-render-model",
  "tide-render-ratatui",
  "tide-search-nucleo",
  "tide-session",
@@ -1654,6 +1656,7 @@ version = "0.1.0"
 dependencies = [
  "ratatui",
  "tide-render-model",
+ "tide-text",
  "tide-theme",
  "tide-types",
 ]
