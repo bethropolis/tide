@@ -39,5 +39,5 @@ mod workspace;
 mod tests;
 
 pub use app::App;
-pub use types::{Action, AppError, EditorMode, PaneFocus};
+pub use types::{Action, AppError, EditorMode, ImageLoader, PaneFocus};
 pub use view::AppView;

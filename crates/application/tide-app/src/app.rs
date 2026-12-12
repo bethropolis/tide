@@ -4,9 +4,10 @@
 //! `palette`, `explorer`, `session`, `edit`, `view`); this module holds
 //! the struct definition, construction, accessors and wiring builders.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use tide_buffer_api::{SourceRange, TextBuffer};
 use tide_clipboard_api::Clipboard;
@@ -16,14 +17,36 @@ use tide_explorer::{ExpansionState, ExplorerTree};
 use tide_history::History;
 use tide_layout::{CacheStats, LayoutCache};
 use tide_markdown_api::{CachingParser, MarkdownParser, ParseCacheStats};
-use tide_render_model::RenderModel;
+use tide_render_model::{DecodedPixels, RenderModel};
 use tide_search_api::FuzzyMatcher;
 use tide_session::Session;
 use tide_syntax_api::SyntaxHighlighter;
 use tide_types::{ByteOffset, Revision};
 use tide_workspace::Workspace;
 
-use crate::types::{AppError, EditorMode, LinkOpener, PaletteState, PaneFocus};
+use crate::types::{AppError, EditorMode, ImageLoader, LinkOpener, PaletteState, PaneFocus};
+
+/// Maximum number of decoded block images retained in the app-level
+/// image cache (see `App::image_cache`); least-recently-used entries
+/// are evicted past this bound.
+pub(crate) const MAX_CACHED_IMAGES: usize = 16;
+
+/// One cached decoded block image, keyed in `App::image_cache` by its
+/// resolved filesystem path. Validity is the `(modified, len, target)`
+/// triple captured before the load that produced `pixels`.
+pub(crate) struct ImageCacheEntry {
+    /// Modification time from the metadata taken before the load
+    /// (`None` when the platform/filesystem reported none).
+    pub(crate) modified: Option<SystemTime>,
+    /// File length from that same pre-load metadata.
+    pub(crate) len: u64,
+    /// `(max_w, max_h)` bounds the pixels were decoded for.
+    pub(crate) target: (u32, u32),
+    /// Decoded pixels handed to layout (cloned into the image map).
+    pub(crate) pixels: DecodedPixels,
+    /// `image_cache_clock` tick of the last use (hit or insert).
+    pub(crate) last_used: u64,
+}
 
 /// The Tide application: owns the buffer, derived document/layout, cursor,
 /// and terminal size, and coordinates edits.
@@ -112,6 +135,16 @@ pub struct App<B: TextBuffer, P: MarkdownParser> {
     /// link; wired by the composition root so no shell interpolation
     /// is involved. `None` reports an error status instead.
     pub(crate) link_opener: Option<LinkOpener>,
+    /// Optional block-image loader wired by the composition root;
+    /// `None` slots every block image as a card. Invoked synchronously
+    /// from `refresh` (see `resolve_images` in `view`) on cache misses
+    /// only, so an unchanged file decodes at most once per target size.
+    pub(crate) image_loader: Option<ImageLoader>,
+    /// Decoded-image cache keyed by resolved filesystem path, bounded
+    /// to [`MAX_CACHED_IMAGES`] entries by LRU eviction.
+    pub(crate) image_cache: HashMap<PathBuf, ImageCacheEntry>,
+    /// Monotonic tick stamped into `ImageCacheEntry::last_used`.
+    pub(crate) image_cache_clock: u64,
 }
 
 impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
@@ -170,6 +203,9 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             mode: start_mode,
             focus: PaneFocus::Document,
             link_opener: None,
+            image_loader: None,
+            image_cache: HashMap::new(),
+            image_cache_clock: 0,
         };
         app.refresh()?;
         app.capture_current_view_state();
@@ -233,6 +269,30 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     pub fn with_link_opener(mut self, opener: LinkOpener) -> Self {
         self.link_opener = Some(opener);
         self
+    }
+
+    /// Wires the block-image loader (builder style) and re-lays out so
+    /// sole block images pick up decoded pixels immediately. Pixels
+    /// cached under a previous loader are dropped: they were produced
+    /// by different decoding behaviour and must not be reused. The
+    /// composition root owns the actual decode (see `ImageLoader`);
+    /// this layer only resolves destinations to local paths, caches
+    /// results, and hands pixels to layout. With no loader wired,
+    /// block images slot as cards.
+    #[must_use]
+    pub fn with_image_loader(mut self, loader: ImageLoader) -> Self {
+        self.image_loader = Some(loader);
+        self.image_cache.clear();
+        let _ = self.refresh();
+        self
+    }
+
+    /// Number of entries currently retained in the decoded-image
+    /// cache (for tests/diagnostics; never exceeds
+    /// [`MAX_CACHED_IMAGES`] after a `refresh`).
+    #[must_use]
+    pub(crate) fn cached_image_count(&self) -> usize {
+        self.image_cache.len()
     }
 
     /// Current editing mode.

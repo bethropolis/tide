@@ -53,6 +53,16 @@ pub enum PaneFocus {
 /// string); implementations launch it as a single argv entry.
 pub type LinkOpener = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
 
+/// Block-image loader: receives a resolved local filesystem path plus
+/// the maximum pixel dimensions to fit inside, and returns decoded
+/// RGBA pixels. Wired by the composition root so the app layer never
+/// depends on a concrete image-decoding crate.
+pub type ImageLoader = std::sync::Arc<
+    dyn Fn(&std::path::Path, u32, u32) -> Result<tide_render_model::DecodedPixels, String>
+        + Send
+        + Sync,
+>;
+
 /// Errors surfaced by the application layer.
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {

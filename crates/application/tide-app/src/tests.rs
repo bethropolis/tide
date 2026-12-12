@@ -3181,3 +3181,265 @@ fn mouse_clicks_and_wheel_switch_pane_focus() {
     assert_eq!(app.focus(), PaneFocus::Explorer);
     assert_eq!(app.view().overlay.sidebar_selected, 0);
 }
+
+// ---- Phase 4: block-image resolution + cache behind `ImageLoader` ----
+
+/// Fake loader counting its invocations and returning a fixed-size
+/// solid image whose red shade encodes the (1-based) call number,
+/// so a reload is observable in the slot pixels, not just the count.
+fn fake_image_loader(
+    counter: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) -> crate::types::ImageLoader {
+    std::sync::Arc::new(move |_path, max_w, max_h| {
+        let call = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let shade = u8::try_from(call).unwrap_or(u8::MAX);
+        let width = max_w.clamp(1, 4);
+        let height = max_h.clamp(1, 2);
+        let pixel_count =
+            usize::try_from(width).unwrap_or(0) * usize::try_from(height).unwrap_or(0);
+        let mut rgba = Vec::with_capacity(pixel_count * 4);
+        for _ in 0..pixel_count {
+            rgba.extend_from_slice(&[shade, 30, 60, 255]);
+        }
+        Ok(tide_render_model::DecodedPixels {
+            width,
+            height,
+            rgba,
+        })
+    })
+}
+
+/// App bound to `dir/doc.md` (the file itself need not exist; image
+/// destinations resolve against `dir`). Bound apps start in Normal
+/// mode, so the image block renders (no source reveal).
+fn bound_image_app(dir: &Path, source: &str) -> App<CropBuffer, PulldownParser> {
+    App::new(
+        CropBuffer::from_text(source),
+        PulldownParser::new(),
+        Some(dir.join("doc.md")),
+        40,
+        10,
+    )
+    .expect("bound image app")
+}
+
+fn first_image_slot_pixels(
+    app: &App<CropBuffer, PulldownParser>,
+) -> Option<tide_render_model::DecodedPixels> {
+    app.view()
+        .model
+        .images
+        .first()
+        .and_then(|slot| slot.pixels.clone())
+}
+
+fn first_image_slot_is_card(app: &App<CropBuffer, PulldownParser>) -> bool {
+    let view = app.view();
+    view.model
+        .images
+        .first()
+        .is_some_and(|slot| slot.pixels.is_none())
+}
+
+fn image_loader_calls(counter: &std::sync::Arc<std::sync::atomic::AtomicUsize>) -> usize {
+    counter.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[test]
+fn lone_image_loads_once_and_cache_serves_second_refresh() {
+    let dir = unique_temp_dir("image-lone");
+    std::fs::write(dir.join("pic.png"), b"").expect("placeholder");
+    let counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut app = bound_image_app(&dir, "![a](pic.png)\n")
+        .with_image_loader(fake_image_loader(counter.clone()));
+
+    assert_eq!(image_loader_calls(&counter), 1, "first refresh decodes");
+    let pixels = first_image_slot_pixels(&app).expect("slot pixels");
+    assert_eq!(pixels.pixel(0, 0), [1, 30, 60, 255]);
+
+    // A cursor move runs another refresh; the cache serves it.
+    app.handle_event(key(KC::Right)).expect("cursor move");
+    assert_eq!(
+        image_loader_calls(&counter),
+        1,
+        "unchanged file not re-decoded"
+    );
+    assert_eq!(
+        first_image_slot_pixels(&app)
+            .expect("slot pixels")
+            .pixel(0, 0),
+        [1, 30, 60, 255]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn image_file_growth_reloads_and_new_pixels_are_used() {
+    let dir = unique_temp_dir("image-grow");
+    let pic = dir.join("pic.png");
+    std::fs::write(&pic, b"").expect("placeholder");
+    let counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut app = bound_image_app(&dir, "![a](pic.png)\n")
+        .with_image_loader(fake_image_loader(counter.clone()));
+    assert_eq!(image_loader_calls(&counter), 1);
+    assert_eq!(
+        first_image_slot_pixels(&app)
+            .expect("slot pixels")
+            .pixel(0, 0),
+        [1, 30, 60, 255]
+    );
+
+    // Growing the file changes its length, invalidating the cache key.
+    std::fs::write(&pic, b"12345").expect("grow placeholder");
+    app.handle_event(key(KC::Right))
+        .expect("cursor move refresh");
+    assert_eq!(image_loader_calls(&counter), 2, "grown file re-decodes");
+    assert_eq!(
+        first_image_slot_pixels(&app)
+            .expect("slot pixels")
+            .pixel(0, 0),
+        [2, 30, 60, 255],
+        "reload's pixels reach the slot"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn missing_image_file_slots_as_card_without_calling_loader() {
+    let dir = unique_temp_dir("image-missing");
+    let counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let app = bound_image_app(&dir, "![a](pic.png)\n")
+        .with_image_loader(fake_image_loader(counter.clone()));
+
+    assert_eq!(
+        image_loader_calls(&counter),
+        0,
+        "metadata fails before loader"
+    );
+    assert!(first_image_slot_is_card(&app), "missing file = card slot");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn remote_image_destination_slots_as_card_without_calling_loader() {
+    let dir = unique_temp_dir("image-remote");
+    let counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let app = bound_image_app(&dir, "![a](https://example.com/pic.png)\n")
+        .with_image_loader(fake_image_loader(counter.clone()));
+
+    assert_eq!(
+        image_loader_calls(&counter),
+        0,
+        "remote destinations never load"
+    );
+    assert!(first_image_slot_is_card(&app), "remote image = card slot");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn card_image_mode_never_calls_loader() {
+    let dir = unique_temp_dir("image-card-mode");
+    std::fs::write(dir.join("pic.png"), b"").expect("placeholder");
+    let mut config = tide_config_model::Config::default();
+    config.editor.image_mode = "card".to_owned();
+    let counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // Config first: attaching the loader afterwards must still not
+    // decode, because card mode skips resolution entirely.
+    let app = bound_image_app(&dir, "![a](pic.png)\n")
+        .with_config(config)
+        .with_image_loader(fake_image_loader(counter.clone()));
+
+    assert_eq!(image_loader_calls(&counter), 0);
+    assert!(first_image_slot_is_card(&app));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unnamed_buffer_relative_image_slots_as_card_without_calling_loader() {
+    let counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut app = make_app("![a](pic.png)\n").with_image_loader(fake_image_loader(counter.clone()));
+    assert_eq!(
+        image_loader_calls(&counter),
+        0,
+        "no bound path to resolve against"
+    );
+
+    // Insert mode reveals the block's source (no slot at all); switch
+    // to Normal so the block renders and the card slot appears.
+    app.handle_event(key(KC::Esc)).expect("to normal");
+    assert_eq!(image_loader_calls(&counter), 0);
+    assert!(first_image_slot_is_card(&app));
+}
+
+#[test]
+fn mixed_prose_image_never_calls_loader() {
+    let dir = unique_temp_dir("image-mixed");
+    std::fs::write(dir.join("i.png"), b"").expect("placeholder");
+    let counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let app = bound_image_app(&dir, "See ![a](i.png) end\n")
+        .with_image_loader(fake_image_loader(counter.clone()));
+
+    assert_eq!(
+        image_loader_calls(&counter),
+        0,
+        "mixed prose is not a block image"
+    );
+    assert!(
+        app.view().model.images.is_empty(),
+        "no slot for mixed prose"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn image_cache_evicts_down_to_cap_with_many_distinct_images() {
+    let dir = unique_temp_dir("image-many");
+    let mut source = String::new();
+    for i in 0..20 {
+        std::fs::write(dir.join(format!("pic{i:02}.png")), b"").expect("placeholder");
+        source.push_str(&format!("![a{i}](pic{i:02}.png)\n\n"));
+    }
+    let counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let app = bound_image_app(&dir, &source).with_image_loader(fake_image_loader(counter.clone()));
+
+    assert_eq!(
+        image_loader_calls(&counter),
+        20,
+        "each distinct file decodes once"
+    );
+    assert!(
+        app.cached_image_count() <= 16,
+        "cache must be capped, holds {}",
+        app.cached_image_count()
+    );
+    assert_eq!(app.cached_image_count(), 16);
+    // Eviction bounds the retained cache, not this pass's result:
+    // every slot of the current model still carries pixels.
+    let view = app.view();
+    assert_eq!(view.model.images.len(), 20);
+    assert!(view.model.images.iter().all(|slot| slot.pixels.is_some()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn subdir_image_destination_resolves_relative_to_document_dir() {
+    let dir = unique_temp_dir("image-subdir");
+    std::fs::create_dir_all(dir.join("img")).expect("img dir");
+    std::fs::write(dir.join("img").join("pic.png"), b"").expect("placeholder");
+    let counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let app = bound_image_app(&dir, "![a](img/pic.png)\n")
+        .with_image_loader(fake_image_loader(counter.clone()));
+
+    assert_eq!(
+        image_loader_calls(&counter),
+        1,
+        "subdir destination decoded"
+    );
+    assert_eq!(
+        first_image_slot_pixels(&app)
+            .expect("slot pixels")
+            .pixel(0, 0),
+        [1, 30, 60, 255]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

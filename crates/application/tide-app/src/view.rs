@@ -3,16 +3,21 @@
 //! [`AppView`] handed to the drawing adapter, and overlay construction
 //! (explorer sidebar lines + palette data).
 
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+
 use tide_buffer_api::TextBuffer;
+use tide_document::{BlockKind, Document, InlineKind};
 use tide_hit_test::position_of_source_snapped;
-use tide_layout::LayoutOptions;
+use tide_layout::{LayoutImageMode, LayoutOptions};
 use tide_markdown_api::MarkdownParser;
-use tide_render_model::{OverlayData, PaletteData, RenderModel, SidebarRow};
+use tide_render_model::{DecodedPixels, OverlayData, PaletteData, RenderModel, SidebarRow};
 use tide_terminal_api::TerminalCursorShape;
 use tide_text::{grapheme_at_byte, grapheme_to_byte};
 use tide_types::ByteOffset;
 
 use crate::App;
+use crate::app::{ImageCacheEntry, MAX_CACHED_IMAGES};
 use crate::types::{AppError, EditorMode, PaneFocus};
 
 impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
@@ -169,8 +174,14 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// `LayoutOptions.selection` (layout splits the spans), the
     /// configured tab width through `LayoutOptions.tab_width`, the
     /// collapsed `<details>` ids through
-    /// `LayoutOptions.collapsed_details`, and the
-    /// optional syntax highlighter through the layout cache
+    /// `LayoutOptions.collapsed_details`, the configured
+    /// `editor.image_mode` through `LayoutOptions.image_mode`
+    /// (surrounding whitespace and ASCII case ignored, matching the
+    /// config conventions: `"card"`/`"halfblock"`, anything else
+    /// `Auto`), decoded block-image pixels through
+    /// `LayoutOptions.images` (resolved against the freshly parsed
+    /// document when a loader is wired and the mode is not `Card`),
+    /// and the optional syntax highlighter through the layout cache
     /// (`LayoutCache::layout_cached`, keyed also on `syntax_epoch`).
     pub(crate) fn refresh(&mut self) -> Result<(), AppError> {
         let source = self.buffer.text();
@@ -179,7 +190,10 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             .selection_anchor
             .filter(|anchor| *anchor <= source.len())
             .map(|anchor| snap_to_grapheme_boundary(&source, anchor));
-        self.document = self.parser.parse_cached(&source, self.buffer.revision())?;
+        // Keep the freshly parsed document in a local until its block
+        // images are resolved, so `resolve_images` can borrow it while
+        // mutating the cache fields of `self`.
+        let parsed = self.parser.parse_cached(&source, self.buffer.revision())?;
         let mut options = LayoutOptions::new(usize::from(self.width.max(1)));
         options.tab_width = self.config.editor.tab_width;
         // Hybrid reveal follows the mode: Insert reveals the active
@@ -187,6 +201,21 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         options.reveal_active_block = self.mode == EditorMode::Insert;
         options.collapsed_details = self.collapsed_details.clone();
         options.selection = self.selection();
+        let image_mode_value = self.config.editor.image_mode.trim();
+        options.image_mode = if image_mode_value.eq_ignore_ascii_case("card") {
+            LayoutImageMode::Card
+        } else if image_mode_value.eq_ignore_ascii_case("halfblock") {
+            LayoutImageMode::HalfBlock
+        } else {
+            LayoutImageMode::Auto
+        };
+        options.images =
+            if self.image_loader.is_some() && options.image_mode != LayoutImageMode::Card {
+                self.resolve_images(&parsed)
+            } else {
+                HashMap::new()
+            };
+        self.document = parsed;
         self.model = self.layout_cache.layout_cached(
             &self.document,
             &source,
@@ -197,6 +226,171 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         );
         self.status = self.default_status();
         Ok(())
+    }
+
+    /// Resolves the document's sole block images to decoded pixels,
+    /// keyed by destination exactly as written in the source (the key
+    /// layout looks up). Destinations that cannot be resolved to a
+    /// readable local file simply get no entry, so layout slots them
+    /// as cards.
+    ///
+    /// Collection mirrors the predicate in tide-layout's
+    /// `pending_image_slot`: a paragraph or blockquote block whose
+    /// inlines are exactly one `Image` span with a destination and
+    /// whose block text is exactly that span's text — the text check
+    /// is what keeps mixed prose (`See ![a](i.png) end`, whose block
+    /// text carries the surrounding words) out. Destinations are
+    /// deduplicated in document order.
+    ///
+    /// Safety/performance (guide §8.1): only local files are ever
+    /// touched — destinations containing `://` (remote), starting
+    /// with `data:` (case-insensitive), empty once any `#fragment` is
+    /// stripped, or relative with no bound document path are rejected
+    /// before any filesystem or loader call. Everything else resolves
+    /// against the bound document's parent directory and must pass
+    /// `metadata` before the loader is invoked, so missing files
+    /// never reach the decoder. Decoding itself is synchronous on the
+    /// `refresh` path (the composition root's loader owns its cost
+    /// and its own file-size/pixel safety limits); unchanged files
+    /// are served from the bounded cache instead of being re-decoded.
+    ///
+    /// Cache validity is the `(modified, len, target)` triple from
+    /// the metadata taken *before* the load, keyed by resolved path.
+    /// That ordering has a TOCTOU window: a file changed *during* the
+    /// load can leave pixels whose bytes postdate the recorded
+    /// metadata; the next refresh's metadata comparison usually
+    /// catches the change, but a same-length/same-mtime swap inside
+    /// the window would go unnoticed until the file changes again.
+    /// Failures (missing file, loader error) are deliberately not
+    /// cached — there is no negative cache — so the next refresh
+    /// retries them: a file created or fixed after a failed attempt
+    /// is picked up without any invalidation plumbing, at the cost
+    /// of re-checking (re-decoding only when the loader is reached
+    /// again) on every refresh while it stays broken.
+    fn resolve_images(&mut self, document: &Document) -> HashMap<String, DecodedPixels> {
+        // Clone the loader `Arc` up front so cache mutation below does
+        // not hold a borrow of `self.image_loader` across loader calls.
+        let Some(loader) = self.image_loader.clone() else {
+            return HashMap::new();
+        };
+        // 20 slot rows (layout's cap) at 2 half-block pixel rows each.
+        let target = (u32::from(self.width.max(1)), 40);
+
+        let mut destinations: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for block in &document.blocks {
+            if !matches!(
+                block.kind,
+                BlockKind::Paragraph | BlockKind::BlockQuote { .. }
+            ) {
+                continue;
+            }
+            if block.inlines.len() != 1 {
+                continue;
+            }
+            let span = &block.inlines[0];
+            if span.kind != InlineKind::Image || block.text != span.text {
+                continue;
+            }
+            let Some(destination) = &span.destination else {
+                continue;
+            };
+            if seen.insert(destination.clone()) {
+                destinations.push(destination.clone());
+            }
+        }
+
+        let mut images: HashMap<String, DecodedPixels> = HashMap::new();
+        for destination in &destinations {
+            let Some(resolved) = self.resolve_image_path(destination) else {
+                continue;
+            };
+            // Metadata first: a missing/unreadable file skips the
+            // loader entirely (card fallback), and its `(modified,
+            // len)` pair is the cache key recorded *before* any load
+            // (see the TOCTOU note above).
+            let Ok(metadata) = std::fs::metadata(&resolved) else {
+                continue;
+            };
+            let modified = metadata.modified().ok();
+            let len = metadata.len();
+
+            let cached = match self.image_cache.get_mut(&resolved) {
+                Some(entry)
+                    if entry.modified == modified && entry.len == len && entry.target == target =>
+                {
+                    self.image_cache_clock = self.image_cache_clock.saturating_add(1);
+                    entry.last_used = self.image_cache_clock;
+                    Some(entry.pixels.clone())
+                }
+                _ => None,
+            };
+            let pixels = match cached {
+                Some(pixels) => pixels,
+                None => match loader(&resolved, target.0, target.1) {
+                    Ok(decoded) => {
+                        self.image_cache_clock = self.image_cache_clock.saturating_add(1);
+                        self.image_cache.insert(
+                            resolved.clone(),
+                            ImageCacheEntry {
+                                modified,
+                                len,
+                                target,
+                                pixels: decoded.clone(),
+                                last_used: self.image_cache_clock,
+                            },
+                        );
+                        decoded
+                    }
+                    // No negative caching: retry on the next refresh.
+                    Err(_) => continue,
+                },
+            };
+            images.insert(destination.clone(), pixels);
+        }
+
+        // Evict least-recently-used entries until the cache fits its
+        // bound (the returned map above is unaffected: it already
+        // holds clones for every resolved destination this pass).
+        while self.image_cache.len() > MAX_CACHED_IMAGES {
+            let victim = self
+                .image_cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(path, _)| path.clone());
+            match victim {
+                Some(path) => {
+                    self.image_cache.remove(&path);
+                }
+                None => break,
+            }
+        }
+        images
+    }
+
+    /// Maps one destination to the local path to decode: `#fragment`
+    /// stripped (the map key stays the exact destination), remote /
+    /// `data:` / empty destinations and unbound relative destinations
+    /// rejected (`None` → card fallback). Absolute paths are used
+    /// as-is; relative paths join the bound document's parent dir.
+    fn resolve_image_path(&self, destination: &str) -> Option<PathBuf> {
+        let stripped = destination
+            .split_once('#')
+            .map_or(destination, |(head, _)| head);
+        if stripped.is_empty()
+            || stripped.contains("://")
+            || stripped
+                .get(.."data:".len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
+        {
+            return None;
+        }
+        let candidate = PathBuf::from(stripped);
+        if candidate.is_absolute() {
+            return Some(candidate);
+        }
+        let parent = self.path.as_deref()?.parent()?;
+        Some(parent.join(candidate))
     }
 
     pub(crate) fn default_status(&self) -> String {
