@@ -12,7 +12,9 @@ use tide_document::{BlockKind, Document, InlineKind};
 use tide_hit_test::{CellPosition, position_of_source_snapped};
 use tide_layout::{LayoutImageMode, LayoutOptions};
 use tide_markdown_api::MarkdownParser;
-use tide_render_model::{DecodedPixels, OverlayData, PaletteData, RenderModel, SidebarRow};
+use tide_render_model::{
+    DecodedPixels, OutlineData, OverlayData, PaletteData, RenderModel, SidebarRow,
+};
 use tide_terminal_api::TerminalCursorShape;
 use tide_text::{grapheme_at_byte, grapheme_to_byte};
 use tide_types::ByteOffset;
@@ -45,9 +47,10 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     #[must_use]
     pub fn view(&self) -> AppView<'_> {
         // The document cursor is hidden (both its position and its
-        // shape) while the explorer pane or the modal palette owns
-        // keyboard input.
-        let document_cursor_hidden = self.palette.is_some() || self.focus == PaneFocus::Explorer;
+        // shape) while the explorer pane or a modal overlay (palette,
+        // outline) owns keyboard input.
+        let document_cursor_hidden =
+            self.palette.is_some() || self.outline.is_some() || self.focus == PaneFocus::Explorer;
         let cursor = if document_cursor_hidden {
             None
         } else {
@@ -176,6 +179,11 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             None => String::new(),
         };
         let sidebar_scroll = self.effective_explorer_scroll(self.visible_explorer_entries().len());
+        let outline = self.outline.as_ref().map(|state| OutlineData {
+            items: state.items.clone(),
+            selected: state.selected,
+            scroll_offset: state.scroll_offset,
+        });
         OverlayData {
             sidebar,
             sidebar_selected,
@@ -185,9 +193,8 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             sidebar_focused: self.focus == PaneFocus::Explorer,
             sidebar_hovered: self.explorer_hover,
             sidebar_header,
-            // Phase 7 scaffold defaults; the outline/find slices fill
-            // the real values.
-            outline: None,
+            outline,
+            // Find bar is a later slice.
             find: None,
         }
     }

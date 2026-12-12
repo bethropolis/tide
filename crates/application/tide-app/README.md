@@ -65,6 +65,7 @@ while the explorer pane is focused (the palette still wins).
 | `Ctrl+S` | Save |
 | `Ctrl+E` | Toggle explorer sidebar (ends on document focus) |
 | `Ctrl+P` | Open fuzzy palette |
+| `Ctrl+O` | Toggle document outline picker |
 | `Ctrl+T` | Toggle task marker under the cursor |
 | `Alt+Enter` | Copy link/image destination under the cursor |
 | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copy / cut / paste (clipboard, yank fallback) |
@@ -167,6 +168,27 @@ last sidebar column is the divider. The entry capacity is
   the overlay without changing focus, selection or the document
   cursor, and a move that does not change the hovered entry is a
   no-op. Hover is cleared on refresh.
+
+### Outline picker (`Ctrl+O`)
+
+`Ctrl+O` opens a modal list of the document headings in document
+order (levels 1–6, indented two cells per level). It closes the
+palette/find overlays and starts on the nearest heading at or after
+the cursor (the first entry when there is none); with no headings it
+stays closed and the status line says `No headings in document`.
+
+| Key | Action |
+|---|---|
+| `Up`/`k`, `Down`/`j` | Move the selection by one heading (clamped) |
+| `PageUp` / `PageDown` | Move by one visible page (clamped) |
+| `Enter` / `Space` | Jump the cursor to the heading's source start and close |
+| `Esc`, `Ctrl+O` | Close without moving the cursor |
+| Other keys | Ignored (the picker has no query) |
+
+A mouse click on a drawn heading selects and jumps to it (mapped
+through the same scrolled window the renderer draws); the wheel moves
+the selection by one. Jumping collapses any selection and re-scrolls
+the document to the heading.
 
 ### Link activation (Normal-mode Enter/Space)
 

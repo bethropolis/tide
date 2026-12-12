@@ -17,6 +17,7 @@
 //! - `input` — key mapping and top-level event dispatch.
 //! - `mouse` — pointer handling (click/drag/wheel, sidebar & palette).
 //! - `palette` — fuzzy palette filtering, paging, modal keys/clicks.
+//! - `outline` — heading picker collection, paging, modal keys/clicks.
 //! - `explorer` — explorer sidebar tree, navigation, refresh.
 //! - `session` — per-document view-state restore/save.
 //! - `workspace` — multi-root workspace state restore/save.
@@ -29,6 +30,7 @@ mod edit;
 mod explorer;
 mod input;
 mod mouse;
+mod outline;
 mod palette;
 mod session;
 mod types;

@@ -3,9 +3,10 @@
 //!
 //! Dispatch order in `handle_key`:
 //!
-//! 1. The modal palette (when open) claims every key.
-//! 2. `Ctrl+E` (explorer toggle) and `Ctrl+P` (palette) are
-//!    intercepted, in both modes and either pane focus.
+//! 1. The modal palette or outline (when open) claims every key; they
+//!    are mutually exclusive overlays.
+//! 2. `Ctrl+E` (explorer toggle), `Ctrl+P` (palette) and `Ctrl+O`
+//!    (outline) are intercepted, in both modes and either pane focus.
 //! 3. When the explorer pane is focused, global Ctrl commands and
 //!    `Alt+Enter` still run, then the explorer handler owns the key
 //!    (no fall-through document editing).
@@ -162,8 +163,9 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                 self.width = width.max(1);
                 self.height = height.max(1);
                 self.refresh()?;
-                // A new height changes how many palette items fit.
+                // A new height changes how many palette/outline items fit.
                 self.ensure_palette_selection_visible();
+                self.ensure_outline_selection_visible();
                 // ...and how many explorer entries fit: clamp the
                 // independent sidebar scroll offset to the new page.
                 self.clamp_explorer_scroll();
@@ -180,6 +182,10 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                 if self.palette.is_some() {
                     self.paste_into_palette(&text);
                     Ok(Action::Redraw)
+                } else if self.outline.is_some() {
+                    // The outline picker has no query: paste is ignored
+                    // rather than leaking into the buffer behind it.
+                    Ok(Action::None)
                 } else if self.focus == PaneFocus::Explorer {
                     self.status = "Explorer focused: paste ignored".to_owned();
                     Ok(Action::Redraw)
@@ -203,13 +209,17 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         // Modal dispatch below sees repeats the same way, so palette
         // and explorer autorepeat behaves like repeated presses too.
         //
-        // The palette is modal and gets first claim on keys. Then
-        // Ctrl+E/Ctrl+P are intercepted in both modes and either pane
-        // focus. Then an explorer-focused pane runs global Ctrl
-        // commands and its own navigation (no document fall-through).
-        // Finally the document pane dispatches on the editor mode.
+        // The palette and outline are modal and get first claim on
+        // keys (only one can be open). Then Ctrl+E/Ctrl+P/Ctrl+O are
+        // intercepted in both modes and either pane focus. Then an
+        // explorer-focused pane runs global Ctrl commands and its own
+        // navigation (no document fall-through). Finally the document
+        // pane dispatches on the editor mode.
         if self.palette.is_some() {
             return self.handle_palette_key(key);
+        }
+        if self.outline.is_some() {
+            return self.handle_outline_key(key);
         }
         let ctrl = key.modifiers.control();
         if let KeyCode::Char(c) = key.code {
@@ -230,6 +240,9 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             if ctrl && c.eq_ignore_ascii_case(&'p') {
                 self.open_palette();
                 return Ok(Action::Redraw);
+            }
+            if ctrl && c.eq_ignore_ascii_case(&'o') {
+                return Ok(self.toggle_outline());
             }
         }
         // Invariant guard: focus cannot rest on a hidden sidebar.
