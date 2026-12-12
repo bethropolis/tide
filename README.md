@@ -42,7 +42,11 @@ bash scripts/check-dependency-boundaries.sh
 - `--help` / `--version` are handled by the `usage-rs` parser in
   `crates/application/tide-cli/src/main.rs`.
 - Requires the Rust toolchain pinned in `rust-toolchain.toml` (1.100.0),
-  edition 2024, 37-crate Cargo workspace.
+  edition 2024, 38-crate Cargo workspace.
+- `samples/` has documents to try: `welcome.md` (tour),
+  `kitchen-sink.md` (every construct), `lists.md`,
+  `tables-and-code.md`, plus code files (`script.sh`, `code.rs`,
+  `data.json`) for the non-Markdown rendering path.
 
 ## Configuration
 
