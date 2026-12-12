@@ -4158,14 +4158,10 @@ mod tests {
 
     #[test]
     fn blockquote_list_bars_stay_outermost() {
-        // The parser splits a quoted list item into an (empty) ListItem
-        // marker block plus its blockquote paragraph; bars lead both.
+        // The flat model carries a quoted list item as one ListItem block
+        // (text included); the quote bar leads the rendered marker+text.
         let model = lay("> - a\n", None, 40);
-        assert_eq!(
-            model_texts(&model),
-            vec!["│ • ".to_owned(), String::new(), "│ a".to_owned()],
-            "{model:?}"
-        );
+        assert_eq!(model_texts(&model), vec!["│ • a".to_owned()], "{model:?}");
         for line in model.lines.iter().filter(|line| !line.is_empty()) {
             assert_eq!(line.spans[0].style, "quote_bar", "{line:?}");
         }
