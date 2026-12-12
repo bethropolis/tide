@@ -890,8 +890,12 @@ fn outline_ctrl_o_collects_headings_in_order_with_levels_and_labels() {
 fn outline_selection_starts_at_nearest_heading_at_or_after_cursor() {
     let source = "# A\n## B\n### C\n";
     let mut app = make_app(source);
-    // Two visual lines down: the cursor sits at the start of `### C`.
+    // Two visual lines down, then Home: the cursor sits at the start
+    // of `### C` (the unnamed buffer starts in Insert mode, where Down
+    // preserves the column instead of snapping to the line start).
     move_cursor(&mut app, KC::Down, 2);
+    app.handle_event(key(KC::Home)).expect("line start");
+    assert_eq!(app.cursor_byte(), 9, "cursor at the start of `### C`");
     app.handle_event(ctrl_key('o')).expect("open outline");
     assert_eq!(outline_data(&app).selected, 2);
     app.handle_event(key(KC::Esc)).expect("close");
