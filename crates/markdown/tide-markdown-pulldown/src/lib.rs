@@ -10,6 +10,11 @@
 //! frames), [`inline`] (per-grapheme text mapping), [`emit`] (block
 //! emission and document ordering). pulldown types stay inside this crate;
 //! none leak through `tide-markdown-api`.
+//!
+//! The dependency disables pulldown-cmark's default features: this
+//! adapter only consumes the event parser, so the `getopts` CLI
+//! feature and the `html` writers (`pulldown-cmark-escape`) stay out
+//! of the build.
 
 mod emit;
 mod events;
@@ -576,6 +581,38 @@ mod tests {
         use tide_markdown_api::MarkdownParser as _;
         let caps = PulldownParser::new().capabilities();
         assert!(caps.gfm && caps.tables && caps.task_lists && caps.footnotes);
+    }
+
+    #[test]
+    fn parser_only_feature_set_still_parses_gfm_and_raw_html_events() {
+        // Regression guard for the `default-features = false`
+        // experiment: dropping pulldown-cmark's `getopts`/`html`
+        // features must not change event parsing. One document
+        // exercises a table, a GFM alert, and inline HTML together.
+        let source = "# T\n\n| A |\n|---|\n| ~~x~~ |\n\n> [!NOTE]\n> careful <b>bold</b>\n";
+        let doc = parse(source);
+        let cells: Vec<_> = doc
+            .blocks
+            .iter()
+            .filter(|b| b.kind == BlockKind::TableCell)
+            .map(|b| b.text.as_str())
+            .collect();
+        assert_eq!(cells, ["A", "x"], "blocks: {:?}", doc.blocks);
+        let alert = doc
+            .blocks
+            .iter()
+            .find(|b| b.quote_kind == QuoteKind::Note)
+            .unwrap_or_else(|| panic!("NOTE alert block: {:?}", doc.blocks));
+        assert_eq!(alert.text, "careful bold");
+        assert!(
+            alert
+                .inlines
+                .iter()
+                .any(|s| s.kind == InlineKind::Strong && s.text == "bold"),
+            "inline <b> still maps to a Strong span: {:?}",
+            alert.inlines
+        );
+        assert_lossless(&doc, source);
     }
 
     #[test]
