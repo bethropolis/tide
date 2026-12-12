@@ -1007,6 +1007,257 @@ fn outline_wheel_moves_selection_and_clamps() {
     assert!(app.is_outline_open(), "wheel never closes the outline");
 }
 
+fn find_data(app: &App<CropBuffer, PulldownParser>) -> tide_render_model::FindBarData {
+    app.view().overlay.find.clone().expect("find open")
+}
+
+#[test]
+fn find_opens_via_slash_in_normal_and_ctrl_f_in_insert() {
+    let mut app = make_named_app("one two");
+    app.handle_event(key(KC::Char('/'))).expect("slash opens");
+    assert!(app.is_find_open());
+    assert_eq!(find_data(&app).query, "", "opens with an empty query");
+    app.handle_event(key(KC::Esc)).expect("cancel");
+
+    // Insert mode keeps inserting '/': only Ctrl+F opens the bar.
+    let mut app = make_app("one two");
+    assert_eq!(app.mode(), EditorMode::Insert);
+    app.handle_event(key(KC::Char('/'))).expect("slash inserts");
+    assert!(!app.is_find_open());
+    assert_eq!(app.buffer_text(), "/one two");
+    app.handle_event(ctrl_key('f')).expect("ctrl+f opens");
+    assert!(app.is_find_open());
+    assert_eq!(app.mode(), EditorMode::Insert, "find does not change mode");
+    app.handle_event(key(KC::Esc)).expect("cancel");
+    assert!(!app.is_find_open());
+}
+
+#[test]
+fn find_typing_updates_match_count_without_moving_cursor() {
+    let mut app = make_named_app("one two one");
+    for _ in 0..5 {
+        app.handle_event(key(KC::Right)).expect("right");
+    }
+    let cursor = app.cursor_byte();
+    app.handle_event(key(KC::Char('/'))).expect("open");
+    type_chars(&mut app, "one");
+    let data = find_data(&app);
+    assert_eq!(data.query, "one");
+    assert_eq!(data.match_count, 2);
+    assert_eq!(app.cursor_byte(), cursor, "typing never moves the cursor");
+    assert_eq!(app.buffer_text(), "one two one", "typing never edits");
+    // Backspace narrows the query again, still without moving.
+    app.handle_event(key(KC::Backspace)).expect("backspace");
+    assert_eq!(find_data(&app).query, "on");
+    assert_eq!(app.cursor_byte(), cursor);
+}
+
+#[test]
+fn find_backspace_removes_last_grapheme() {
+    let mut app = make_named_app("aé");
+    app.handle_event(key(KC::Char('/'))).expect("open");
+    type_chars(&mut app, "aé");
+    assert_eq!(find_data(&app).query, "aé");
+    app.handle_event(key(KC::Backspace)).expect("backspace");
+    assert_eq!(find_data(&app).query, "a", "é removed as one grapheme");
+}
+
+#[test]
+fn find_current_starts_at_nearest_match_at_or_after_cursor() {
+    let mut app = make_named_app("ab ab ab");
+    app.handle_event(key(KC::Right)).expect("right");
+    app.handle_event(key(KC::Right)).expect("right");
+    assert_eq!(app.cursor_byte(), 2);
+    app.handle_event(key(KC::Char('/'))).expect("open");
+    type_chars(&mut app, "ab");
+    // Matches start at 0, 3 and 6: cursor 2 selects the one at 3.
+    assert_eq!(find_data(&app).current, Some(1));
+    app.handle_event(key(KC::Esc)).expect("cancel");
+
+    // Past the last match start, selection wraps to the first.
+    for _ in 0..5 {
+        app.handle_event(key(KC::Right)).expect("right");
+    }
+    assert_eq!(app.cursor_byte(), 7);
+    app.handle_event(key(KC::Char('/'))).expect("open");
+    type_chars(&mut app, "ab");
+    assert_eq!(find_data(&app).current, Some(0));
+}
+
+#[test]
+fn find_down_up_cycle_with_wrap_and_keep_cursor() {
+    let mut app = make_named_app("x x x");
+    let cursor = app.cursor_byte();
+    app.handle_event(key(KC::Char('/'))).expect("open");
+    type_chars(&mut app, "x");
+    assert_eq!(find_data(&app).current, Some(0));
+    app.handle_event(key(KC::Down)).expect("down");
+    assert_eq!(find_data(&app).current, Some(1));
+    app.handle_event(key(KC::Down)).expect("down");
+    assert_eq!(find_data(&app).current, Some(2));
+    app.handle_event(key(KC::Down)).expect("down wraps");
+    assert_eq!(find_data(&app).current, Some(0));
+    app.handle_event(key(KC::Up)).expect("up wraps");
+    assert_eq!(find_data(&app).current, Some(2));
+    app.handle_event(ctrl_key('n')).expect("ctrl+n");
+    assert_eq!(find_data(&app).current, Some(0));
+    app.handle_event(ctrl_key('p')).expect("ctrl+p");
+    assert_eq!(find_data(&app).current, Some(2));
+    assert_eq!(app.cursor_byte(), cursor, "cycling never moves the cursor");
+}
+
+#[test]
+fn find_enter_accepts_match_start_and_clears_selection() {
+    let mut app = make_named_app("abc abc");
+    app.handle_event(shift_key(KC::Right)).expect("select");
+    assert_eq!(
+        app.selection(),
+        Some(SourceRange {
+            start: ByteOffset(0),
+            end: ByteOffset(1),
+        })
+    );
+    app.handle_event(key(KC::Char('/'))).expect("open");
+    type_chars(&mut app, "abc");
+    // Saved cursor is 1: the nearest match at/after it starts at 4.
+    assert_eq!(find_data(&app).current, Some(1));
+    app.handle_event(key(KC::Enter)).expect("accept");
+    assert!(!app.is_find_open());
+    assert_eq!(app.cursor_byte(), 4, "cursor at the accepted match start");
+    assert_eq!(app.selection(), None, "accept collapses the selection");
+}
+
+#[test]
+fn find_esc_restores_cursor_and_anchor() {
+    let mut app = make_named_app("hello world");
+    app.handle_event(key(KC::Right)).expect("right");
+    app.handle_event(key(KC::Right)).expect("right");
+    app.handle_event(shift_key(KC::Right)).expect("select");
+    assert_eq!(app.cursor_byte(), 3);
+    assert_eq!(
+        app.selection(),
+        Some(SourceRange {
+            start: ByteOffset(2),
+            end: ByteOffset(3),
+        })
+    );
+    app.handle_event(key(KC::Char('/'))).expect("open");
+    type_chars(&mut app, "world");
+    assert_eq!(find_data(&app).current, Some(0));
+    app.handle_event(key(KC::Esc)).expect("cancel");
+    assert!(!app.is_find_open());
+    assert_eq!(app.cursor_byte(), 3, "cursor restored");
+    assert_eq!(
+        app.selection(),
+        Some(SourceRange {
+            start: ByteOffset(2),
+            end: ByteOffset(3),
+        }),
+        "anchor restored"
+    );
+}
+
+#[test]
+fn find_n_and_shift_n_repeat_after_accept_with_wrap() {
+    let mut app = make_named_app("a b a b a");
+    app.handle_event(key(KC::Char('/'))).expect("open");
+    type_chars(&mut app, "a");
+    app.handle_event(key(KC::Enter)).expect("accept first");
+    assert_eq!(app.cursor_byte(), 0);
+    app.handle_event(key(KC::Char('n'))).expect("n");
+    assert_eq!(app.cursor_byte(), 4);
+    app.handle_event(key(KC::Char('n'))).expect("n");
+    assert_eq!(app.cursor_byte(), 8);
+    app.handle_event(key(KC::Char('n'))).expect("n wraps");
+    assert_eq!(app.cursor_byte(), 0);
+    app.handle_event(key(KC::Char('N'))).expect("N wraps");
+    assert_eq!(app.cursor_byte(), 8);
+    app.handle_event(key(KC::Char('N'))).expect("N");
+    assert_eq!(app.cursor_byte(), 4);
+}
+
+#[test]
+fn find_no_previous_search_status() {
+    let mut app = make_named_app("abc");
+    app.handle_event(key(KC::Char('n'))).expect("n");
+    assert_eq!(app.status(), "No previous search");
+    // A remembered query with no matches reports the same.
+    app.handle_event(key(KC::Char('/'))).expect("open");
+    type_chars(&mut app, "zzz");
+    app.handle_event(key(KC::Enter)).expect("accept empty");
+    assert!(!app.is_find_open());
+    app.handle_event(key(KC::Char('n'))).expect("n");
+    assert_eq!(app.status(), "No previous search");
+}
+
+#[test]
+fn find_empty_query_has_no_matches() {
+    let mut app = make_named_app("abc");
+    app.handle_event(key(KC::Char('/'))).expect("open");
+    let data = find_data(&app);
+    assert_eq!(data.match_count, 0);
+    assert_eq!(data.current, None);
+}
+
+#[test]
+fn find_matches_are_ascii_case_insensitive_and_non_overlapping() {
+    let mut app = make_named_app("AbC abc ABC aaa é É");
+    app.handle_event(key(KC::Char('/'))).expect("open");
+    type_chars(&mut app, "abc");
+    let matches = app.find.as_ref().expect("find").matches.clone();
+    assert_eq!(
+        matches.iter().map(|r| r.start.get()).collect::<Vec<_>>(),
+        vec![0, 4, 8],
+        "ASCII case folded, document order"
+    );
+    app.handle_event(key(KC::Esc)).expect("cancel");
+    app.handle_event(key(KC::Char('/'))).expect("open");
+    type_chars(&mut app, "aa");
+    let matches = app.find.as_ref().expect("find").matches.clone();
+    assert_eq!(
+        matches.iter().map(|r| r.start.get()).collect::<Vec<_>>(),
+        vec![12],
+        "non-overlapping left to right"
+    );
+    app.handle_event(key(KC::Esc)).expect("cancel");
+    app.handle_event(key(KC::Char('/'))).expect("open");
+    type_chars(&mut app, "é");
+    let matches = app.find.as_ref().expect("find").matches.clone();
+    assert_eq!(
+        matches.iter().map(|r| r.start.get()).collect::<Vec<_>>(),
+        vec![16],
+        "non-ASCII bytes match exactly (é never matches É)"
+    );
+}
+
+#[test]
+fn find_paste_appends_sanitized_query_without_editing_buffer() {
+    let mut app = make_named_app("alpha");
+    app.handle_event(key(KC::Char('/'))).expect("open");
+    app.handle_event(TerminalEvent::Paste("al\npha\r\n".to_owned()))
+        .expect("paste");
+    assert_eq!(find_data(&app).query, "alpha");
+    assert_eq!(find_data(&app).match_count, 1);
+    assert_eq!(app.buffer_text(), "alpha", "paste never edits the buffer");
+}
+
+#[test]
+fn find_palette_and_outline_are_mutually_exclusive() {
+    let mut app = make_named_app("# H\n\nbody").with_files(vec![PathBuf::from("/x/a.md")]);
+    app.open_find().expect("open find");
+    assert!(app.is_find_open());
+    app.open_palette();
+    assert!(app.is_palette_open());
+    assert!(!app.is_find_open(), "palette opening closes find");
+    app.open_find().expect("open find");
+    assert!(!app.is_palette_open(), "find opening closes palette");
+    app.open_outline();
+    assert!(app.is_outline_open());
+    assert!(!app.is_find_open(), "outline opening closes find");
+    app.open_find().expect("open find");
+    assert!(!app.is_outline_open(), "find opening closes outline");
+}
+
 #[test]
 fn explorer_toggle_navigate_and_enter_opens_file() {
     let dir = unique_temp_dir("explorer");

@@ -3,10 +3,11 @@
 //!
 //! Dispatch order in `handle_key`:
 //!
-//! 1. The modal palette or outline (when open) claims every key; they
-//!    are mutually exclusive overlays.
-//! 2. `Ctrl+E` (explorer toggle), `Ctrl+P` (palette) and `Ctrl+O`
-//!    (outline) are intercepted, in both modes and either pane focus.
+//! 1. The modal palette, outline or find bar (when open) claims every
+//!    key; they are mutually exclusive overlays.
+//! 2. `Ctrl+E` (explorer toggle), `Ctrl+P` (palette), `Ctrl+O`
+//!    (outline) and `Ctrl+F` (find) are intercepted, in both modes
+//!    and either pane focus.
 //! 3. When the explorer pane is focused, global Ctrl commands and
 //!    `Alt+Enter` still run, then the explorer handler owns the key
 //!    (no fall-through document editing).
@@ -182,6 +183,9 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                 if self.palette.is_some() {
                     self.paste_into_palette(&text);
                     Ok(Action::Redraw)
+                } else if self.find.is_some() {
+                    self.paste_into_find(&text)?;
+                    Ok(Action::Redraw)
                 } else if self.outline.is_some() {
                     // The outline picker has no query: paste is ignored
                     // rather than leaking into the buffer behind it.
@@ -221,6 +225,9 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         if self.outline.is_some() {
             return self.handle_outline_key(key);
         }
+        if self.find.is_some() {
+            return self.handle_find_key(key);
+        }
         let ctrl = key.modifiers.control();
         if let KeyCode::Char(c) = key.code {
             if ctrl && c.eq_ignore_ascii_case(&'e') {
@@ -243,6 +250,11 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             }
             if ctrl && c.eq_ignore_ascii_case(&'o') {
                 return Ok(self.toggle_outline());
+            }
+            if ctrl && c.eq_ignore_ascii_case(&'f') {
+                // Find always belongs to the document pane.
+                self.focus_document();
+                return self.open_find();
             }
         }
         // Invariant guard: focus cannot rest on a hidden sidebar.
@@ -289,9 +301,9 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// `g` jumps to the document start (single key), `G` to the
     /// end; `i`/`a`/`I`/`A`/`o`/`O` enter Insert at the computed
     /// position; `u` undoes; `y` yanks (selection, else the code
-    /// block under the cursor). Every other printable key is
-    /// ignored — Normal mode never inserts — as are
-    /// Backspace/Delete.
+    /// block under the cursor); `/` opens find; `n`/`N` repeat the
+    /// last find query. Every other printable key is ignored —
+    /// Normal mode never inserts — as are Backspace/Delete.
     fn handle_normal_key(&mut self, key: &KeyEvent) -> Result<Action, AppError> {
         let ctrl = key.modifiers.control();
         let alt = key.modifiers.alt();
@@ -427,6 +439,9 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             'O' => self.open_line_above(),
             'u' => self.execute_document_action(EditorAction::Undo),
             'y' => self.yank_selection_or_code_block(),
+            '/' => self.open_find(),
+            'n' => self.repeat_find(true),
+            'N' => self.repeat_find(false),
             _ => Ok(Action::None),
         }
     }

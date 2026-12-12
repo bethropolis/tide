@@ -39,8 +39,11 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     }
 
     /// Opens the fuzzy palette over `files` with an empty query (all
-    /// files, unfiltered).
+    /// files, unfiltered). Closes the outline and find overlays: the
+    /// modal pickers are mutually exclusive.
     pub(crate) fn open_palette(&mut self) {
+        self.outline = None;
+        self.find = None;
         self.palette = Some(PaletteState {
             query: String::new(),
             filtered: self.files.clone(),

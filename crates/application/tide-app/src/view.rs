@@ -13,7 +13,7 @@ use tide_hit_test::{CellPosition, position_of_source_snapped};
 use tide_layout::{LayoutImageMode, LayoutOptions};
 use tide_markdown_api::MarkdownParser;
 use tide_render_model::{
-    DecodedPixels, OutlineData, OverlayData, PaletteData, RenderModel, SidebarRow,
+    DecodedPixels, FindBarData, OutlineData, OverlayData, PaletteData, RenderModel, SidebarRow,
 };
 use tide_terminal_api::TerminalCursorShape;
 use tide_text::{grapheme_at_byte, grapheme_to_byte};
@@ -48,9 +48,11 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     pub fn view(&self) -> AppView<'_> {
         // The document cursor is hidden (both its position and its
         // shape) while the explorer pane or a modal overlay (palette,
-        // outline) owns keyboard input.
-        let document_cursor_hidden =
-            self.palette.is_some() || self.outline.is_some() || self.focus == PaneFocus::Explorer;
+        // outline, find) owns keyboard input.
+        let document_cursor_hidden = self.palette.is_some()
+            || self.outline.is_some()
+            || self.find.is_some()
+            || self.focus == PaneFocus::Explorer;
         let cursor = if document_cursor_hidden {
             None
         } else {
@@ -184,6 +186,11 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             selected: state.selected,
             scroll_offset: state.scroll_offset,
         });
+        let find = self.find.as_ref().map(|state| FindBarData {
+            query: state.query.clone(),
+            match_count: state.matches.len(),
+            current: state.current,
+        });
         OverlayData {
             sidebar,
             sidebar_selected,
@@ -194,8 +201,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             sidebar_hovered: self.explorer_hover,
             sidebar_header,
             outline,
-            // Find bar is a later slice.
-            find: None,
+            find,
         }
     }
 
@@ -308,6 +314,13 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         options.reveal_active_block = self.mode == EditorMode::Insert;
         options.collapsed_details = self.collapsed_details.clone();
         options.selection = self.selection();
+        if let Some(find) = &self.find {
+            options.search_matches = find.matches.clone();
+            options.search_current = find
+                .current
+                .and_then(|index| find.matches.get(index))
+                .copied();
+        }
         let image_mode_value = self.config.editor.image_mode.trim();
         options.image_mode = if image_mode_value.eq_ignore_ascii_case("card") {
             LayoutImageMode::Card

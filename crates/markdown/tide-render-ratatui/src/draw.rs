@@ -172,10 +172,34 @@ pub fn draw(frame: &mut Frame, model: &RenderModel, theme: &Theme, params: &Fram
             ..area
         };
         let status_style = to_ratatui(theme.style(style_name::STATUS_BAR));
-        frame.render_widget(
-            Paragraph::new(params.status.to_owned()).style(status_style),
-            status_area,
-        );
+        // The find bar owns the status row while it is open (it
+        // overrides the document status text for that frame). On a
+        // 1-row frame there is no status row, so it is not drawn.
+        let status_line = match &overlay.find {
+            Some(find) => {
+                let mut spans = vec![UiSpan::styled(
+                    format!("/{}", find.query),
+                    to_ratatui(theme.style(style_name::SEARCH_CURRENT)),
+                )];
+                if find.match_count > 0 {
+                    let position = find
+                        .current
+                        .map_or(0, |index| (index.saturating_add(1)).min(find.match_count));
+                    spans.push(UiSpan::styled(
+                        format!("  [{position}/{}]", find.match_count),
+                        to_ratatui(theme.style(style_name::TEXT)),
+                    ));
+                } else {
+                    spans.push(UiSpan::styled(
+                        "  [no matches]".to_owned(),
+                        to_ratatui(theme.style(style_name::TEXT)),
+                    ));
+                }
+                UiLine::from(spans)
+            }
+            None => UiLine::from(params.status.to_owned()),
+        };
+        frame.render_widget(Paragraph::new(status_line).style(status_style), status_area);
     }
 
     if let Some((line, column)) = params.cursor
@@ -527,7 +551,8 @@ mod tests {
     use super::*;
     use ratatui::{Terminal, backend::TestBackend};
     use tide_render_model::{
-        DecodedPixels, ImageSlot, Line, OutlineData, OutlineItem, PaletteData, SidebarRow, Span,
+        DecodedPixels, FindBarData, ImageSlot, Line, OutlineData, OutlineItem, PaletteData,
+        SidebarRow, Span,
     };
     use tide_theme::Theme;
     use tide_types::{ByteOffset, Revision, SourceRange};
@@ -636,6 +661,87 @@ mod tests {
         let buffer = draw_with(TestBackend::new(20, 4), &model, &Theme::dark(), &p);
         assert!(row_text(&buffer, 0, 20).contains("Hello"));
         assert!(row_text(&buffer, 3, 20).contains("saved"));
+    }
+
+    #[test]
+    fn find_bar_overrides_status_row() {
+        let model = model_with(vec![Line::new()], 20);
+        let overlay = OverlayData {
+            find: Some(FindBarData {
+                query: "abc".to_owned(),
+                match_count: 5,
+                current: Some(1),
+            }),
+            ..Default::default()
+        };
+        let mut p = params(&overlay);
+        p.status = "saved";
+        let buffer = draw_with(TestBackend::new(20, 4), &model, &Theme::dark(), &p);
+        let status_row = row_text(&buffer, 3, 20);
+        assert!(status_row.contains("/abc  [2/5]"), "{status_row:?}");
+        assert!(!status_row.contains("saved"), "{status_row:?}");
+    }
+
+    #[test]
+    fn find_bar_shows_no_matches_and_zero_position() {
+        let model = model_with(vec![Line::new()], 20);
+        // No current match (e.g. just cycled past a recompute) with
+        // matches present renders position 0, not 1.
+        let overlay = OverlayData {
+            find: Some(FindBarData {
+                query: "ab".to_owned(),
+                match_count: 3,
+                current: None,
+            }),
+            ..Default::default()
+        };
+        let buffer = draw_with(
+            TestBackend::new(20, 4),
+            &model,
+            &Theme::dark(),
+            &params(&overlay),
+        );
+        let status_row = row_text(&buffer, 3, 20);
+        assert!(status_row.contains("/ab  [0/3]"), "{status_row:?}");
+
+        let overlay = OverlayData {
+            find: Some(FindBarData {
+                query: "zzz".to_owned(),
+                match_count: 0,
+                current: None,
+            }),
+            ..Default::default()
+        };
+        let buffer = draw_with(
+            TestBackend::new(20, 4),
+            &model,
+            &Theme::dark(),
+            &params(&overlay),
+        );
+        let status_row = row_text(&buffer, 3, 20);
+        assert!(status_row.contains("/zzz  [no matches]"), "{status_row:?}");
+    }
+
+    #[test]
+    fn find_bar_not_drawn_on_single_row_frame() {
+        let model = model_with(vec![Line::with_spans(vec![span("Hello", "text")])], 20);
+        let overlay = OverlayData {
+            find: Some(FindBarData {
+                query: "zzz".to_owned(),
+                match_count: 0,
+                current: None,
+            }),
+            ..Default::default()
+        };
+        let buffer = draw_with(
+            TestBackend::new(20, 1),
+            &model,
+            &Theme::dark(),
+            &params(&overlay),
+        );
+        let row0 = row_text(&buffer, 0, 20);
+        assert!(row0.contains("Hello"), "{row0:?}");
+        assert!(!row0.contains("zzz"), "no status row on a 1-row frame");
     }
 
     #[test]

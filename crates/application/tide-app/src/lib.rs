@@ -18,6 +18,7 @@
 //! - `mouse` — pointer handling (click/drag/wheel, sidebar & palette).
 //! - `palette` — fuzzy palette filtering, paging, modal keys/clicks.
 //! - `outline` — heading picker collection, paging, modal keys/clicks.
+//! - `find` — inline find bar matching, cycling, accept/cancel, n/N repeat.
 //! - `explorer` — explorer sidebar tree, navigation, refresh.
 //! - `session` — per-document view-state restore/save.
 //! - `workspace` — multi-root workspace state restore/save.
@@ -28,6 +29,7 @@
 mod app;
 mod edit;
 mod explorer;
+mod find;
 mod input;
 mod mouse;
 mod outline;

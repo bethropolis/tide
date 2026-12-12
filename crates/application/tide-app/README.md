@@ -8,8 +8,9 @@ from `tide-terminal-api` events to editor actions (`action_for`,
 Editing is modal (Phase 1, a deliberate breaking change from the
 pre-modal behaviour): an orthogonal `EditorMode` (`Normal`/`Insert`)
 and `PaneFocus` (`Document`/`Explorer`) decide what a key does. The
-fuzzy palette remains a further modal overlay, checked first: while it
-is open, arrows move its selection by one item, PageUp/PageDown by one
+fuzzy palette, outline picker and inline find bar are further modal
+overlays, checked first and mutually exclusive: while the palette is
+open, arrows move its selection by one item, PageUp/PageDown by one
 visible page (clamped at both ends), Enter opens the selected file,
 and a mouse click on a drawn palette item opens that file (clicks
 elsewhere while the palette is open are ignored).
@@ -53,11 +54,12 @@ from the document.
 Key autorepeat (`KeyKind::Repeat`) is handled exactly like a press,
 in every dispatch layer.
 
-### Global (both editor modes, either pane focus, unless the palette is open)
+### Global (both editor modes, either pane focus, unless a modal overlay is open)
 
-`Ctrl+E`/`Ctrl+P`/`Ctrl+Q`/`Ctrl+S` interception is preserved ahead of
-mode/pane dispatch; the other global Ctrl commands below also run
-while the explorer pane is focused (the palette still wins).
+`Ctrl+E`/`Ctrl+P`/`Ctrl+O`/`Ctrl+F`/`Ctrl+Q`/`Ctrl+S` interception is
+preserved ahead of mode/pane dispatch; the other global Ctrl commands
+below also run while the explorer pane is focused (an open
+palette/outline/find bar still wins).
 
 | Key | Action |
 |---|---|
@@ -66,6 +68,7 @@ while the explorer pane is focused (the palette still wins).
 | `Ctrl+E` | Toggle explorer sidebar (ends on document focus) |
 | `Ctrl+P` | Open fuzzy palette |
 | `Ctrl+O` | Toggle document outline picker |
+| `Ctrl+F` | Open the inline find bar (focuses the document) |
 | `Ctrl+T` | Toggle task marker under the cursor |
 | `Alt+Enter` | Copy link/image destination under the cursor |
 | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copy / cut / paste (clipboard, yank fallback) |
@@ -110,7 +113,9 @@ offsets, excluding the line terminator).
 | `Enter` / `Space` | Contextual, in order: toggle task under cursor → fold/unfold `<details>` under cursor → activate link under cursor → enter Insert (inserting nothing) |
 | `Esc` | Clear the selection |
 | `Tab` / `BackTab` | Focus the explorer if the sidebar is shown, else a status hint (no-op) |
-| Other printable keys (incl. `q`, `x`, `:`, `/`, `n`, `N`) | Ignored (no edit); find is a later phase |
+| `/` | Open the inline find bar with an empty query |
+| `n` / `N` | Repeat the last accepted find query: next / previous match (wraps) |
+| Other printable keys (incl. `q`, `x`, `:`) | Ignored (no edit) |
 | `Backspace` / `Delete` | Ignored in Normal mode |
 
 `i`/`a`/`I`/`A`/`o`/`O` collapse any selection before taking effect.
@@ -189,6 +194,36 @@ A mouse click on a drawn heading selects and jumps to it (mapped
 through the same scrolled window the renderer draws); the wheel moves
 the selection by one. Jumping collapses any selection and re-scrolls
 the document to the heading.
+
+### Inline find bar (`/` or `Ctrl+F`)
+
+`/` in Normal mode (document focus) or `Ctrl+F` in either mode and
+pane focus opens the find bar on the status row. It closes the palette
+and outline overlays (and opening either of those closes it). Matching
+is ASCII-case-insensitive and non-overlapping, left to right over the
+buffer source; non-ASCII query bytes must match exactly. The current
+match starts at the nearest match at or after the cursor (wrapping to
+the first) and is highlighted as `search_current`, the others as
+`search_match` (the selection still wins over both).
+
+While the bar is open it is modal and **non-destructive**: the cursor
+and selection do not move until Enter accepts a match. `Esc`/`Ctrl+F`
+cancel and restore the cursor and selection saved on open.
+
+| Key | Action |
+|---|---|
+| Printable chars | Append to the query (paste appends too, CR/LF stripped) |
+| `Backspace` | Remove the last grapheme of the query |
+| `Down`, `Ctrl+N` | Next match (wraps) |
+| `Up`, `Ctrl+P` | Previous match (wraps) |
+| `Enter` | Accept: jump to the current match start, collapse the selection, close |
+| `Esc`, `Ctrl+F` | Cancel: restore cursor/selection, close |
+
+The status row shows `/{query}` followed by `[current/count]` or
+`[no matches]`; on a 1-row terminal there is no status row, so the bar
+is not drawn. After accepting a non-empty query, Normal-mode `n`/`N`
+repeat it (next/previous, wrapping) without opening the bar; with no
+previous query the status says `No previous search`.
 
 ### Link activation (Normal-mode Enter/Space)
 
