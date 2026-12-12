@@ -2966,13 +2966,20 @@ fn normal_printable_keys_never_insert_and_hjkl_navigate() {
     assert_eq!(app.mode(), EditorMode::Normal);
     // Printable keys that are not Normal commands (note: "hello"
     // would be a poor probe here — h/l navigate and o opens a line,
-    // so it is not inert) never edit the buffer.
-    type_chars(&mut app, "exzq:/nN");
+    // so it is not inert; `/` and n/N are find commands since Phase 7,
+    // covered by the find tests) never edit the buffer.
+    type_chars(&mut app, "exzq:");
     assert_eq!(
         app.buffer_text(),
         source,
         "Normal printables must not insert"
     );
+    assert_eq!(app.cursor_byte(), 0);
+    // `/` opens the find bar instead of inserting; Esc closes it
+    // without touching the buffer or cursor.
+    app.handle_event(key(KC::Char('/'))).expect("open find");
+    app.handle_event(key(KC::Esc)).expect("close find");
+    assert_eq!(app.buffer_text(), source);
     assert_eq!(app.cursor_byte(), 0);
     // Backspace/Delete are ignored in Normal mode too.
     app.handle_event(key(KC::Backspace))
