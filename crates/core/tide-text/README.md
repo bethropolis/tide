@@ -29,6 +29,18 @@ Terminals supply the font; with a mono Nerd Font (patcher `--mono`,
 every icon exactly one cell) PUA icons measure 1 cell —
 `char_display_width` pins every PUA character to 1. Two non-PUA Nerd
 glyphs are pinned narrowly the same way, U+26A1 and U+2630 (only those
-codepoints; upstream `unicode-width` measures them as 2). All
-byte ↔ cell conversions here delegate to `char_display_width`, so it
-is the single width fix point.
+codepoints; upstream `unicode-width` measures them as 2).
+
+## Grapheme widths
+
+`grapheme_display_width` is Tide's single grapheme-width definition
+(Phase 0 contract §9); layout and hit-testing delegate to it. The
+terminal-behaviour battery in `src/width.rs` (ZWJ emoji, flag
+sequences, skin-tone modifiers, keycaps, VS15/VS16 presentation,
+combining marks, wide CJK, PUA icons) eliminated measuring a
+cluster as the `max()` or `sum()` of its scalar widths: multi-scalar
+clusters delegate to `unicode-width`'s string width, which
+implements the emoji sequence rules terminals implement.
+Single scalars keep the pins above and the controls-are-zero rule,
+and `byte_to_display_col` sums per-grapheme widths so it is the
+true inverse of `display_col_to_byte` at grapheme boundaries.

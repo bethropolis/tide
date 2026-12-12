@@ -14,8 +14,6 @@ mod position;
 pub use lookup::{source_at, source_at_clamped, source_range_at};
 pub use position::{position_of_source, position_of_source_snapped};
 
-use tide_text::char_display_width;
-
 /// A position in terminal cells: zero-based visual line and column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CellPosition {
@@ -26,10 +24,10 @@ pub struct CellPosition {
 }
 
 /// Display width of one grapheme in terminal cells (0 for zero-width
-/// graphemes such as standalone combining marks), matching layout.
-pub(crate) fn grapheme_width(grapheme: &str) -> usize {
-    grapheme.chars().map(char_display_width).sum()
-}
+/// graphemes such as standalone combining marks). Delegates to
+/// Tide's single grapheme-width definition in `tide-text`
+/// (Phase 0 contract §9), matching layout exactly.
+pub(crate) use tide_text::grapheme_display_width as grapheme_width;
 
 #[cfg(test)]
 mod tests {
@@ -128,6 +126,46 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn emoji_clusters_occupy_two_cells_end_to_end() {
+        // Layout and hit-testing share tide-text's single grapheme
+        // width: a ZWJ family and a flag each occupy 2 cells, so
+        // the following graphemes sit at columns 2 and 5.
+        let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+        let flag = "\u{1f1fa}\u{1f1f8}";
+        let source = format!("{family}x{flag}y");
+        let m = model(&source, Some(0), 40);
+        let x_byte = family.len();
+        let flag_byte = x_byte + 1;
+        let y_byte = flag_byte + flag.len();
+        assert_eq!(
+            position_of_source(&m, x_byte),
+            Some(CellPosition { line: 0, column: 2 })
+        );
+        assert_eq!(
+            position_of_source(&m, flag_byte),
+            Some(CellPosition { line: 0, column: 3 })
+        );
+        assert_eq!(
+            position_of_source(&m, y_byte),
+            Some(CellPosition { line: 0, column: 5 })
+        );
+        for (column, byte) in [
+            (0, 0),
+            (1, 0),
+            (2, x_byte),
+            (3, flag_byte),
+            (4, flag_byte),
+            (5, y_byte),
+        ] {
+            assert_eq!(
+                source_at(&m, CellPosition { line: 0, column }),
+                Some(byte),
+                "column {column}"
+            );
+        }
     }
 
     #[test]
