@@ -5,6 +5,13 @@
 //! this crate. The underlying `arboard::Clipboard` is kept alive for the
 //! lifetime of this adapter: on Linux the clipboard contents are hosted
 //! by the owning process and may vanish when it is dropped.
+//!
+//! The dependency disables arboard's default features: this adapter is
+//! text-only (`get_text`/`set_text`/`clear`), so it does not pull
+//! arboard's `image-data` feature (and with it the `image` crate) for
+//! APIs it never calls. Measured Phase 0 experiment (guide §10.7 /
+//! phase0-contracts §10.2); see the crate README for before/after
+//! dependency-graph numbers.
 #![forbid(unsafe_code)]
 
 use tide_clipboard_api::{Clipboard, ClipboardError};
@@ -149,6 +156,60 @@ mod tests {
             },
             Err(error) => {
                 eprintln!("backend present but set_text failed ({error}); degrading");
+                assert!(matches!(
+                    error,
+                    ClipboardError::Unavailable(_)
+                        | ClipboardError::ContentNotAvailable
+                        | ClipboardError::Failed(_)
+                ));
+            }
+        }
+    }
+
+    /// `clear()` empties the clipboard (a real clear, not the trait
+    /// default of setting empty text) when a backend exists; headless
+    /// hosts degrade gracefully, as in the round-trip test above.
+    /// This also guards the text-only feature set: `clear` must stay
+    /// available with arboard's `image-data` feature disabled.
+    #[test]
+    fn clear_removes_text_or_degrades_gracefully() {
+        let mut clipboard = match ArboardClipboard::new() {
+            Ok(clipboard) => clipboard,
+            Err(error) => {
+                eprintln!("no clipboard backend available ({error}); skipping clear test");
+                assert!(
+                    matches!(
+                        error,
+                        ClipboardError::Unavailable(_) | ClipboardError::Failed(_)
+                    ),
+                    "unexpected probe error: {error:?}"
+                );
+                return;
+            }
+        };
+
+        const TEXT: &str = "tide clipboard clear test";
+        match clipboard.set_text(TEXT).and_then(|()| clipboard.clear()) {
+            Ok(()) => match clipboard.get_text() {
+                // Cleared: no stale text remains. Backends report
+                // this as ContentNotAvailable (empty selection) or,
+                // on some platforms, as empty text.
+                Err(ClipboardError::ContentNotAvailable) => {}
+                Ok(text) => assert!(text.is_empty(), "stale text after clear: {text:?}"),
+                Err(error) => {
+                    eprintln!(
+                        "backend present but get_text after clear failed ({error}); degrading"
+                    );
+                    assert!(matches!(
+                        error,
+                        ClipboardError::Unavailable(_)
+                            | ClipboardError::ContentNotAvailable
+                            | ClipboardError::Failed(_)
+                    ));
+                }
+            },
+            Err(error) => {
+                eprintln!("backend present but set/clear failed ({error}); degrading");
                 assert!(matches!(
                     error,
                     ClipboardError::Unavailable(_)
