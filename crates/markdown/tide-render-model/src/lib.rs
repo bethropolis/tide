@@ -16,5 +16,6 @@ mod overlay;
 
 pub use model::{DecodedPixels, ImageSlot, Line, RenderModel, Span};
 pub use overlay::{
-    OverlayData, PaletteBox, PaletteData, SidebarRow, palette_box, sidebar_width, visible_window,
+    OverlayData, PaletteBox, PaletteData, SIDEBAR_MIN_WIDTH, SidebarRow, palette_box,
+    sidebar_width, sidebar_width_sized, visible_window,
 };

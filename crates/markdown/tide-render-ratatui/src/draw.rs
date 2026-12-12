@@ -655,6 +655,7 @@ mod tests {
             sidebar: vec![SidebarRow::plain("a.md"), SidebarRow::plain("b.md")],
             sidebar_selected: 1,
             palette: None,
+            ..Default::default()
         };
         let buffer = draw_with(
             TestBackend::new(60, 4),
@@ -684,6 +685,7 @@ mod tests {
                 .collect(),
             sidebar_selected: 15,
             palette: None,
+            ..Default::default()
         };
         let buffer = draw_with(
             TestBackend::new(40, 4),
@@ -715,6 +717,7 @@ mod tests {
                 selected: 99,
                 scroll_offset: 0,
             }),
+            ..Default::default()
         };
         let buffer = draw_with(
             TestBackend::new(40, 10),
@@ -760,6 +763,7 @@ mod tests {
                 selected: 1,
                 scroll_offset: 0,
             }),
+            ..Default::default()
         };
         let buffer = draw_with(
             TestBackend::new(40, 10),
@@ -793,6 +797,7 @@ mod tests {
                         selected: 4,
                         scroll_offset: 3,
                     }),
+                    ..Default::default()
                 };
                 let mut p = params(&overlay);
                 p.cursor = Some((0, 0));
@@ -806,6 +811,7 @@ mod tests {
             sidebar: vec![SidebarRow::plain("a.md")],
             sidebar_selected: 0,
             palette: None,
+            ..Default::default()
         };
         let buffer = draw_with(
             TestBackend::new(1, 2),

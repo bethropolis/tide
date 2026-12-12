@@ -95,6 +95,24 @@ pub struct OverlayData {
     pub sidebar_selected: usize,
     /// Fuzzy palette, when open.
     pub palette: Option<PaletteData>,
+    /// First sidebar entry index drawn (independent scroll offset;
+    /// row 0 of the sidebar is always the header, so entries start
+    /// one row below it). The application owns this value: keyboard
+    /// navigation adjusts it to keep the selection visible, mouse
+    /// wheel moves it without touching the selection.
+    pub sidebar_scroll: usize,
+    /// Explicit sidebar width in cells (divider drag), clamped by
+    /// [`sidebar_width_sized`]; `None` selects the automatic width.
+    pub explicit_sidebar_width: Option<usize>,
+    /// Whether the explorer pane currently owns keyboard focus
+    /// (drives the stronger divider rendering).
+    pub sidebar_focused: bool,
+    /// Sidebar entry index under the pointer, if any (hover
+    /// rendering only; never changes selection or focus).
+    pub sidebar_hovered: Option<usize>,
+    /// Explorer root label drawn in the header row (row 0) whenever
+    /// the sidebar is shown.
+    pub sidebar_header: String,
 }
 
 /// Computes the visible `(start, end)` slice of a list of
@@ -149,6 +167,52 @@ pub const fn sidebar_width(terminal_width: usize, visible: bool) -> usize {
     };
     let max = terminal_width - 1;
     if wanted < max { wanted } else { max }
+}
+
+/// Minimum sidebar width (cells) an explicit (dragged) width is
+/// clamped to, when the terminal is wide enough to afford it.
+pub const SIDEBAR_MIN_WIDTH: usize = 12;
+
+/// Sidebar width with an optional explicit (divider-dragged) width:
+/// `None` is exactly [`sidebar_width`]; `Some(w)` clamps `w` to
+/// `SIDEBAR_MIN_WIDTH..=terminal_width / 2` (never the whole
+/// terminal), shrinking both bounds proportionally on terminals too
+/// narrow for the minimum. `0` when hidden or on a 1-cell terminal,
+/// matching [`sidebar_width`].
+#[must_use]
+pub const fn sidebar_width_sized(
+    terminal_width: usize,
+    visible: bool,
+    explicit: Option<usize>,
+) -> usize {
+    if !visible || terminal_width <= 1 {
+        return 0;
+    }
+    match explicit {
+        None => sidebar_width(terminal_width, true),
+        Some(w) => {
+            let hi_by_half = terminal_width / 2;
+            let hi = if hi_by_half < 1 {
+                1
+            } else if hi_by_half > terminal_width - 1 {
+                terminal_width - 1
+            } else {
+                hi_by_half
+            };
+            let lo = if SIDEBAR_MIN_WIDTH < hi {
+                SIDEBAR_MIN_WIDTH
+            } else {
+                hi
+            };
+            if w < lo {
+                lo
+            } else if w > hi {
+                hi
+            } else {
+                w
+            }
+        }
+    }
 }
 
 /// Placement of the centred fuzzy-palette box, in terminal cells
@@ -328,6 +392,24 @@ mod tests {
         for w in 0_usize..=200 {
             assert!(sidebar_width(w, true) < w.max(1) || w == 0, "w={w}");
         }
+    }
+
+    #[test]
+    fn sidebar_width_sized_clamps_explicit_widths() {
+        // None is exactly the automatic width.
+        assert_eq!(sidebar_width_sized(80, true, None), sidebar_width(80, true));
+        // Explicit widths clamp to 12..=term/2.
+        assert_eq!(sidebar_width_sized(80, true, Some(20)), 20);
+        assert_eq!(sidebar_width_sized(80, true, Some(1)), SIDEBAR_MIN_WIDTH);
+        assert_eq!(sidebar_width_sized(80, true, Some(999)), 40);
+        // Narrow terminals shrink both bounds (never whole terminal).
+        assert_eq!(sidebar_width_sized(20, true, Some(999)), 10);
+        assert_eq!(sidebar_width_sized(20, true, Some(1)), 10);
+        assert_eq!(sidebar_width_sized(3, true, Some(9)), 1);
+        // Hidden / 1-cell terminals stay 0 regardless of explicit width.
+        assert_eq!(sidebar_width_sized(80, false, Some(20)), 0);
+        assert_eq!(sidebar_width_sized(1, true, Some(20)), 0);
+        assert_eq!(sidebar_width_sized(0, true, Some(20)), 0);
     }
 
     #[test]

@@ -124,6 +124,13 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             sidebar,
             sidebar_selected,
             palette,
+            // Phase 5 scaffold defaults; the explorer slice fills the
+            // real scroll/focus/hover/header/width values.
+            sidebar_scroll: 0,
+            explicit_sidebar_width: None,
+            sidebar_focused: false,
+            sidebar_hovered: None,
+            sidebar_header: String::new(),
         }
     }
 

@@ -114,6 +114,10 @@ pub const EXPLORER_MODIFIED: &str = "explorer_modified";
 pub const EXPLORER_GUIDE: &str = "explorer_guide";
 /// Explorer row under the pointer (hover).
 pub const EXPLORER_HOVER: &str = "explorer_hover";
+/// Explorer divider column (pane not focused).
+pub const EXPLORER_DIVIDER: &str = "explorer_divider";
+/// Explorer divider column while the explorer pane is focused.
+pub const EXPLORER_DIVIDER_FOCUSED: &str = "explorer_divider_focused";
 /// Explorer icon: Rust files.
 pub const ICON_RUST: &str = "icon_rust";
 /// Explorer icon: Markdown files.
