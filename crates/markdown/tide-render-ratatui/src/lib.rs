@@ -16,9 +16,16 @@
 //! Overlay geometry (`sidebar_width`, `palette_box`,
 //! `visible_window`) is computed by `tide-render-model` functions
 //! shared with app hit-testing.
+//!
+//! Block-image slots (`RenderModel::images`) are overlaid after the
+//! body text and before the palette: half-blocks from decoded
+//! pixels, or a bordered card labelled with alt/destination when a
+//! slot has no pixels. [`link_runs`] reports the visible hyperlink
+//! runs (absolute terminal cells) for a presenter such as OSC 8;
+//! this crate emits no terminal escapes itself.
 
 mod draw;
 mod palette;
 mod style;
 
-pub use draw::{FrameParams, draw};
+pub use draw::{FrameParams, LinkRun, draw, link_runs};

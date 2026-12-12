@@ -10,6 +10,7 @@ name = "tide_render_ratatui"
 path = "src/lib.rs"
 
 [dependencies]
+tide_text = { workspace = true }
 tide_render_model = { workspace = true }
 tide_theme = { workspace = true }
 tide_types = { workspace = true }

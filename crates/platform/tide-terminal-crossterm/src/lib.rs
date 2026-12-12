@@ -4,17 +4,29 @@
 //! events; backend types never escape this crate except `Frame` in
 //! [`CrosstermTerminal::draw`], which is the render-side half of this
 //! adapter (the renderer itself is `tide-render-ratatui`).
+//!
+//! Capabilities reported by this adapter are deliberately
+//! conservative (see [`detect_capabilities`]): only environment hints
+//! and facts about what this adapter itself emits are claimed.
+//! Native Kitty graphics and Sixel presenters are **not** implemented
+//! here — there is no encoder, and their capability fields stay
+//! [`tide_terminal_api::Support::Unknown`] absent an explicit config
+//! override — until manual verification on real terminals passes the
+//! project verification gate (no protocol bytes are written from
+//! memory).
 
 mod map;
 
-use std::io::{self, Stdout};
+use std::io::{self, Stdout, Write};
 
 use crossterm::{
     ExecutableCommand, event, execute,
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use ratatui::{Frame, Terminal as RatatuiTerminal, backend::CrosstermBackend};
-use tide_terminal_api::{Terminal, TerminalCursorShape, TerminalError, TerminalEvent};
+use tide_terminal_api::{
+    Support, Terminal, TerminalCapabilities, TerminalCursorShape, TerminalError, TerminalEvent,
+};
 
 fn err<E: std::fmt::Display>(e: E) -> TerminalError {
     TerminalError::Failed(e.to_string())
@@ -25,6 +37,7 @@ fn err<E: std::fmt::Display>(e: E) -> TerminalError {
 pub struct CrosstermTerminal {
     terminal: RatatuiTerminal<CrosstermBackend<Stdout>>,
     started: bool,
+    capabilities: TerminalCapabilities,
 }
 
 impl CrosstermTerminal {
@@ -36,7 +49,20 @@ impl CrosstermTerminal {
         Ok(Self {
             terminal,
             started: false,
+            capabilities: detect_capabilities_from_env(),
         })
+    }
+
+    /// Replaces the capabilities reported by [`Terminal::capabilities`].
+    ///
+    /// The composition root calls this once with the detected
+    /// capabilities after config overrides have been applied
+    /// ([`apply_overrides`]); detection alone
+    /// ([`detect_capabilities_from_env`]) is already in place from
+    /// [`CrosstermTerminal::new`], so calling this is only needed to
+    /// layer overrides on top.
+    pub fn set_capabilities(&mut self, capabilities: TerminalCapabilities) {
+        self.capabilities = capabilities;
     }
 
     /// Draws one frame through the backend. Requires `start`ed.
@@ -45,6 +71,39 @@ impl CrosstermTerminal {
             return Err(TerminalError::NotStarted);
         }
         self.terminal.draw(render).map_err(err)?;
+        Ok(())
+    }
+
+    /// Presents OSC 8 hyperlinks for already-drawn `runs`: for each
+    /// run, moves the cursor to `(x, y)` and writes the link escape
+    /// (see [`osc8_escape`]) to stdout, then flushes once.
+    ///
+    /// Requires `start`ed ([`TerminalError::NotStarted`] otherwise).
+    /// A no-op returning `Ok(())` unless the current capabilities
+    /// report [`Support::Yes`] for `osc8_hyperlinks` (see
+    /// [`osc8_active`]); [`Support::Unknown`] is not support.
+    ///
+    /// Call immediately after [`draw`](Self::draw). The writes
+    /// bypass the ratatui diff buffer: the cursor is moved and the
+    /// run text is rewritten unstyled, so until a later frame
+    /// repaints those cells the terminal shows the text without the
+    /// frame's per-cell styling, and ratatui's diff (which compares
+    /// buffers, not the physical screen) may not repaint identical
+    /// cells on the next frame. That interaction is a known
+    /// limitation of this v1 presenter, not hidden behaviour.
+    pub fn present_links(&mut self, runs: &[Osc8Link]) -> Result<(), TerminalError> {
+        self.require_started()?;
+        if !osc8_active(self.capabilities) {
+            return Ok(());
+        }
+        let mut stdout = io::stdout();
+        for run in runs {
+            let _ = stdout
+                .execute(crossterm::cursor::MoveTo(run.x, run.y))
+                .map_err(err)?;
+            write!(stdout, "{}", osc8_escape(&run.destination, &run.text)).map_err(err)?;
+        }
+        stdout.flush().map_err(err)?;
         Ok(())
     }
 
@@ -146,6 +205,10 @@ impl Terminal for CrosstermTerminal {
         terminal::size().map_err(err)
     }
 
+    fn capabilities(&self) -> TerminalCapabilities {
+        self.capabilities
+    }
+
     fn set_cursor_shape(&mut self, shape: TerminalCursorShape) -> Result<(), TerminalError> {
         // Writes escape codes like `draw`: refuse before `start`
         // rather than scribbling on a cooked/restored screen.
@@ -197,5 +260,286 @@ impl Terminal for CrosstermTerminal {
 impl Drop for CrosstermTerminal {
     fn drop(&mut self) {
         let _ = self.stop();
+    }
+}
+
+/// Conservative capability detection from environment hints.
+///
+/// Pure and testable: `env` looks a variable up by name (returning
+/// `None` when unset). Policy per field:
+///
+/// - `true_color`: [`Support::Yes`] iff `COLORTERM` is exactly
+///   `"truecolor"` or `"24bit"`; anything else (unset, empty, other
+///   values) is [`Support::Unknown`] — never claimed absent, and a
+///   terminal's brand name never substitutes for the hint.
+/// - `mouse_sgr`: [`Support::Yes`] — a fact about what this adapter
+///   emits: `start` enables crossterm mouse capture (SGR-encoded
+///   reporting). This says nothing about whether a given terminal
+///   honours it.
+/// - `bracketed_paste`: [`Support::Yes`] — likewise factual:
+///   `start` enables bracketed paste.
+/// - `focus_events`: [`Support::No`] — this adapter never enables
+///   focus reporting (and drops focus events if they ever arrive).
+/// - Everything else — `styled_underlines`, `synchronized_output`,
+///   `kitty_keyboard`, `cursor_style`, `osc8_hyperlinks`,
+///   `osc52_clipboard`, `kitty_graphics`, `sixel`, and
+///   `unicode_width_profile` — stays [`Support::Unknown`]: v1 runs
+///   no protocol probe. In particular the Kitty keyboard probe is
+///   **not** called (an interactive query risks hanging or
+///   desynchronising input on terminals that never answer), even
+///   though `set_cursor_shape` does emit DECSCUSR — harmless when
+///   ignored, so `cursor_style` is honestly left `Unknown` rather
+///   than claimed. Unknown means "fall back safely", never support.
+///
+/// Native graphics (Kitty graphics / Sixel) presenters are deferred
+/// pending manual verification on real terminals; no encoder exists
+/// in this crate yet, so those fields remain `Unknown` absent an
+/// explicit config override ([`apply_overrides`] — an override
+/// records the user's assertion, it does not make this adapter emit
+/// a graphics protocol).
+#[must_use]
+pub fn detect_capabilities(env: &dyn Fn(&str) -> Option<String>) -> TerminalCapabilities {
+    let true_color = match env("COLORTERM").as_deref() {
+        Some("truecolor") | Some("24bit") => Support::Yes,
+        _ => Support::Unknown,
+    };
+    TerminalCapabilities {
+        true_color,
+        styled_underlines: Support::Unknown,
+        synchronized_output: Support::Unknown,
+        kitty_keyboard: Support::Unknown,
+        cursor_style: Support::Unknown,
+        osc8_hyperlinks: Support::Unknown,
+        osc52_clipboard: Support::Unknown,
+        kitty_graphics: Support::Unknown,
+        sixel: Support::Unknown,
+        mouse_sgr: Support::Yes,
+        focus_events: Support::No,
+        bracketed_paste: Support::Yes,
+        unicode_width_profile: tide_terminal_api::UnicodeWidthProfile::Unknown,
+    }
+}
+
+/// [`detect_capabilities`] against the process environment.
+#[must_use]
+pub fn detect_capabilities_from_env() -> TerminalCapabilities {
+    detect_capabilities(&|key| std::env::var(key).ok())
+}
+
+/// Applies optional config overrides to `caps`, one field each:
+/// `Some(true)` → [`Support::Yes`], `Some(false)` →
+/// [`Support::No`], `None` → the detected value is unchanged.
+///
+/// Only the four overridable fields are touched
+/// (`kitty_graphics`, `sixel`, `osc8_hyperlinks`, `kitty_keyboard`);
+/// every other field passes through verbatim.
+#[must_use]
+pub fn apply_overrides(
+    mut caps: TerminalCapabilities,
+    kitty_graphics: Option<bool>,
+    sixel: Option<bool>,
+    osc8: Option<bool>,
+    kitty_keyboard: Option<bool>,
+) -> TerminalCapabilities {
+    fn apply(current: Support, over: Option<bool>) -> Support {
+        match over {
+            Some(true) => Support::Yes,
+            Some(false) => Support::No,
+            None => current,
+        }
+    }
+    caps.kitty_graphics = apply(caps.kitty_graphics, kitty_graphics);
+    caps.sixel = apply(caps.sixel, sixel);
+    caps.osc8_hyperlinks = apply(caps.osc8_hyperlinks, osc8);
+    caps.kitty_keyboard = apply(caps.kitty_keyboard, kitty_keyboard);
+    caps
+}
+
+/// One hyperlink to present at terminal cell `(x, y)` (0-based,
+/// the same coordinates the renderer drew the text at).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Osc8Link {
+    /// Terminal cell column of the first linked character.
+    pub x: u16,
+    /// Terminal cell row of the linked text.
+    pub y: u16,
+    /// Visible link text.
+    pub text: String,
+    /// Link destination (URI).
+    pub destination: String,
+}
+
+/// Whether OSC 8 presentation is active for `caps`: only on an
+/// explicit [`Support::Yes`]. Pure so the gating is testable
+/// without a tty.
+#[must_use]
+pub fn osc8_active(caps: TerminalCapabilities) -> bool {
+    caps.osc8_hyperlinks == Support::Yes
+}
+
+/// Strips ESC and every C0/C1 control character (and DEL) from `s`.
+///
+/// Document content must never be able to terminate an OSC sequence
+/// early (BEL, ST) or inject a new escape out of an OSC 8
+/// destination/text, so both parts are sanitised before use.
+fn strip_controls(s: &str) -> String {
+    s.chars()
+        .filter(|c| {
+            let v = *c as u32;
+            v >= 0x20 && !(0x7f..=0x9f).contains(&v)
+        })
+        .collect()
+}
+
+/// The exact OSC 8 hyperlink escape for `destination`/`text`:
+/// `ESC ] 8 ;; {destination} ESC \ {text} ESC ] 8 ;; ESC \`,
+/// with both parts sanitised by [`strip_controls`] first (ESC, BEL,
+/// newline, and all other C0/C1 controls are removed, never
+/// escaped through).
+#[must_use]
+pub fn osc8_escape(destination: &str, text: &str) -> String {
+    format!(
+        "\x1b]8;;{}\x1b\\{}\x1b]8;;\x1b\\",
+        strip_controls(destination),
+        strip_controls(text)
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env_with(colorterm: Option<&str>) -> impl Fn(&str) -> Option<String> {
+        let value = colorterm.map(str::to_owned);
+        move |key| {
+            if key == "COLORTERM" {
+                value.clone()
+            } else {
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn detect_truecolor_hints() {
+        for value in ["truecolor", "24bit"] {
+            let caps = detect_capabilities(&env_with(Some(value)));
+            assert_eq!(caps.true_color, Support::Yes, "{value:?}");
+        }
+        for value in [None, Some(""), Some("yes"), Some("256"), Some("TRUECOLOR")] {
+            let caps = detect_capabilities(&env_with(value));
+            assert_eq!(
+                caps.true_color,
+                Support::Unknown,
+                "{value:?} must not claim true colour"
+            );
+        }
+    }
+
+    #[test]
+    fn detect_emitted_modes_and_unknown_rest() {
+        for caps in [
+            detect_capabilities(&env_with(Some("truecolor"))),
+            detect_capabilities(&env_with(None)),
+        ] {
+            // Factual about what start() emits / never enables.
+            assert_eq!(caps.mouse_sgr, Support::Yes);
+            assert_eq!(caps.bracketed_paste, Support::Yes);
+            assert_eq!(caps.focus_events, Support::No);
+            // No probe in v1: everything else stays Unknown.
+            assert_eq!(caps.styled_underlines, Support::Unknown);
+            assert_eq!(caps.synchronized_output, Support::Unknown);
+            assert_eq!(caps.kitty_keyboard, Support::Unknown);
+            assert_eq!(caps.cursor_style, Support::Unknown);
+            assert_eq!(caps.osc8_hyperlinks, Support::Unknown);
+            assert_eq!(caps.osc52_clipboard, Support::Unknown);
+            assert_eq!(caps.kitty_graphics, Support::Unknown);
+            assert_eq!(caps.sixel, Support::Unknown);
+            assert_eq!(
+                caps.unicode_width_profile,
+                tide_terminal_api::UnicodeWidthProfile::Unknown
+            );
+        }
+    }
+
+    #[test]
+    fn overrides_each_field_true_false_none() {
+        let base = TerminalCapabilities::default();
+        for (over, want) in [
+            (Some(true), Support::Yes),
+            (Some(false), Support::No),
+            (None, Support::Unknown),
+        ] {
+            let caps = apply_overrides(base, over, None, None, None);
+            assert_eq!(caps.kitty_graphics, want, "kitty_graphics {over:?}");
+            let caps = apply_overrides(base, None, over, None, None);
+            assert_eq!(caps.sixel, want, "sixel {over:?}");
+            let caps = apply_overrides(base, None, None, over, None);
+            assert_eq!(caps.osc8_hyperlinks, want, "osc8 {over:?}");
+            let caps = apply_overrides(base, None, None, None, over);
+            assert_eq!(caps.kitty_keyboard, want, "kitty_keyboard {over:?}");
+        }
+        // None leaves a detected Yes untouched; unrelated fields pass
+        // through verbatim.
+        let detected = detect_capabilities(&env_with(Some("truecolor")));
+        let caps = apply_overrides(detected, None, Some(false), None, None);
+        assert_eq!(caps.true_color, Support::Yes);
+        assert_eq!(caps.mouse_sgr, Support::Yes);
+        assert_eq!(caps.sixel, Support::No);
+        assert_eq!(caps.kitty_graphics, Support::Unknown);
+        assert_eq!(caps.osc8_hyperlinks, Support::Unknown);
+        assert_eq!(caps.kitty_keyboard, Support::Unknown);
+        assert_eq!(caps.focus_events, Support::No);
+    }
+
+    #[test]
+    fn osc8_escape_exact_bytes() {
+        assert_eq!(
+            osc8_escape("https://example.com/a?b=c", "Example"),
+            "\x1b]8;;https://example.com/a?b=c\x1b\\Example\x1b]8;;\x1b\\"
+        );
+        assert_eq!(osc8_escape("", ""), "\x1b]8;;\x1b\\\x1b]8;;\x1b\\");
+    }
+
+    #[test]
+    fn osc8_escape_strips_esc_bel_newline_and_c1() {
+        // ESC, BEL, newline, tab, DEL and a C1 control (NEL, U+0085)
+        // in either part are removed outright: the document cannot
+        // terminate the OSC early or inject its own escape.
+        let out = osc8_escape(
+            "https://x.test/\x1b]8;;evil\x07\n\t\u{7f}\u{85}end",
+            "a\x1bb\x07c\nd\u{85}e",
+        );
+        assert_eq!(
+            out,
+            "\x1b]8;;https://x.test/]8;;evilend\x1b\\abcde\x1b]8;;\x1b\\"
+        );
+        // Exactly the four delimiter ESCs remain.
+        assert_eq!(out.matches('\x1b').count(), 4);
+        assert!(!out.contains('\x07') && !out.contains('\n'));
+        assert!(!out.contains('\u{85}'));
+    }
+
+    #[test]
+    fn osc8_active_only_on_yes() {
+        // present_links itself needs a started tty (it writes to
+        // stdout after start), so its gating is tested here through
+        // the pure helper it delegates to.
+        let mut caps = TerminalCapabilities::default();
+        assert!(!osc8_active(caps), "Unknown is not support");
+        caps.osc8_hyperlinks = Support::No;
+        assert!(!osc8_active(caps));
+        caps.osc8_hyperlinks = Support::Yes;
+        assert!(osc8_active(caps));
+        // Detection alone never enables it; only an override does.
+        let detected = detect_capabilities(&env_with(Some("truecolor")));
+        assert!(!osc8_active(detected));
+        assert!(osc8_active(apply_overrides(
+            detected,
+            None,
+            None,
+            Some(true),
+            None
+        )));
     }
 }
