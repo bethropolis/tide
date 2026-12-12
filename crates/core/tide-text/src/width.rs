@@ -2,14 +2,51 @@
 
 use tide_types::{ByteOffset, CellColumn};
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::grapheme::snap_to_char_boundary;
 
 /// Display width of one grapheme cluster in terminal cells (a measure).
+///
+/// This is Tide's single grapheme-width definition (Phase 0 contract
+/// §9); layout and hit-testing delegate here instead of measuring
+/// clusters themselves. The terminal-behaviour battery in the tests
+/// below eliminated the scalar candidates: `max()` over scalars
+/// under-measures flags, keycaps, and VS16 emoji presentation,
+/// while `sum()` over scalars over-measures ZWJ sequences and
+/// skin-tone modifiers. Multi-scalar clusters therefore delegate to
+/// `unicode-width`'s string width, which implements those emoji
+/// sequence rules. Tide refinements on top of it: a single scalar
+/// delegates to [`char_display_width`] (preserving the pinned
+/// widths and controls-are-zero contract upstream disagrees with),
+/// an all-zero-width cluster measures 0, and a pinned 1-cell base
+/// with only zero-width attachments stays 1 cell.
 #[must_use]
 pub fn grapheme_display_width(grapheme: &str) -> usize {
-    grapheme.chars().map(char_display_width).max().unwrap_or(0)
+    let mut rest = grapheme.chars();
+    let Some(first) = rest.next() else {
+        return 0;
+    };
+    if rest.clone().next().is_none() {
+        // Single scalar: keep Tide's pins and controls-are-zero rule.
+        return char_display_width(first);
+    }
+    if char_display_width(first) == 0 && rest.clone().all(|ch| char_display_width(ch) == 0) {
+        // Lone combining stack / control-led all-zero-width cluster.
+        return 0;
+    }
+    if is_pinned_one(first)
+        && rest.all(|ch| {
+            char_display_width(ch) == 0 && !matches!(ch, '\u{FE0E}' | '\u{FE0F}' | '\u{200D}')
+        })
+    {
+        // Pinned 1-cell base (PUA / U+26A1 / U+2630) with only
+        // zero-width attachments: still 1 cell. A VS15/VS16 or ZWJ
+        // attachment instead requests a presentation/sequence and
+        // falls through to the string width below.
+        return 1;
+    }
+    UnicodeWidthStr::width(grapheme)
 }
 
 /// Display width of `text` in terminal cells (a measure).
@@ -37,6 +74,11 @@ pub fn is_private_use(ch: char) -> bool {
     )
 }
 
+/// Whether `ch` carries a Tide-pinned width of 1.
+fn is_pinned_one(ch: char) -> bool {
+    is_private_use(ch) || matches!(ch, '\u{26A1}' | '\u{2630}')
+}
+
 /// Display width of a single character in terminal cells (a measure).
 ///
 /// All other characters delegate to `unicode-width` (non-CJK context:
@@ -49,7 +91,7 @@ pub fn is_private_use(ch: char) -> bool {
 pub fn char_display_width(ch: char) -> usize {
     if ch == '\t' {
         0
-    } else if is_private_use(ch) || matches!(ch, '\u{26A1}' | '\u{2630}') {
+    } else if is_pinned_one(ch) {
         // Mono Nerd Font icons are exactly one cell (see `is_private_use`
         // and the pinned U+26A1/U+2630 exceptions above). Pinning PUA
         // here also keeps the width contract stable if an upstream
@@ -63,21 +105,26 @@ pub fn char_display_width(ch: char) -> usize {
 /// Display column (in terminal cells) of the grapheme at or before `byte`
 /// within a single line of text.
 ///
-/// Width is measured over the prefix `text[..byte]` (snapped to a char
-/// boundary) via [`char_display_width`], so this conversion agrees with
-/// [`display_col_to_byte`] for every grapheme (including pinned Nerd
-/// Font icons); tab characters count as `tab_width` cells each.
+/// Width is the sum of [`grapheme_display_width`] over the graphemes
+/// of the prefix `text[..byte]` (snapped to a char boundary), with
+/// tab graphemes counting as a flat `tab_width` cells each. Summing
+/// the same per-grapheme measure [`display_col_to_byte`] walks makes
+/// the two conversions true inverses at grapheme boundaries —
+/// including ZWJ, flag, modifier, and combining clusters, where a
+/// per-scalar sum would disagree. A byte inside a multi-scalar
+/// grapheme counts the partial trailing cluster as segmented in the
+/// snapped prefix; only grapheme-boundary bytes round-trip exactly.
 /// Callers doing tab-stop arithmetic should use `tide-layout` instead.
 #[must_use]
 pub fn byte_to_display_col(line: &str, byte: ByteOffset, tab_width: usize) -> CellColumn {
     let byte = snap_to_char_boundary(line, byte.get().min(line.len()));
     let mut col = 0;
-    for ch in line[..byte].chars() {
-        if ch == '\t' {
-            col += tab_width;
+    for cluster in line[..byte].graphemes(true) {
+        col += if cluster == "\t" {
+            tab_width
         } else {
-            col += char_display_width(ch);
-        }
+            grapheme_display_width(cluster)
+        };
     }
     CellColumn(col)
 }
@@ -129,9 +176,8 @@ mod tests {
         assert_eq!(grapheme_display_width("e\u{301}"), 1);
         assert_eq!(grapheme_display_width(""), 0);
         assert_eq!(display_width("e\u{301}x"), 2);
-        // Not asserted here: ZWJ family emoji width depends on the
-        // scalar widths reported by unicode-width; cluster counting
-        // (1 grapheme) is covered by emoji_zwnj_sequence.
+        // The ZWJ family's 2-cell width is asserted by
+        // grapheme_width_battery_matches_terminal_behaviour below.
         assert_eq!(grapheme_count("👨‍👩‍👧"), 1);
     }
     #[test]
@@ -239,8 +285,8 @@ mod tests {
     }
     #[test]
     fn width_of_zwj_and_control_graphemes() {
-        // Cluster width is the max scalar width: the family emoji is one
-        // wide grapheme (2 cells), not the sum of its members.
+        // The family emoji is one wide grapheme (2 cells), not the
+        // sum of its members (6) — see the battery below.
         assert_eq!(grapheme_display_width("👨\u{200d}👩\u{200d}👧"), 2);
         assert_eq!(display_width("👨\u{200d}👩\u{200d}👧x"), 3);
         // Tabs and controls measure zero at this layer (callers expand tabs).
@@ -421,5 +467,165 @@ mod tests {
         assert_eq!(byte_to_display_col(at_end, ByteOffset(2), 4), CellColumn(2));
         assert_eq!(byte_to_display_col(at_end, ByteOffset(5), 4), CellColumn(3));
         assert_eq!(display_col_to_byte(at_end, CellColumn(3), 4), ByteOffset(5));
+    }
+
+    /// Phase 0 contract §9 battery: expected terminal-cell width of
+    /// one grapheme cluster. Measured against the candidates with
+    /// unicode-width 0.2: `max()` over scalars fails flags, keycaps,
+    /// VS16 presentation, and the eye-in-speech cluster (all 1,
+    /// render 2); `sum()` fails every ZWJ sequence and skin-tone
+    /// modifier; upstream string width passes the multi-scalar
+    /// cases, with Tide's single-scalar pins and zero-width rules
+    /// layered on top in `grapheme_display_width`.
+    #[test]
+    fn grapheme_width_battery_matches_terminal_behaviour() {
+        let cases: &[(&str, &str, usize)] = &[
+            // Contract §9 acceptance cases.
+            (
+                "zwj_family",
+                "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}",
+                2,
+            ),
+            ("regional_indicator_flag_us", "\u{1f1fa}\u{1f1f8}", 2),
+            ("emoji_with_skin_tone", "\u{1f44d}\u{1f3fd}", 2),
+            ("combining_e_acute", "e\u{301}", 1),
+            ("wide_cjk", "\u{4e16}", 2),
+            ("nerd_font_pua_icon", "\u{e73e}", 1),
+            // ZWJ sequences render as one 2-cell glyph.
+            (
+                "zwj_family_of_four",
+                "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}\u{200d}\u{1f466}",
+                2,
+            ),
+            ("zwj_rainbow_flag", "\u{1f3f3}\u{fe0f}\u{200d}\u{1f308}", 2),
+            ("zwj_woman_technologist", "\u{1f469}\u{200d}\u{1f4bb}", 2),
+            (
+                "zwj_kiss",
+                "\u{1f469}\u{200d}\u{2764}\u{fe0f}\u{200d}\u{1f48b}\u{200d}\u{1f468}",
+                2,
+            ),
+            (
+                "zwj_eye_in_speech_bubble",
+                "\u{1f441}\u{fe0f}\u{200d}\u{1f5e8}\u{fe0f}",
+                2,
+            ),
+            (
+                "zwj_person_with_beard",
+                "\u{1f9d4}\u{200d}\u{2642}\u{fe0f}",
+                2,
+            ),
+            // Flags and modifiers.
+            (
+                "subdivision_flag_england",
+                "\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}",
+                2,
+            ),
+            ("skin_tone_man", "\u{1f468}\u{1f3fd}", 2),
+            ("single_regional_indicator", "\u{1f1fa}", 1),
+            ("lone_skin_tone_modifier", "\u{1f3fd}", 2),
+            // Keycaps and VS15/VS16 presentation selectors.
+            ("keycap_digit", "1\u{fe0f}\u{20e3}", 2),
+            ("keycap_hash", "#\u{fe0f}\u{20e3}", 2),
+            ("heart_vs16", "\u{2764}\u{fe0f}", 2),
+            ("heart_vs15", "\u{2764}\u{fe0e}", 1),
+            ("heart_bare", "\u{2764}", 1),
+            ("sun_vs16", "\u{2600}\u{fe0f}", 2),
+            ("sun_vs15", "\u{2600}\u{fe0e}", 1),
+            ("airplane_vs16", "\u{2708}\u{fe0f}", 2),
+            // Combining sequences and script-specific clusters.
+            ("emoji_smile", "\u{1f600}", 2),
+            ("combining_stack", "a\u{301}\u{302}", 1),
+            ("lone_combining_mark", "\u{301}", 0),
+            ("lone_combining_stack", "\u{301}\u{302}", 0),
+            ("hangul_jamo_sequence", "\u{1100}\u{1161}", 2),
+            ("devanagari_combining", "\u{915}\u{93c}", 1),
+            ("halfwidth_kana", "\u{ff71}", 1),
+            ("ambiguous_greek_alpha", "\u{3b1}", 1),
+            ("pua_with_vs16", "\u{e73e}\u{fe0f}", 1),
+            ("pua_with_combining_mark", "\u{e73e}\u{301}", 1),
+            // Tide pins: single scalar, and pinned base under a
+            // zero-width combining attachment (upstream says 2).
+            ("pinned_bolt", "\u{26a1}", 1),
+            ("pinned_trigram", "\u{2630}", 1),
+            ("pinned_bolt_with_combining", "\u{26a1}\u{301}", 1),
+            ("pinned_trigram_with_combining", "\u{2630}\u{301}", 1),
+            // VS16 on the pinned bolt requests emoji presentation.
+            ("pinned_bolt_vs16", "\u{26a1}\u{fe0f}", 2),
+            // Lone zero-width scalars and Tide's control contract.
+            ("lone_vs16", "\u{fe0f}", 0),
+            ("lone_zwj", "\u{200d}", 0),
+            ("control_bel", "\u{7}", 0),
+            ("tab_at_this_layer", "\t", 0),
+            ("empty", "", 0),
+        ];
+        for &(name, grapheme, expected) in cases {
+            if !grapheme.is_empty() {
+                assert_eq!(grapheme_count(grapheme), 1, "{name}: one cluster");
+            }
+            assert_eq!(
+                grapheme_display_width(grapheme),
+                expected,
+                "{name}: {grapheme:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn display_width_sums_battery_cluster_widths() {
+        // Per-cluster widths summed: two flags are 2 + 2, a wide
+        // cluster plus "x" is 2 + 1 — never a per-scalar sum.
+        assert_eq!(display_width("\u{1f1fa}\u{1f1f8}\u{1f1e8}\u{1f1e6}"), 4);
+        assert_eq!(display_width("\u{1f44d}\u{1f3fd}x"), 3);
+        assert_eq!(display_width("1\u{fe0f}\u{20e3}x"), 3);
+        assert_eq!(display_width("\u{2764}\u{fe0f}x"), 3);
+        assert_eq!(display_width("e\u{301}x"), 2);
+        assert_eq!(display_width("\u{7}\u{301}"), 0);
+    }
+
+    #[test]
+    fn byte_and_display_col_agree_for_emoji_clusters() {
+        // Exact end columns. With the old per-scalar byte sum the
+        // family and skin-tone rows gave 7 and 5, disagreeing with
+        // display_col_to_byte's grapheme walk.
+        for (s, end_col) in [
+            ("\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}x", 3),
+            ("\u{1f1fa}\u{1f1f8}x", 3),
+            ("\u{1f44d}\u{1f3fd}x", 3),
+            ("1\u{fe0f}\u{20e3}x", 3),
+            ("\u{2764}\u{fe0f}x", 3),
+            ("e\u{301}x", 2),
+            ("\u{26a1}\u{301}x", 2),
+        ] {
+            assert_eq!(
+                byte_to_display_col(s, ByteOffset(s.len()), 4),
+                CellColumn(end_col),
+                "{s:?} end column"
+            );
+        }
+        // Every grapheme-start byte round-trips byte -> col -> byte.
+        for s in [
+            "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}x",
+            "\u{1f1fa}\u{1f1f8}x\u{4e16}",
+            "\u{1f44d}\u{1f3fd}1\u{fe0f}\u{20e3}",
+            "\u{2764}\u{fe0f}a\u{301}\tb\u{1f600}",
+            "\u{e73e}\u{1f3f3}\u{fe0f}\u{200d}\u{1f308}",
+            "\u{26a1}\u{301}x",
+        ] {
+            let mut byte = ByteOffset(0);
+            while byte.get() < s.len() {
+                let col = byte_to_display_col(s, byte, 4);
+                assert_eq!(
+                    display_col_to_byte(s, col, 4),
+                    byte,
+                    "{s:?} byte {byte} via col {col}"
+                );
+                byte = next_grapheme_boundary(s, byte);
+            }
+            assert_eq!(
+                display_col_to_byte(s, byte_to_display_col(s, ByteOffset(s.len()), 4), 4),
+                ByteOffset(s.len()),
+                "{s:?} end via col"
+            );
+        }
     }
 }

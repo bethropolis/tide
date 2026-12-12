@@ -6,7 +6,6 @@
 use tide_document::BlockKind;
 use tide_render_model::Span;
 use tide_syntax_api::HighlightedSpan;
-use tide_text::char_display_width;
 use tide_types::{ByteOffset, SourceRange};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -182,6 +181,7 @@ pub(crate) fn point_span(text: &str, style: &str, at: ByteOffset) -> Span {
     make_span(text.to_owned(), style, vec![SourceRange::point(at); count])
 }
 
-pub(crate) fn grapheme_width(grapheme: &str) -> usize {
-    grapheme.chars().map(char_display_width).sum()
-}
+/// Per-grapheme display width in terminal cells. Delegates to
+/// Tide's single grapheme-width definition in `tide-text`
+/// (Phase 0 contract §9); do not reintroduce a local measure here.
+pub(crate) use tide_text::grapheme_display_width as grapheme_width;
