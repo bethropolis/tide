@@ -47,7 +47,7 @@ fn build(name: &str, p: &Palette) -> Theme {
     let bold = Attributes::BOLD;
     let italic = Attributes::ITALIC;
     let dim = Attributes::DIM;
-    let entries: [(&str, Style); 68] = [
+    let entries: [(&str, Style); 69] = [
         (n::TEXT, fg(p.text)),
         (n::HEADING1, fga(p.blue, bold)),
         (n::HEADING2, fga(p.blue, bold)),
@@ -126,8 +126,12 @@ fn build(name: &str, p: &Palette) -> Theme {
         (n::EXPLORER_MODIFIED, fga(p.yellow, bold)),
         (n::EXPLORER_GUIDE, fga(p.muted, dim)),
         (n::EXPLORER_HOVER, fg(p.text).with_background(p.code_bg)),
-        (n::EXPLORER_DIVIDER, fga(p.muted, dim)),
-        (n::EXPLORER_DIVIDER_FOCUSED, fga(p.blue, bold)),
+        // The explorer/viewer divider is deliberately quieter than a
+        // solid bright rule: a dim, muted hairline when unfocused and a
+        // plain muted tone (no bold, no accent colour) when focused.
+        (n::EXPLORER_DIVIDER, fga(p.code_bg, dim)),
+        (n::EXPLORER_DIVIDER_FOCUSED, fg(p.muted)),
+        (n::LINE_NUMBER, fga(p.muted, dim)),
         (n::ICON_RUST, fg(p.orange)),
         (n::ICON_MARKDOWN, fg(p.blue)),
         (n::ICON_CODE, fg(p.green)),
@@ -352,8 +356,8 @@ mod tests {
         // Set equality against the full expected vocabulary:
         // 20 original UI tokens + 39 guide §5.1 tokens (the Phase 3
         // `UNDERLINE` token joins the earlier 38) + 11 syntax
-        // tokens + 2 Phase 5 explorer-divider tokens = 72 names in
-        // each built-in.
+        // tokens + 2 Phase 5 explorer-divider tokens + the plain-text
+        // line-number token = 73 names in each built-in.
         let mut expected: Vec<&str> = vec![
             sn::TEXT,
             sn::HEADING1,
@@ -408,6 +412,7 @@ mod tests {
             sn::EXPLORER_HOVER,
             sn::EXPLORER_DIVIDER,
             sn::EXPLORER_DIVIDER_FOCUSED,
+            sn::LINE_NUMBER,
             sn::ICON_RUST,
             sn::ICON_MARKDOWN,
             sn::ICON_CODE,
@@ -419,9 +424,9 @@ mod tests {
         ];
         expected.extend(sn::SYNTAX.iter().copied());
         expected.sort_unstable();
-        assert_eq!(expected.len(), 72);
+        assert_eq!(expected.len(), 73);
         assert_eq!(dark.style_names(), expected);
-        assert_eq!(dark.style_names().len(), 72);
+        assert_eq!(dark.style_names().len(), 73);
         assert!(
             dark.style(sn::LINK)
                 .attributes
@@ -477,7 +482,7 @@ mod tests {
         let theme = Theme::dark().with_style(sn::TEXT, custom);
         assert_eq!(theme.style(sn::TEXT), custom);
         let added = Theme::dark().with_style("brand_new", custom);
-        assert_eq!(added.style_names().len(), 73);
+        assert_eq!(added.style_names().len(), 74);
         assert!(added.style_names().windows(2).all(|w| w[0] < w[1]));
     }
 

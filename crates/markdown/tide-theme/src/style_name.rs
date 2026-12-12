@@ -118,6 +118,8 @@ pub const EXPLORER_HOVER: &str = "explorer_hover";
 pub const EXPLORER_DIVIDER: &str = "explorer_divider";
 /// Explorer divider column while the explorer pane is focused.
 pub const EXPLORER_DIVIDER_FOCUSED: &str = "explorer_divider_focused";
+/// Plain-text (code file) line-number gutter.
+pub const LINE_NUMBER: &str = "line_number";
 /// Explorer icon: Rust files.
 pub const ICON_RUST: &str = "icon_rust";
 /// Explorer icon: Markdown files.

@@ -1,0 +1,10 @@
+{
+  "name": "tide",
+  "version": "0.1.0",
+  "features": ["markdown", "normal-insert", "outline", "find"],
+  "nested": {
+    "numbers": [1, 2, 3],
+    "flag": true,
+    "nothing": null
+  }
+}
