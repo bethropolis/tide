@@ -69,6 +69,10 @@ log_level = "info"
 tab_width = 4    # 1..=64, validated — invalid values are errors, not clamped
 scroll_off = 3
 file_icons = true   # Nerd Font icons in the explorer + palette (default on)
+image_mode = "auto" # auto | halfblock | card — block-image rendering
+
+[terminal]
+osc8 = true      # emit OSC 8 hyperlinks (default: unset = detected/off)
 ```
 
 What the running app actually consumes today:
@@ -88,10 +92,26 @@ What the running app actually consumes today:
 - `editor.scroll_off` is honored by cursor scrolling (context lines kept
   around the cursor, clamped to half the body height). `log_level`
   initializes a stderr `tracing` subscriber at startup (invalid values
-  fall back to `warn`); the codebase has no log call sites yet.
-- Overlay/merge (`ConfigOverlay::apply_to`, `load_merged_over`) exists in
-  `tide-config-model` / `tide-config-toml` as a library API; the CLI loads a
-  single config file over defaults and does not layer overlays at startup.
+  fall back to `warn`); log sites currently warn on terminal
+  cursor-shape and hyperlink-presentation failures.
+- `editor.image_mode` (`auto` default, `halfblock`, or `card`; unknown
+  values behave as `auto`) controls lone block images: local files
+  resolve relative to the document (remote URLs are never fetched) and
+  render as true-colour half-blocks, or as a labelled card when decoding
+  is unavailable or `card` is selected. Images embedded in prose keep
+  their alt text. Decoded images are cached (bounded, keyed by path,
+  modification time, length, and target size).
+- `[terminal]` keys (`kitty_graphics`, `sixel`, `osc8`,
+  `kitty_keyboard`, all unset by default) override terminal capability
+  detection for the matching features — e.g. `osc8 = true` enables OSC 8
+  hyperlinks on top of the styled link text. Detection is conservative:
+  undetected features stay off (see
+  `docs/architecture/terminal-compatibility.md`); native Kitty/Sixel
+  image protocols are not emitted yet and fall back to half-blocks.
+- Overlay/merge (`ConfigOverlay::apply_to`, `load_merged_over`) backs
+  the CLI's layered startup (per-user config under a `--config`
+  overlay). `[terminal]` keys are read from the base layer only; the
+  overlay merger does not carry them yet.
 
 ## Session and workspace files
 
