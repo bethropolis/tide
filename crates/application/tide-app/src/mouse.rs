@@ -46,10 +46,11 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// - Pointer moves (no button held) only track sidebar hover:
     ///   they never change focus, selection or the document cursor,
     ///   and a move that does not change the hovered entry is a no-op.
-    /// - While the palette is open it is modal: a left click on a
-    ///   palette item opens that file (like Enter on it); clicks,
-    ///   drags and moves anywhere else are ignored. Middle/right
-    ///   buttons and clicks on the status row are ignored.
+    /// - While the palette or the outline is open it is modal: a
+    ///   left click on a drawn item activates it (opens that file /
+    ///   jumps to that heading, like Enter); clicks, drags and moves
+    ///   anywhere else are ignored. Middle/right buttons and clicks
+    ///   on the status row are ignored.
     pub(crate) fn handle_mouse(&mut self, mouse: &MouseEvent) -> Result<Action, AppError> {
         match mouse.kind {
             MouseEventKind::ScrollUp => Ok(self.handle_mouse_wheel(false, mouse)),
@@ -85,6 +86,20 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             // is ignored and leaves the palette open.
             return match self.palette_item_at(column, usize::from(mouse.row)) {
                 Some(index) => self.open_palette_item(index),
+                None => Ok(Action::None),
+            };
+        }
+        if self.outline.is_some() {
+            // Modal outline: a click on a drawn heading selects and
+            // jumps to it; every other click is ignored and leaves the
+            // outline open.
+            return match self.outline_item_at(column, usize::from(mouse.row)) {
+                Some(index) => {
+                    if let Some(state) = &mut self.outline {
+                        state.selected = index;
+                    }
+                    self.jump_to_outline_selection()
+                }
                 None => Ok(Action::None),
             };
         }
@@ -163,7 +178,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     }
 
     pub(crate) fn handle_mouse_drag(&mut self, mouse: &MouseEvent) -> Result<Action, AppError> {
-        if self.palette.is_some() {
+        if self.palette.is_some() || self.outline.is_some() {
             return Ok(Action::None);
         }
         if self.divider_dragging {
@@ -213,6 +228,19 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             self.ensure_palette_selection_visible();
             return Action::Redraw;
         }
+        if self.outline.is_some() {
+            if let Some(state) = &mut self.outline
+                && !state.items.is_empty()
+            {
+                state.selected = if down {
+                    (state.selected + 1).min(state.items.len() - 1)
+                } else {
+                    state.selected.saturating_sub(1)
+                };
+            }
+            self.ensure_outline_selection_visible();
+            return Action::Redraw;
+        }
         // The sidebar occupies only body rows; the wheel over the
         // status row scrolls the document like any other column.
         if self.show_explorer
@@ -254,9 +282,10 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// entry hover nothing. A change redraws; an unchanged hover is
     /// a no-op, so a flood of move events costs one comparison each.
     /// Moves never affect focus, selection or the document cursor,
-    /// and are ignored entirely while the palette is open.
+    /// and are ignored entirely while a modal overlay (palette or
+    /// outline) is open.
     pub(crate) fn handle_mouse_move(&mut self, mouse: &MouseEvent) -> Result<Action, AppError> {
-        if self.palette.is_some() {
+        if self.palette.is_some() || self.outline.is_some() {
             return Ok(Action::None);
         }
         let column = usize::from(mouse.column);

@@ -13,6 +13,7 @@ use tide_render_model::{
 use tide_text::GraphemeIndex;
 use tide_theme::{Style, Theme, style_name};
 
+use crate::outline::draw_outline;
 use crate::palette::draw_palette;
 use crate::style::to_ratatui;
 
@@ -157,6 +158,11 @@ pub fn draw(frame: &mut Frame, model: &RenderModel, theme: &Theme, params: &Fram
 
     if let Some(palette) = &overlay.palette {
         draw_palette(frame, area, body_height, theme, palette);
+    }
+    // Both are modal overlays and only one can be open; drawing the
+    // outline after the palette keeps the order deterministic anyway.
+    if let Some(outline) = &overlay.outline {
+        draw_outline(frame, area, body_height, theme, outline);
     }
 
     if area.height > 1 {
@@ -520,7 +526,9 @@ fn sidebar_lines(
 mod tests {
     use super::*;
     use ratatui::{Terminal, backend::TestBackend};
-    use tide_render_model::{DecodedPixels, ImageSlot, Line, PaletteData, SidebarRow, Span};
+    use tide_render_model::{
+        DecodedPixels, ImageSlot, Line, OutlineData, OutlineItem, PaletteData, SidebarRow, Span,
+    };
     use tide_theme::Theme;
     use tide_types::{ByteOffset, Revision, SourceRange};
 
@@ -1131,6 +1139,106 @@ mod tests {
         assert!(row_text(&buffer, 5, 40).contains("gamma.md"));
         assert!(row_text(&buffer, 6, 40).contains('└'));
         assert_eq!(buffer[(8, 3)].symbol(), "│");
+    }
+
+    fn outline(items: Vec<(&str, u8)>, selected: usize) -> OutlineData {
+        OutlineData {
+            items: items
+                .into_iter()
+                .map(|(label, level)| OutlineItem {
+                    label: label.to_owned(),
+                    level,
+                })
+                .collect(),
+            selected,
+            scroll_offset: 0,
+        }
+    }
+
+    #[test]
+    fn outline_box_rows_at_40x10_match_shared_geometry() {
+        let model = RenderModel::new(Revision::INITIAL, 40);
+        let overlay = OverlayData {
+            outline: Some(outline(vec![("alpha", 1), ("beta", 2), ("gamma", 3)], 1)),
+            ..Default::default()
+        };
+        let buffer = draw_with(
+            TestBackend::new(40, 10),
+            &model,
+            &Theme::dark(),
+            &params(&overlay),
+        );
+        // Same box as the palette at 40x10 with 3 items: 24x6 at
+        // (8, 1), border row 1, title row 2, items rows 3..=5.
+        assert!(row_text(&buffer, 1, 40).contains('┌'));
+        assert!(row_text(&buffer, 2, 40).contains("Outline"));
+        assert!(row_text(&buffer, 3, 40).contains("alpha"));
+        assert!(row_text(&buffer, 4, 40).contains("beta"));
+        assert!(row_text(&buffer, 5, 40).contains("gamma"));
+        assert!(row_text(&buffer, 6, 40).contains('└'));
+        assert_eq!(buffer[(8, 3)].symbol(), "│");
+    }
+
+    #[test]
+    fn outline_indents_by_level_and_highlights_clamped_selection() {
+        let model = RenderModel::new(Revision::INITIAL, 40);
+        let overlay = OverlayData {
+            // Out-of-range selection: highlighting must follow the
+            // clamp while the window shows the last item.
+            outline: Some(outline(vec![("Top", 1), ("Sub", 2), ("Deep", 3)], 99)),
+            ..Default::default()
+        };
+        let buffer = draw_with(
+            TestBackend::new(40, 10),
+            &model,
+            &Theme::dark(),
+            &params(&overlay),
+        );
+        let row3 = row_text(&buffer, 3, 40);
+        let row4 = row_text(&buffer, 4, 40);
+        let row5 = row_text(&buffer, 5, 40);
+        let top = row3.find("Top").expect("h1 drawn");
+        assert_eq!(row4.find("Sub").expect("h2 drawn"), top + 2);
+        assert_eq!(row5.find("Deep").expect("h3 drawn"), top + 4);
+        let sel_bg = Theme::dark()
+            .style(style_name::SELECTION)
+            .background
+            .expect("bg");
+        let sel_color = ratatui::style::Color::Rgb(sel_bg.0, sel_bg.1, sel_bg.2);
+        let deep_x = u16::try_from(row5.find("Deep").expect("h3 drawn")).expect("x");
+        assert_eq!(buffer[(deep_x, 5)].bg, sel_color, "clamped selection");
+        assert_ne!(buffer[(u16::try_from(top).expect("x"), 3)].bg, sel_color);
+    }
+
+    #[test]
+    fn outline_empty_items_draws_title_only_without_panic() {
+        let model = RenderModel::new(Revision::INITIAL, 40);
+        let overlay = OverlayData {
+            outline: Some(outline(Vec::new(), 0)),
+            ..Default::default()
+        };
+        let buffer = draw_with(
+            TestBackend::new(40, 10),
+            &model,
+            &Theme::dark(),
+            &params(&overlay),
+        );
+        let all: String = (0..10u16)
+            .map(|y| row_text(&buffer, y, 40))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(all.contains("Outline"), "\n{all}");
+        // Degenerate frames must not panic either.
+        for width in 1_u16..=3 {
+            for height in 1_u16..=3 {
+                let _ = draw_with(
+                    TestBackend::new(width, height),
+                    &model,
+                    &Theme::dark(),
+                    &params(&overlay),
+                );
+            }
+        }
     }
 
     #[test]

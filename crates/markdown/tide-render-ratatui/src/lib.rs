@@ -25,6 +25,7 @@
 //! this crate emits no terminal escapes itself.
 
 mod draw;
+mod outline;
 mod palette;
 mod style;
 

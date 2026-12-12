@@ -487,6 +487,12 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         self.palette.is_some()
     }
 
+    /// Whether the outline picker is currently open.
+    #[must_use]
+    pub fn is_outline_open(&self) -> bool {
+        self.outline.is_some()
+    }
+
     /// Text most recently copied or cut in this session (internal yank
     /// buffer), whether or not a clipboard provider received it.
     #[must_use]

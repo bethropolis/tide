@@ -865,6 +865,144 @@ fn palette_uses_attached_matcher() {
     );
 }
 
+fn outline_data(app: &App<CropBuffer, PulldownParser>) -> tide_render_model::OutlineData {
+    app.view().overlay.outline.clone().expect("outline open")
+}
+
+#[test]
+fn outline_ctrl_o_collects_headings_in_order_with_levels_and_labels() {
+    let mut app = make_app("# Title\n\nintro\n\n## First\n\n### Deep\n\n## Second\n");
+    app.handle_event(ctrl_key('o')).expect("open outline");
+    assert!(app.is_outline_open());
+    let data = outline_data(&app);
+    assert_eq!(
+        data.items
+            .iter()
+            .map(|item| (item.label.as_str(), item.level))
+            .collect::<Vec<_>>(),
+        vec![("Title", 1), ("First", 2), ("Deep", 3), ("Second", 2)],
+        "document order, clamped levels, plain labels"
+    );
+    assert_eq!(data.selected, 0, "cursor at 0 selects the first heading");
+}
+
+#[test]
+fn outline_selection_starts_at_nearest_heading_at_or_after_cursor() {
+    let source = "# A\n## B\n### C\n";
+    let mut app = make_app(source);
+    // Two visual lines down: the cursor sits at the start of `### C`.
+    move_cursor(&mut app, KC::Down, 2);
+    app.handle_event(ctrl_key('o')).expect("open outline");
+    assert_eq!(outline_data(&app).selected, 2);
+    app.handle_event(key(KC::Esc)).expect("close");
+    // Past the last heading there is no entry at/after the cursor:
+    // the first entry is selected instead.
+    app.handle_event(ctrl_special(KC::End))
+        .expect("document end");
+    app.handle_event(ctrl_key('o')).expect("reopen outline");
+    assert_eq!(outline_data(&app).selected, 0);
+}
+
+#[test]
+fn outline_up_down_page_keys_clamp() {
+    let source = "# A\n## B\n### C\n#### D\n";
+    let mut app = make_app(source);
+    app.handle_event(ctrl_key('o')).expect("open");
+    app.handle_event(key(KC::Up)).expect("up clamps at first");
+    assert_eq!(outline_data(&app).selected, 0);
+    app.handle_event(key(KC::Char('j'))).expect("j down");
+    assert_eq!(outline_data(&app).selected, 1);
+    app.handle_event(key(KC::Char('k'))).expect("k up");
+    assert_eq!(outline_data(&app).selected, 0);
+    for _ in 0..10 {
+        app.handle_event(key(KC::Down))
+            .expect("down clamps at last");
+    }
+    assert_eq!(outline_data(&app).selected, 3);
+    // PageDown/PageUp move by one visible page (clamped).
+    app.handle_event(key(KC::PageUp)).expect("page up");
+    assert_eq!(outline_data(&app).selected, 0);
+    app.handle_event(key(KC::PageDown))
+        .expect("page down clamps");
+    assert_eq!(outline_data(&app).selected, 3);
+}
+
+#[test]
+fn outline_enter_jumps_to_heading_source_and_closes() {
+    let source = "# A\n\ntext\n\n## B\n\nmore\n";
+    let mut app = make_app(source);
+    app.handle_event(ctrl_key('o')).expect("open");
+    app.handle_event(key(KC::Down)).expect("select B");
+    app.handle_event(key(KC::Enter)).expect("jump");
+    assert!(!app.is_outline_open());
+    assert_eq!(app.cursor_byte(), source.find("## B").expect("B start"));
+    assert_eq!(app.buffer_text(), source, "jump never edits");
+}
+
+#[test]
+fn outline_esc_closes_without_moving_cursor_and_ctrl_o_toggles() {
+    let mut app = make_app("# A\n\n## B\n");
+    app.handle_event(ctrl_key('o')).expect("open");
+    assert!(app.is_outline_open());
+    app.handle_event(key(KC::Down)).expect("move selection");
+    app.handle_event(key(KC::Esc)).expect("close");
+    assert!(!app.is_outline_open());
+    assert_eq!(app.cursor_byte(), 0, "Esc must not move the cursor");
+    // Ctrl+O toggles: open, then close.
+    app.handle_event(ctrl_key('o')).expect("open again");
+    assert!(app.is_outline_open());
+    app.handle_event(ctrl_key('o')).expect("toggle closed");
+    assert!(!app.is_outline_open());
+}
+
+#[test]
+fn outline_without_headings_reports_status_and_stays_closed() {
+    let mut app = make_app("just a paragraph\n");
+    app.handle_event(ctrl_key('o')).expect("open outline");
+    assert!(!app.is_outline_open());
+    assert_eq!(app.status(), "No headings in document");
+}
+
+#[test]
+fn outline_click_maps_through_scrolled_window() {
+    // 20 headings in a 40x10 terminal: the box fills the body
+    // (height 9 at y = 0) and shows 6 items from row 2. One PageDown
+    // moves the selection to 6 and scrolls the window to start at 1,
+    // so the first drawn row is heading 1, not 0.
+    let source: String = (0..20).map(|i| format!("## H{i:02}\n")).collect();
+    let mut app = make_app(&source);
+    app.handle_event(ctrl_key('o')).expect("open");
+    app.handle_event(key(KC::PageDown)).expect("page down");
+    {
+        let data = outline_data(&app);
+        assert_eq!(data.selected, 6);
+        assert_eq!(data.scroll_offset, 1);
+    }
+    app.handle_event(mouse_down(10, 2))
+        .expect("click first visible");
+    assert!(!app.is_outline_open());
+    assert_eq!(app.cursor_byte(), source.find("## H01").expect("H01 start"));
+}
+
+#[test]
+fn outline_wheel_moves_selection_and_clamps() {
+    let mut app = make_app("# A\n## B\n### C\n");
+    app.handle_event(ctrl_key('o')).expect("open");
+    let wheel = |kind| mouse(kind, 0, 0);
+    app.handle_event(wheel(tide_terminal_api::MouseEventKind::ScrollDown))
+        .expect("wheel down");
+    assert_eq!(outline_data(&app).selected, 1);
+    app.handle_event(wheel(tide_terminal_api::MouseEventKind::ScrollDown))
+        .expect("wheel down");
+    app.handle_event(wheel(tide_terminal_api::MouseEventKind::ScrollDown))
+        .expect("wheel down clamps");
+    assert_eq!(outline_data(&app).selected, 2);
+    app.handle_event(wheel(tide_terminal_api::MouseEventKind::ScrollUp))
+        .expect("wheel up");
+    assert_eq!(outline_data(&app).selected, 1);
+    assert!(app.is_outline_open(), "wheel never closes the outline");
+}
+
 #[test]
 fn explorer_toggle_navigate_and_enter_opens_file() {
     let dir = unique_temp_dir("explorer");
