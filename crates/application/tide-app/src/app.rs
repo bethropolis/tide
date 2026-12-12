@@ -116,6 +116,31 @@ pub struct App<B: TextBuffer, P: MarkdownParser> {
     pub(crate) explorer: Option<ExplorerTree>,
     /// Selected index into the flattened visible explorer entries.
     pub(crate) explorer_selected: usize,
+    /// Independent explorer scroll offset: index of the first entry
+    /// drawn below the header row. The mouse wheel moves this without
+    /// touching `explorer_selected`; keyboard navigation adjusts it
+    /// (via `ensure_explorer_visible`) to keep the selection visible.
+    /// The stored value may be stale past the end after a collapse,
+    /// resize or refresh — readers use the effective value
+    /// (`explorer_scroll_offset`, clamped to the last full window).
+    pub(crate) explorer_scroll: usize,
+    /// Explicit sidebar width in cells set by dragging the divider,
+    /// clamped by `tide_render_model::sidebar_width_sized` when used;
+    /// `None` selects the automatic width. Reset to `None` by the
+    /// startup builder `with_explorer` (a fresh tree starts at the
+    /// automatic width); preserved across hide/show, refresh and
+    /// file opens while the app keeps running.
+    pub(crate) explorer_width: Option<usize>,
+    /// Explorer entry index under the pointer (hover), if any.
+    /// Rendering only: hover moves never change focus, selection or
+    /// the document cursor. Cleared when the pointer leaves the
+    /// entries and on `refresh_explorer_and_files` (the index may
+    /// point at a different entry after a refresh).
+    pub(crate) explorer_hover: Option<usize>,
+    /// Whether the sidebar divider is being dragged with the left
+    /// button held. Dragging the divider does not take keyboard
+    /// focus for the explorer pane.
+    pub(crate) divider_dragging: bool,
     /// Explorer expand/collapse state (default: everything expanded,
     /// set by `with_explorer`).
     pub(crate) explorer_expansion: ExpansionState,
@@ -196,6 +221,10 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             show_explorer: false,
             explorer: None,
             explorer_selected: 0,
+            explorer_scroll: 0,
+            explorer_width: None,
+            explorer_hover: None,
+            divider_dragging: false,
             explorer_expansion: ExpansionState::new(),
             mouse_dragging: false,
             files: Vec::new(),
@@ -377,6 +406,31 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     #[must_use]
     pub fn is_explorer_open(&self) -> bool {
         self.show_explorer
+    }
+
+    /// Effective explorer scroll offset: index of the first entry
+    /// drawn below the (row-0) header, clamped so the window never
+    /// starts past the last full page. This is the value carried to
+    /// the renderer as `OverlayData::sidebar_scroll`.
+    #[must_use]
+    pub fn explorer_scroll_offset(&self) -> usize {
+        let len = self.visible_explorer_entries().len();
+        self.effective_explorer_scroll(len)
+    }
+
+    /// Explicit sidebar width in cells from a divider drag, if any;
+    /// `None` selects the automatic width. The stored value is
+    /// already clamped by `sidebar_width_sized` at drag time (and is
+    /// clamped again by that function whenever it is used).
+    #[must_use]
+    pub fn explorer_width_cells(&self) -> Option<usize> {
+        self.explorer_width
+    }
+
+    /// Explorer entry index under the pointer (hover), if any.
+    #[must_use]
+    pub fn explorer_hovered(&self) -> Option<usize> {
+        self.explorer_hover
     }
 
     /// Whether the fuzzy palette is currently open.

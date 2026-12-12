@@ -16,6 +16,13 @@ use crate::types::{Action, AppError, PaneFocus};
 impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// Attaches the file tree backing the explorer sidebar (builder
     /// style, like `with_clipboard`).
+    ///
+    /// This is the startup builder, so it resets the explorer view
+    /// state wholesale: selection to the first row, scroll offset to
+    /// 0, explicit (dragged) width back to the automatic width
+    /// (`None`), hover cleared, and no divider drag in progress.
+    /// In-place refreshes go through `refresh_explorer_and_files`,
+    /// which preserves the user's place (and the dragged width).
     #[must_use]
     pub fn with_explorer(mut self, explorer: ExplorerTree) -> Self {
         // Default expansion state is expand-all, preserving the
@@ -26,6 +33,10 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         self.explorer_expansion = expansion;
         self.explorer = Some(explorer);
         self.explorer_selected = 0;
+        self.explorer_scroll = 0;
+        self.explorer_width = None;
+        self.explorer_hover = None;
+        self.divider_dragging = false;
         self
     }
 
@@ -65,32 +76,91 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         }
     }
 
+    /// Number of explorer entries that fit in the sidebar body:
+    /// sidebar row 0 is the header, so entries occupy body rows
+    /// `1..body_rows()` — capacity `body_rows() - 1`, at least 1.
+    pub(crate) fn explorer_rows_visible(&self) -> usize {
+        self.body_rows().saturating_sub(1).max(1)
+    }
+
+    /// Effective explorer scroll for a list of `len` entries: the
+    /// stored `explorer_scroll` clamped so the window never starts
+    /// past the last full page (`len - capacity`), or 0 for an empty
+    /// list. Used identically by `overlay_data` (as
+    /// `sidebar_scroll`) and by mouse hit-testing
+    /// (`explorer_sidebar_window`), so the drawn window and the
+    /// clicked window cannot drift.
+    pub(crate) fn effective_explorer_scroll(&self, len: usize) -> usize {
+        if len == 0 {
+            0
+        } else {
+            self.explorer_scroll
+                .min(len.saturating_sub(self.explorer_rows_visible()))
+        }
+    }
+
+    /// Clamps the stored scroll offset to its effective value
+    /// (see `effective_explorer_scroll`). Called on resize and after
+    /// collapse/expand/refresh, where the entry count or page size
+    /// may have shrunk under the stored offset.
+    pub(crate) fn clamp_explorer_scroll(&mut self) {
+        let len = self.visible_explorer_entries().len();
+        self.explorer_scroll = self.effective_explorer_scroll(len);
+    }
+
+    /// Adjusts the scroll offset so the selected entry is inside
+    /// the drawn window, via the shared `visible_window` rule
+    /// (which also clamps the offset to the last full page). Called
+    /// after every keyboard selection move, after collapse/expand
+    /// activation, and after a refresh restores the selection.
+    pub(crate) fn ensure_explorer_visible(&mut self) {
+        let len = self.visible_explorer_entries().len();
+        let effective = self.effective_explorer_scroll(len);
+        let (start, _) = tide_render_model::visible_window(
+            len,
+            self.explorer_selected,
+            effective,
+            self.explorer_rows_visible(),
+        );
+        self.explorer_scroll = start;
+    }
+
     /// The `(start, end)` slice of the visible explorer entries the
-    /// renderer actually draws. This is the exact call the Ratatui
-    /// sidebar makes (`visible_window(len, selected, 0, body_height)`,
-    /// with `body_rows()` as the app-side spelling of the body
-    /// height), so mouse hit-testing maps a screen row through the
-    /// same window the pixels came from — screen row 0 is entry
-    /// `start`, not entry 0, once the selection has moved the window
-    /// below the fold. Shared via `tide_render_model::visible_window`
-    /// for the same reason the palette's box/window are shared.
+    /// renderer actually draws: the effective scroll offset times a
+    /// page of `explorer_rows_visible()` entries. Sidebar row 0 is
+    /// the header, so entry `start + row - 1` is drawn on body row
+    /// `row` (`1..body_rows()`); mouse hit-testing maps a screen row
+    /// through exactly this window.
     pub(crate) fn explorer_sidebar_window(&self, item_count: usize) -> (usize, usize) {
-        tide_render_model::visible_window(item_count, self.explorer_selected, 0, self.body_rows())
+        if item_count == 0 {
+            return (0, 0);
+        }
+        let start = self.effective_explorer_scroll(item_count);
+        let end = (start + self.explorer_rows_visible()).min(item_count);
+        (start, end)
     }
 
     /// Width in cells of the explorer sidebar column as drawn by the
     /// renderer; 0 when no sidebar is shown. Mouse columns left of
     /// this belong to the sidebar; body columns are offset by it.
+    /// The last sidebar column (`sidebar_width() - 1`) is the
+    /// divider.
     ///
     /// The formula itself lives in
-    /// `tide_render_model::sidebar_width` (shared with the renderer so
-    /// hit-testing and drawing cannot drift); this wrapper only
-    /// supplies the app's visibility state. Note the shared formula
-    /// returns 0 for a 1-cell terminal (body-only), where the former
-    /// app-local copy returned 1.
+    /// `tide_render_model::sidebar_width_sized` (shared with the
+    /// renderer so hit-testing and drawing cannot drift), fed with
+    /// the explicit dragged width (`explorer_width`, `None` for the
+    /// automatic width); this wrapper only supplies the app's
+    /// visibility state. Note the shared formula returns 0 for a
+    /// 1-cell terminal (body-only), where the former app-local copy
+    /// returned 1.
     pub(crate) fn sidebar_width(&self) -> usize {
         let visible = self.show_explorer && !self.visible_explorer_entries().is_empty();
-        tide_render_model::sidebar_width(usize::from(self.width), visible)
+        tide_render_model::sidebar_width_sized(
+            usize::from(self.width),
+            visible,
+            self.explorer_width,
+        )
     }
 
     /// Attaches the file list offered by the fuzzy palette (builder
@@ -164,6 +234,14 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             None if visible.is_empty() => 0,
             None => previous_selected.min(visible.len() - 1),
         };
+        // The restored selection may sit outside the scrolled
+        // window (or the list may have shrunk under the stored
+        // offset): clamp the offset, then bring the selection back
+        // into view. Hover is dropped — its index may now name a
+        // different entry. The explicit dragged width is preserved.
+        self.explorer_hover = None;
+        self.clamp_explorer_scroll();
+        self.ensure_explorer_visible();
         self.files = files;
         if self.palette.is_some() {
             self.recompute_palette(true);
@@ -195,6 +273,8 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             Some(entry) if entry.is_dir => {
                 self.explorer_expansion.toggle(entry.path);
                 self.clamp_explorer_selected();
+                self.clamp_explorer_scroll();
+                self.ensure_explorer_visible();
                 Ok(Action::Redraw)
             }
             Some(entry) => {
@@ -224,6 +304,8 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         {
             self.explorer_expansion.collapse(&entry.path);
             self.clamp_explorer_selected();
+            self.clamp_explorer_scroll();
+            self.ensure_explorer_visible();
         }
     }
 
@@ -235,6 +317,8 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         {
             self.explorer_expansion.expand(entry.path);
             self.clamp_explorer_selected();
+            self.clamp_explorer_scroll();
+            self.ensure_explorer_visible();
         }
     }
 
@@ -276,15 +360,18 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             KeyCode::Char(' ') if !ctrl && !alt => Ok(self.activate_explorer_selected()?),
             KeyCode::Up => {
                 self.explorer_selected = self.explorer_selected.saturating_sub(1);
+                self.ensure_explorer_visible();
                 Ok(Action::Redraw)
             }
             KeyCode::Down => {
                 self.explorer_selection_down();
+                self.ensure_explorer_visible();
                 Ok(Action::Redraw)
             }
             KeyCode::PageUp => {
                 let page = self.body_rows();
                 self.explorer_selected = self.explorer_selected.saturating_sub(page);
+                self.ensure_explorer_visible();
                 Ok(Action::Redraw)
             }
             KeyCode::PageDown => {
@@ -297,6 +384,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                         .saturating_add(page)
                         .min(len - 1);
                 }
+                self.ensure_explorer_visible();
                 Ok(Action::Redraw)
             }
             KeyCode::Left => {
@@ -311,8 +399,12 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                 match c {
                     'k' | 'K' => {
                         self.explorer_selected = self.explorer_selected.saturating_sub(1);
+                        self.ensure_explorer_visible();
                     }
-                    'j' | 'J' => self.explorer_selection_down(),
+                    'j' | 'J' => {
+                        self.explorer_selection_down();
+                        self.ensure_explorer_visible();
+                    }
                     'h' | 'H' => self.explorer_collapse_selected(),
                     'l' | 'L' => self.explorer_expand_selected(),
                     _ => {

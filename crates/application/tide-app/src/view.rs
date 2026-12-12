@@ -4,7 +4,7 @@
 //! (explorer sidebar lines + palette data).
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use tide_buffer_api::TextBuffer;
 use tide_document::{BlockKind, Document, InlineKind};
@@ -67,28 +67,56 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                     let rows: Vec<SidebarRow> = flat
                         .iter()
                         .map(|entry| {
-                            let indent = "  ".repeat(entry.depth.saturating_sub(1));
-                            let text = if file_icons {
-                                if entry.is_dir {
-                                    let icon = tide_explorer::folder_icon(
-                                        self.explorer_expansion.is_expanded(&entry.path),
-                                    );
-                                    format!("{indent}{icon} {}/", entry.name)
-                                } else {
-                                    let icon = tide_explorer::file_icon(&entry.path);
-                                    format!("{indent}{icon} {}", entry.name)
-                                }
-                            } else if entry.is_dir {
-                                format!("{indent}{}/", entry.name)
-                            } else {
-                                format!("{indent}{}", entry.name)
-                            };
                             let is_active = active_path.as_deref() == Some(entry.path.as_path());
+                            let is_modified = is_active && modified;
+                            // Rich rows: guide/chevron/icon/name
+                            // segments styled with the explorer theme
+                            // tokens (`tide_theme::style_name`; plain
+                            // literals here, as for "text" above, so
+                            // tide-app needs no theme dependency).
+                            // Directories start with a chevron where
+                            // files start with a 2-cell guide spacer,
+                            // so file and directory names align at
+                            // every depth whether icons are on or off.
+                            let mut segments: Vec<(String, String)> = Vec::new();
+                            let indent = "  ".repeat(entry.depth.saturating_sub(1));
+                            if !indent.is_empty() {
+                                segments.push((indent, "explorer_guide".to_owned()));
+                            }
+                            if entry.is_dir {
+                                let expanded = self.explorer_expansion.is_expanded(&entry.path);
+                                let chevron = if expanded { "▾ " } else { "▸ " };
+                                segments.push((chevron.to_owned(), "explorer_guide".to_owned()));
+                                if file_icons {
+                                    let icon = tide_explorer::folder_icon(expanded);
+                                    segments.push((format!("{icon} "), "explorer_dir".to_owned()));
+                                }
+                                segments
+                                    .push((format!("{}/", entry.name), "explorer_dir".to_owned()));
+                            } else {
+                                segments.push(("  ".to_owned(), "explorer_guide".to_owned()));
+                                if file_icons {
+                                    let icon = tide_explorer::file_icon(&entry.path);
+                                    segments.push((
+                                        format!("{icon} "),
+                                        icon_style_for(&entry.path).to_owned(),
+                                    ));
+                                }
+                                let name_style = if is_active {
+                                    "explorer_active_file"
+                                } else {
+                                    "text"
+                                };
+                                segments.push((entry.name.clone(), name_style.to_owned()));
+                            }
+                            if is_modified {
+                                segments.push((" ●".to_owned(), "explorer_modified".to_owned()));
+                            }
                             SidebarRow {
-                                segments: vec![(text, "text".to_owned())],
+                                segments,
                                 is_dir: entry.is_dir,
                                 is_active,
-                                is_modified: is_active && modified,
+                                is_modified,
                             }
                         })
                         .collect();
@@ -120,17 +148,27 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             selected: state.selected,
             scroll_offset: state.scroll_offset,
         });
+        // Header label: the tree root's final component, falling
+        // back to the full root path for roots with no file name
+        // (e.g. `/`). Empty when no tree is wired. The renderer
+        // only draws it (on sidebar row 0) when the sidebar shows.
+        let sidebar_header = match &self.explorer {
+            Some(tree) => match tree.root().file_name() {
+                Some(name) => name.to_string_lossy().into_owned(),
+                None => tree.root().display().to_string(),
+            },
+            None => String::new(),
+        };
+        let sidebar_scroll = self.effective_explorer_scroll(self.visible_explorer_entries().len());
         OverlayData {
             sidebar,
             sidebar_selected,
             palette,
-            // Phase 5 scaffold defaults; the explorer slice fills the
-            // real scroll/focus/hover/header/width values.
-            sidebar_scroll: 0,
-            explicit_sidebar_width: None,
-            sidebar_focused: false,
-            sidebar_hovered: None,
-            sidebar_header: String::new(),
+            sidebar_scroll,
+            explicit_sidebar_width: self.explorer_width,
+            sidebar_focused: self.focus == PaneFocus::Explorer,
+            sidebar_hovered: self.explorer_hover,
+            sidebar_header,
         }
     }
 
@@ -418,6 +456,36 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         let line_start = upto.rfind('\n').map_or(0, |i| i + 1);
         let col = tide_text::grapheme_count(&upto[line_start..]) + 1;
         (line, col)
+    }
+}
+
+/// Theme style name for a file's explorer icon, by extension
+/// (case-insensitive) — the `icon_*` tokens of
+/// `tide_theme::style_name`. Git dotfiles (`.gitignore` and kin,
+/// which have no extension) fall through to `icon_git` once the
+/// extension rules miss.
+fn icon_style_for(path: &Path) -> &'static str {
+    let extension = path
+        .extension()
+        .map(|ext| ext.to_string_lossy().to_lowercase());
+    match extension.as_deref() {
+        Some("md" | "markdown") => "icon_markdown",
+        Some("rs") => "icon_rust",
+        Some("toml" | "yaml" | "yml" | "json") => "icon_config",
+        Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg") => "icon_image",
+        Some("txt" | "pdf") => "icon_doc",
+        Some("go" | "py" | "js" | "ts" | "c" | "h" | "cpp" | "java" | "sh") => "icon_code",
+        _ => {
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            if name.starts_with(".git") || name.starts_with("git") {
+                "icon_git"
+            } else {
+                "icon_default"
+            }
+        }
     }
 }
 

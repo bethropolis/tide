@@ -112,6 +112,10 @@ fn mouse_up(column: u16, row: u16) -> TerminalEvent {
     )
 }
 
+fn mouse_move(column: u16, row: u16) -> TerminalEvent {
+    mouse(tide_terminal_api::MouseEventKind::Move, column, row)
+}
+
 #[test]
 fn typing_inserts_and_backspace_deletes_grapheme() {
     let mut app = make_app("héllo");
@@ -836,13 +840,15 @@ fn explorer_toggle_navigate_and_enter_opens_file() {
     app.focus_explorer();
     {
         let view = app.view();
+        // FLIP (Phase 5 rich rows): file rows gain a 2-cell guide
+        // spacer aligned with the directory chevron.
         assert_eq!(
             view.overlay
                 .sidebar
                 .iter()
                 .map(SidebarRow::text)
                 .collect::<Vec<_>>(),
-            vec!["\u{E73E} a.md", "\u{E73E} b.md"]
+            vec!["  \u{E73E} a.md", "  \u{E73E} b.md"]
         );
         assert_eq!(view.overlay.sidebar_selected, 0);
     }
@@ -862,7 +868,7 @@ fn explorer_toggle_navigate_and_enter_opens_file() {
             .iter()
             .map(SidebarRow::text)
             .collect::<Vec<_>>(),
-        vec!["\u{E73E} a.md", "\u{E73E} b.md"]
+        vec!["  \u{E73E} a.md", "  \u{E73E} b.md"]
     );
     assert_eq!(app.view().overlay.sidebar_selected, 1);
     // FLIP (Phase 1): Esc in the explorer pane returns focus to the
@@ -903,8 +909,8 @@ fn explorer_can_start_open_with_explorer_open() {
             .map(SidebarRow::text)
             .collect::<Vec<_>>(),
         vec![
-            format!("{} a.txt", txt_file_icon()),
-            format!("{} b.txt", txt_file_icon())
+            format!("  {} a.txt", txt_file_icon()),
+            format!("  {} b.txt", txt_file_icon())
         ]
     );
     // Ctrl+E toggles it closed from the startup-open state.
@@ -932,10 +938,12 @@ fn explorer_sidebar_indents_and_marks_directories() {
             .iter()
             .map(SidebarRow::text)
             .collect::<Vec<_>>(),
+        // FLIP (Phase 5 rich rows): dirs gain a ▾/▸ chevron segment,
+        // files gain the aligned 2-cell guide spacer.
         vec![
-            "\u{F07C} src/".to_string(),
-            format!("  {} main.rs", rs_file_icon()),
-            format!("{} a.txt", txt_file_icon())
+            "▾ \u{F07C} src/".to_string(),
+            format!("    {} main.rs", rs_file_icon()),
+            format!("  {} a.txt", txt_file_icon())
         ]
     );
 }
@@ -1095,7 +1103,8 @@ fn mouse_wheel_scrolls_document_without_moving_cursor() {
     app.handle_event(mouse(tide_terminal_api::MouseEventKind::ScrollUp, 0, 0))
         .expect("wheel up");
     assert_eq!(app.view().scroll_line, 3);
-    // Wheel over the sidebar moves the explorer selection instead.
+    // FLIP (Phase 5): wheel over the sidebar scrolls its offset
+    // instead of moving the explorer selection.
     let root = PathBuf::from("/root");
     let tree = tide_explorer::ExplorerTree::build(
         root.clone(),
@@ -1111,9 +1120,15 @@ fn mouse_wheel_scrolls_document_without_moving_cursor() {
     assert_eq!(app.cursor_byte(), 0);
     app.handle_event(mouse(tide_terminal_api::MouseEventKind::ScrollDown, 0, 0))
         .expect("wheel over sidebar");
-    assert_eq!(app.view().overlay.sidebar_selected, 1);
-    app.handle_event(mouse_down(0, 0)).expect("sidebar click");
+    // Selection unchanged (2 entries fit the page, so the offset
+    // cannot move either); the header-row click below also leaves
+    // it alone. An entry click on row 2 (b.txt, row 1 is a.txt)
+    // selects it.
     assert_eq!(app.view().overlay.sidebar_selected, 0);
+    assert_eq!(app.view().overlay.sidebar_scroll, 0);
+    app.handle_event(mouse_down(0, 2))
+        .expect("sidebar entry click");
+    assert_eq!(app.view().overlay.sidebar_selected, 1);
 }
 
 #[test]
@@ -1176,10 +1191,10 @@ fn explorer_left_collapses_right_expands_and_enter_toggles() {
             .map(SidebarRow::text)
             .collect::<Vec<_>>(),
         vec![
-            "\u{F07C} src/".to_string(),
-            format!("  {} lib.rs", rs_file_icon()),
-            format!("  {} main.rs", rs_file_icon()),
-            format!("{} a.txt", txt_file_icon())
+            "▾ \u{F07C} src/".to_string(),
+            format!("    {} lib.rs", rs_file_icon()),
+            format!("    {} main.rs", rs_file_icon()),
+            format!("  {} a.txt", txt_file_icon())
         ]
     );
     assert!(app.explorer_expansion().is_expanded(&root.join("src")));
@@ -1193,8 +1208,8 @@ fn explorer_left_collapses_right_expands_and_enter_toggles() {
             .map(SidebarRow::text)
             .collect::<Vec<_>>(),
         vec![
-            "\u{F07B} src/".to_string(),
-            format!("{} a.txt", txt_file_icon())
+            "▸ \u{F07B} src/".to_string(),
+            format!("  {} a.txt", txt_file_icon())
         ]
     );
     assert!(!app.explorer_expansion().is_expanded(&root.join("src")));
@@ -1212,8 +1227,8 @@ fn explorer_left_collapses_right_expands_and_enter_toggles() {
             .map(SidebarRow::text)
             .collect::<Vec<_>>(),
         vec![
-            "\u{F07B} src/".to_string(),
-            format!("{} a.txt", txt_file_icon())
+            "▸ \u{F07B} src/".to_string(),
+            format!("  {} a.txt", txt_file_icon())
         ]
     );
     app.handle_event(key(KC::Enter)).expect("toggle back");
@@ -1304,14 +1319,15 @@ fn explorer_click_selects_then_second_click_on_file_opens_it() {
     let mut app = make_app("orig").with_explorer(tree);
     app.handle_event(ctrl_key('e')).expect("open explorer");
     // a.txt sorts before other.md; selection starts on a.txt.
-    // First click on other.md (row 1) only selects it.
-    app.handle_event(mouse_down(0, 1)).expect("first click");
+    // FLIP (Phase 5): row 0 is the header, so other.md is drawn on
+    // row 2 (a.txt on row 1). First click there only selects it.
+    app.handle_event(mouse_down(0, 2)).expect("first click");
     assert_eq!(app.view().overlay.sidebar_selected, 1);
     assert_eq!(app.buffer_text(), "orig", "selecting must not open");
     assert!(app.is_explorer_open());
     // Second click on the already-selected row opens it, leaving
     // the sidebar open (like Enter on a file).
-    app.handle_event(mouse_down(0, 1)).expect("second click");
+    app.handle_event(mouse_down(0, 2)).expect("second click");
     assert_eq!(app.buffer_text(), "other body");
     assert_eq!(app.path(), Some(&other));
     assert!(app.is_explorer_open());
@@ -1323,8 +1339,8 @@ fn explorer_click_selects_then_second_click_on_file_opens_it() {
             .map(SidebarRow::text)
             .collect::<Vec<_>>(),
         vec![
-            format!("{} a.txt", txt_file_icon()),
-            "\u{E73E} other.md".to_string()
+            format!("  {} a.txt", txt_file_icon()),
+            "  \u{E73E} other.md".to_string()
         ]
     );
     assert_eq!(app.view().overlay.sidebar_selected, 1);
@@ -1367,15 +1383,16 @@ fn explorer_opening_file_keeps_sidebar_open_for_enter_and_second_click() {
             .iter()
             .map(SidebarRow::text)
             .collect::<Vec<_>>(),
-        vec!["\u{E73E} a.md", "\u{E73E} b.md"]
+        vec!["  \u{E73E} a.md", "  \u{E73E} b.md"]
     );
     assert_eq!(app.view().overlay.sidebar_selected, 1);
     // Second-click path: first click on a.md only selects it, the
     // second click on the now-selected row opens it.
-    app.handle_event(mouse_down(0, 0))
+    // FLIP (Phase 5): a.md is drawn on row 1 (row 0 is the header).
+    app.handle_event(mouse_down(0, 1))
         .expect("first click on a");
     assert_eq!(app.buffer_text(), "bbb", "selecting must not open");
-    app.handle_event(mouse_down(0, 0))
+    app.handle_event(mouse_down(0, 1))
         .expect("second click on a");
     assert!(
         app.is_explorer_open(),
@@ -1390,7 +1407,7 @@ fn explorer_opening_file_keeps_sidebar_open_for_enter_and_second_click() {
             .iter()
             .map(SidebarRow::text)
             .collect::<Vec<_>>(),
-        vec!["\u{E73E} a.md", "\u{E73E} b.md"]
+        vec!["  \u{E73E} a.md", "  \u{E73E} b.md"]
     );
     assert_eq!(app.view().overlay.sidebar_selected, 0);
     let _ = std::fs::remove_dir_all(&dir);
@@ -1416,14 +1433,15 @@ fn explorer_second_click_on_directory_toggles_it() {
             .map(SidebarRow::text)
             .collect::<Vec<_>>(),
         vec![
-            "\u{F07C} src/".to_string(),
-            format!("  {} main.rs", rs_file_icon()),
-            format!("{} a.txt", txt_file_icon())
+            "▾ \u{F07C} src/".to_string(),
+            format!("    {} main.rs", rs_file_icon()),
+            format!("  {} a.txt", txt_file_icon())
         ]
     );
-    // Row 0 (`src/`) is initially selected, so clicking it
-    // activates it: collapses without closing the sidebar.
-    app.handle_event(mouse_down(0, 0))
+    // FLIP (Phase 5): `src/` is drawn on row 1 (row 0 is the
+    // header) and is initially selected, so clicking it activates
+    // it: collapses without closing the sidebar.
+    app.handle_event(mouse_down(0, 1))
         .expect("click selected dir");
     assert!(app.is_explorer_open());
     assert_eq!(
@@ -1434,13 +1452,13 @@ fn explorer_second_click_on_directory_toggles_it() {
             .map(SidebarRow::text)
             .collect::<Vec<_>>(),
         vec![
-            "\u{F07B} src/".to_string(),
-            format!("{} a.txt", txt_file_icon())
+            "▸ \u{F07B} src/".to_string(),
+            format!("  {} a.txt", txt_file_icon())
         ]
     );
     assert!(!app.explorer_expansion().is_expanded(&root.join("src")));
     // Clicking it again (still selected) expands it back.
-    app.handle_event(mouse_down(0, 0)).expect("click again");
+    app.handle_event(mouse_down(0, 1)).expect("click again");
     assert_eq!(app.view().overlay.sidebar.len(), 3);
     assert!(app.explorer_expansion().is_expanded(&root.join("src")));
     assert_eq!(app.buffer_text(), "hello", "toggling must not edit");
@@ -1720,9 +1738,9 @@ fn explorer_down_uses_visible_entries_after_collapse() {
             .map(SidebarRow::text)
             .collect::<Vec<_>>(),
         vec![
-            "\u{F07B} src/".to_string(),
-            format!("{} a.txt", txt_file_icon()),
-            format!("{} b.txt", txt_file_icon())
+            "▸ \u{F07B} src/".to_string(),
+            format!("  {} a.txt", txt_file_icon()),
+            format!("  {} b.txt", txt_file_icon())
         ]
     );
     // Down walks only visible rows and clamps at the last one.
@@ -1851,8 +1869,8 @@ fn refresh_explorer_and_files_preserves_collapsed_state_and_stays_functional() {
             .map(SidebarRow::text)
             .collect::<Vec<_>>(),
         vec![
-            "\u{F07B} src/".to_string(),
-            format!("{} a.txt", txt_file_icon())
+            "▸ \u{F07B} src/".to_string(),
+            format!("  {} a.txt", txt_file_icon())
         ]
     );
     assert!(!app.explorer_expansion().is_expanded(&root.join("src")));
@@ -1886,9 +1904,9 @@ fn refresh_explorer_and_files_preserves_collapsed_state_and_stays_functional() {
             .map(SidebarRow::text)
             .collect::<Vec<_>>(),
         vec![
-            "\u{F07B} src/".to_string(),
-            format!("{} a.txt", txt_file_icon()),
-            format!("{} b.txt", txt_file_icon())
+            "▸ \u{F07B} src/".to_string(),
+            format!("  {} a.txt", txt_file_icon()),
+            format!("  {} b.txt", txt_file_icon())
         ]
     );
     assert_eq!(app.view().overlay.sidebar_selected, 0);
@@ -1933,8 +1951,8 @@ fn refresh_explorer_and_files_without_previous_explorer_expands_all() {
             .map(SidebarRow::text)
             .collect::<Vec<_>>(),
         vec![
-            "\u{F07C} src/".to_string(),
-            format!("  {} main.rs", rs_file_icon())
+            "▾ \u{F07C} src/".to_string(),
+            format!("    {} main.rs", rs_file_icon())
         ]
     );
 }
@@ -1952,7 +1970,8 @@ fn explorer_click_on_blank_or_status_row_is_noop() {
     );
     let mut app = make_app("orig").with_explorer(tree);
     app.handle_event(ctrl_key('e')).expect("open explorer");
-    // Two entries on rows 0..=1; body height is 9 (40x10 terminal).
+    // FLIP (Phase 5): two entries on rows 1..=2 (row 0 is the
+    // header); body height is 9 (40x10 terminal).
     assert_eq!(
         app.handle_event(mouse_down(0, 5)).expect("blank click"),
         Action::None,
@@ -1972,25 +1991,29 @@ fn explorer_click_on_blank_or_status_row_is_noop() {
         "no-op clicks must not open files"
     );
     assert!(app.is_explorer_open());
-    // A real entry row still selects (and a second click activates).
-    app.handle_event(mouse_down(0, 1)).expect("click b.txt");
+    // A real entry row still selects (b.txt on row 2, a.txt row 1).
+    app.handle_event(mouse_down(0, 2)).expect("click b.txt");
     assert_eq!(app.view().overlay.sidebar_selected, 1);
 }
 
 #[test]
 fn explorer_click_maps_through_windowed_sidebar() {
-    // Bug fix: the renderer windows the sidebar (shared
-    // `visible_window` with offset 0) so a selection below the fold
-    // slides the drawn window down, but sidebar clicks used the
-    // screen row directly as the entry index. Clicking the first
-    // drawn row therefore selected entry 0 instead of the entry
-    // actually drawn there, and clicking the drawn selected row did
-    // not activate it. Clicks must map through the same window the
-    // renderer drew (like palette clicks already did).
+    // Bug fix: the renderer windows the sidebar, but sidebar clicks
+    // used the screen row directly as the entry index. Clicking the
+    // first drawn row therefore selected entry 0 instead of the
+    // entry actually drawn there, and clicking the drawn selected
+    // row did not activate it. Clicks must map through the same
+    // window the renderer drew (like palette clicks already did).
     //
-    // `make_app` is 40x10 (body height 9). Twenty empty directories
-    // sort d00..d19 (directories first, then name); empty dirs make
-    // activation observable as a collapse toggle with no disk access.
+    // FLIP (Phase 5): the window now comes from the independent
+    // scroll offset (`ensure_explorer_visible` after keyboard
+    // paging) and row 0 is the header, so entry rows are 1-based
+    // offsets into that window.
+    //
+    // `make_app` is 40x10 (body height 9, entry capacity 8). Twenty
+    // empty directories sort d00..d19 (directories first, then
+    // name); empty dirs make activation observable as a collapse
+    // toggle with no disk access.
     let root = PathBuf::from("/root");
     let entries: Vec<(PathBuf, bool)> = (0..20)
         .map(|i| (root.join(format!("d{i:02}")), true))
@@ -2001,30 +2024,32 @@ fn explorer_click_maps_through_windowed_sidebar() {
     // FLIP (Phase 1): focus the explorer pane before its keys apply.
     app.focus_explorer();
     assert_eq!(app.view().overlay.sidebar.len(), 20);
-    // Page to entry 18: the drawn window is entries 10..19
-    // (`visible_window(20, 18, 0, 9)`), so screen row 0 draws d10.
+    // Page twice to entry 18 (a page is `body_rows()` = 9 entries).
+    // Keyboard paging keeps the selection visible in the 8-entry
+    // window: scroll ends at 11 (`visible_window(20, 18, .., 8)`),
+    // so the drawn window is entries 11..19, with d11 on row 1.
     app.handle_event(key(KC::PageDown)).expect("page down");
     app.handle_event(key(KC::PageDown)).expect("page down");
     assert_eq!(app.view().overlay.sidebar_selected, 18);
-    app.handle_event(mouse_down(0, 0))
+    assert_eq!(app.view().overlay.sidebar_scroll, 11);
+    app.handle_event(mouse_down(0, 1))
         .expect("click first drawn row");
     assert_eq!(
         app.view().overlay.sidebar_selected,
-        10,
-        "row 0 draws d10 in the windowed sidebar, not entry 0"
+        11,
+        "row 1 draws d11 in the scrolled window, not entry 0"
     );
     assert!(app.is_explorer_open(), "first click must only select");
     assert_eq!(app.buffer_text(), "orig");
-    // Selection 10 re-windows to entries 2..11, so the selected d10
-    // is drawn on the last body row (8). Clicking that drawn row is
-    // a second click on the selected entry: it activates (collapses
-    // d10) instead of merely selecting entry 8.
-    app.handle_event(mouse_down(0, 8))
+    // A mouse selection does not re-scroll, so d11 stays drawn on
+    // row 1. Clicking that drawn row again is a second click on the
+    // selected entry: it activates (collapses d11).
+    app.handle_event(mouse_down(0, 1))
         .expect("click drawn selected row");
-    assert_eq!(app.view().overlay.sidebar_selected, 10);
+    assert_eq!(app.view().overlay.sidebar_selected, 11);
     assert!(
-        !app.explorer_expansion().is_expanded(&root.join("d10")),
-        "clicking the drawn selected row must activate it (collapse d10)"
+        !app.explorer_expansion().is_expanded(&root.join("d11")),
+        "clicking the drawn selected row must activate it (collapse d11)"
     );
     assert!(app.is_explorer_open());
     assert_eq!(app.buffer_text(), "orig", "toggling must not edit");
@@ -2242,9 +2267,9 @@ fn file_icons_on_by_default_sidebar_uses_nerd_font_glyphs() {
             .map(SidebarRow::text)
             .collect::<Vec<_>>(),
         vec![
-            "\u{F07C} src/".to_string(),
-            format!("  {} main.rs", rs_file_icon()),
-            "\u{E73E} note.md".to_string()
+            "▾ \u{F07C} src/".to_string(),
+            format!("    {} main.rs", rs_file_icon()),
+            "  \u{E73E} note.md".to_string()
         ]
     );
     // Collapsing `src` (selected row 0) flips it to the closed glyph.
@@ -2258,19 +2283,25 @@ fn file_icons_on_by_default_sidebar_uses_nerd_font_glyphs() {
             .iter()
             .map(SidebarRow::text)
             .collect::<Vec<_>>(),
-        vec!["\u{F07B} src/".to_string(), "\u{E73E} note.md".to_string()]
+        vec![
+            "▸ \u{F07B} src/".to_string(),
+            "  \u{E73E} note.md".to_string()
+        ]
     );
     assert!(
-        app.view().overlay.sidebar[0].text().starts_with('\u{F07B}'),
-        "collapsed dir line must start with U+F07B: {:?}",
+        app.view().overlay.sidebar[0]
+            .text()
+            .starts_with("▸ \u{F07B}"),
+        "collapsed dir line must start with the ▸ chevron then U+F07B: {:?}",
         app.view().overlay.sidebar
     );
 }
 
 #[test]
 fn file_icons_off_sidebar_shows_plain_names() {
-    // Opt-out (`[editor] file_icons = false`): sidebar lines are
-    // exactly the legacy plain rendering, directories included.
+    // Opt-out (`[editor] file_icons = false`): no icon glyphs, but
+    // FLIP (Phase 5 rich rows) the chevron/guide alignment segments
+    // remain, so names stay aligned with directories.
     let root = PathBuf::from("/root");
     let tree = tide_explorer::ExplorerTree::build(
         root.clone(),
@@ -2291,7 +2322,7 @@ fn file_icons_off_sidebar_shows_plain_names() {
             .iter()
             .map(SidebarRow::text)
             .collect::<Vec<_>>(),
-        vec!["src/", "  main.rs", "note.md"]
+        vec!["▾ src/", "    main.rs", "  note.md"]
     );
     // FLIP (Phase 1): focus the explorer pane before its keys apply.
     app.focus_explorer();
@@ -2303,7 +2334,7 @@ fn file_icons_off_sidebar_shows_plain_names() {
             .iter()
             .map(SidebarRow::text)
             .collect::<Vec<_>>(),
-        vec!["src/", "note.md"]
+        vec!["▸ src/", "  note.md"]
     );
 }
 
@@ -2357,23 +2388,23 @@ fn toggling_expansion_flips_folder_glyph_in_sidebar_view() {
     // Expand-all wiring: `src` starts expanded (folder-open glyph).
     assert_eq!(
         app.view().overlay.sidebar[0].text(),
-        "\u{F07C} src/".to_string(),
-        "expanded dir must use U+F07C"
+        "▾ \u{F07C} src/".to_string(),
+        "expanded dir must use the ▾ chevron then U+F07C"
     );
     // Enter toggles the selected directory: folder-open -> folder.
     app.handle_event(key(KC::Enter)).expect("toggle collapse");
     assert!(app.is_explorer_open());
     assert_eq!(
         app.view().overlay.sidebar[0].text(),
-        "\u{F07B} src/".to_string(),
-        "collapsed dir must use U+F07B"
+        "▸ \u{F07B} src/".to_string(),
+        "collapsed dir must use the ▸ chevron then U+F07B"
     );
     // Toggling again flips back to folder-open.
     app.handle_event(key(KC::Enter)).expect("toggle expand");
     assert_eq!(
         app.view().overlay.sidebar[0].text(),
-        "\u{F07C} src/".to_string(),
-        "re-expanded dir must use U+F07C again"
+        "▾ \u{F07C} src/".to_string(),
+        "re-expanded dir must use the ▾ chevron then U+F07C again"
     );
 }
 
@@ -3163,7 +3194,8 @@ fn mouse_clicks_and_wheel_switch_pane_focus() {
     assert_eq!(app.focus(), PaneFocus::Document);
 
     // Sidebar click focuses the explorer (and selects the row).
-    app.handle_event(mouse_down(0, 1)).expect("sidebar click");
+    // FLIP (Phase 5): b.txt is drawn on row 2 (row 0 header, row 1 a.txt).
+    app.handle_event(mouse_down(0, 2)).expect("sidebar click");
     assert_eq!(app.focus(), PaneFocus::Explorer);
     assert_eq!(app.view().overlay.sidebar_selected, 1);
 
@@ -3175,11 +3207,407 @@ fn mouse_clicks_and_wheel_switch_pane_focus() {
     assert_eq!(app.cursor_byte(), 0);
     assert_eq!(app.view().overlay.sidebar_selected, 1, "selection kept");
 
-    // Wheel over the sidebar focuses it and moves its selection.
+    // FLIP (Phase 5): wheel over the sidebar focuses it and scrolls
+    // its offset; the selection is unchanged.
     app.handle_event(mouse(tide_terminal_api::MouseEventKind::ScrollUp, 0, 0))
         .expect("wheel over sidebar");
     assert_eq!(app.focus(), PaneFocus::Explorer);
+    assert_eq!(app.view().overlay.sidebar_selected, 1);
+}
+
+// ---- Phase 5: explorer independent scroll, header/divider ----
+// ---- mouse geometry, hover, and rich sidebar rows ----
+
+fn many_files_tree(count: usize) -> tide_explorer::ExplorerTree {
+    let root = PathBuf::from("/root");
+    let entries: Vec<(PathBuf, bool)> = (0..count)
+        .map(|i| (root.join(format!("f{i:02}.md")), false))
+        .collect();
+    tide_explorer::ExplorerTree::build(root, entries)
+}
+
+#[test]
+fn explorer_wheel_scrolls_offset_without_moving_selection() {
+    // `make_app` is 40x10 (body 9 rows): entry capacity 8, so 20
+    // entries clamp the scroll offset to 20 - 8 = 12.
+    let mut app = make_app("orig").with_explorer(many_files_tree(20));
+    app.handle_event(ctrl_key('e')).expect("open explorer");
+    assert_eq!(app.focus(), PaneFocus::Document);
+    assert_eq!(app.explorer_scroll_offset(), 0);
+
+    let wheel_down = || mouse(tide_terminal_api::MouseEventKind::ScrollDown, 0, 1);
+    app.handle_event(wheel_down()).expect("wheel down 1");
+    assert_eq!(app.focus(), PaneFocus::Explorer, "sidebar wheel focuses");
+    assert_eq!(app.explorer_scroll_offset(), 3);
+    assert_eq!(app.view().overlay.sidebar_scroll, 3);
+    assert_eq!(
+        app.view().overlay.sidebar_selected,
+        0,
+        "wheel scrolls without moving the selection"
+    );
+    app.handle_event(wheel_down()).expect("wheel down 2");
+    assert_eq!(app.explorer_scroll_offset(), 6);
+    app.handle_event(mouse(tide_terminal_api::MouseEventKind::ScrollUp, 0, 1))
+        .expect("wheel up");
+    assert_eq!(app.explorer_scroll_offset(), 3);
     assert_eq!(app.view().overlay.sidebar_selected, 0);
+
+    // Wheel past the end clamps to the last full page.
+    for _ in 0..10 {
+        app.handle_event(wheel_down()).expect("wheel down past end");
+    }
+    assert_eq!(app.explorer_scroll_offset(), 12);
+    assert_eq!(app.view().overlay.sidebar_selected, 0);
+
+    // A taller terminal fits more entries: resize clamps the
+    // stored offset to the new last page (20 - (19 - 1) = 2).
+    app.handle_event(TerminalEvent::Resize {
+        width: 40,
+        height: 20,
+    })
+    .expect("resize");
+    assert_eq!(app.explorer_scroll_offset(), 2);
+    assert_eq!(app.view().overlay.sidebar_scroll, 2);
+}
+
+#[test]
+fn explorer_keyboard_down_past_capacity_scrolls_selection_into_view() {
+    // Capacity 8 (40x10): the selected entry is visible while
+    // scroll <= selected < scroll + 8.
+    let mut app = make_app("orig").with_explorer(many_files_tree(20));
+    app.handle_event(ctrl_key('e')).expect("open explorer");
+    app.focus_explorer();
+    for _ in 0..7 {
+        app.handle_event(key(KC::Down)).expect("down");
+    }
+    assert_eq!(app.view().overlay.sidebar_selected, 7);
+    assert_eq!(app.view().overlay.sidebar_scroll, 0, "still on first page");
+    app.handle_event(key(KC::Down)).expect("down past capacity");
+    assert_eq!(app.view().overlay.sidebar_selected, 8);
+    assert_eq!(app.view().overlay.sidebar_scroll, 1);
+    for _ in 0..4 {
+        app.handle_event(key(KC::Down)).expect("down");
+    }
+    assert_eq!(app.view().overlay.sidebar_selected, 12);
+    assert_eq!(app.view().overlay.sidebar_scroll, 5);
+    assert_eq!(app.explorer_scroll_offset(), 5);
+    let scroll = app.view().overlay.sidebar_scroll;
+    assert!(
+        scroll <= 12 && 12 < scroll + 8,
+        "selected entry inside the drawn window"
+    );
+    // Up past the top of the window scrolls back to the start.
+    for _ in 0..12 {
+        app.handle_event(key(KC::Up)).expect("up");
+    }
+    assert_eq!(app.view().overlay.sidebar_selected, 0);
+    assert_eq!(app.view().overlay.sidebar_scroll, 0);
+}
+
+#[test]
+fn explorer_click_mapping_uses_scroll_header_and_blank_rows() {
+    let mut app = make_app("orig").with_explorer(many_files_tree(20));
+    app.handle_event(ctrl_key('e')).expect("open explorer");
+    // Wheel once: effective scroll k = 3, selection stays 0.
+    app.handle_event(mouse(tide_terminal_api::MouseEventKind::ScrollDown, 0, 1))
+        .expect("wheel over sidebar");
+    assert_eq!(app.explorer_scroll_offset(), 3);
+    // Row 1 is the first drawn entry: it selects entry k = 3.
+    app.handle_event(mouse_down(0, 1)).expect("click row 1");
+    assert_eq!(app.view().overlay.sidebar_selected, 3);
+    assert_eq!(app.buffer_text(), "orig", "selecting must not open");
+
+    // Header row (row 0): focus only, no selection change.
+    let sidebar_w = u16::try_from(app.sidebar_width()).expect("width");
+    app.handle_event(mouse_down(sidebar_w, 0))
+        .expect("body click");
+    assert_eq!(app.focus(), PaneFocus::Document);
+    assert_eq!(
+        app.handle_event(mouse_down(0, 0)).expect("header click"),
+        Action::Redraw
+    );
+    assert_eq!(app.focus(), PaneFocus::Explorer);
+    assert_eq!(app.view().overlay.sidebar_selected, 3);
+    assert_eq!(app.buffer_text(), "orig");
+
+    // Blank row below the last drawn entry (small tree): ignored.
+    let mut app = make_app("orig").with_explorer(many_files_tree(2));
+    app.handle_event(ctrl_key('e')).expect("open explorer");
+    assert_eq!(
+        app.handle_event(mouse_down(0, 5)).expect("blank click"),
+        Action::None
+    );
+    assert_eq!(app.view().overlay.sidebar_selected, 0);
+    assert_eq!(
+        app.focus(),
+        PaneFocus::Document,
+        "blank click must not focus"
+    );
+}
+
+#[test]
+fn explorer_divider_drag_resizes_and_document_drag_still_works() {
+    // 40-wide terminal: automatic sidebar width 13, divider at
+    // column 12; explicit widths clamp to 12..=20 (term/2).
+    let mut app = make_app("hello").with_explorer(many_files_tree(3));
+    app.handle_event(ctrl_key('e')).expect("open explorer");
+    assert_eq!(app.sidebar_width(), 13);
+    assert_eq!(app.explorer_width_cells(), None);
+
+    // Press on the divider starts a drag but does not set a width
+    // yet and does not steal keyboard focus.
+    assert_eq!(
+        app.handle_event(mouse_down(12, 1)).expect("divider press"),
+        Action::Redraw
+    );
+    assert_eq!(app.focus(), PaneFocus::Document);
+    assert_eq!(app.explorer_width_cells(), None);
+
+    // Drag to column 19 => width 20 (column + 1, within bounds).
+    assert_eq!(
+        app.handle_event(mouse_drag(19, 1)).expect("divider drag"),
+        Action::Redraw
+    );
+    assert_eq!(app.explorer_width_cells(), Some(20));
+    assert_eq!(app.sidebar_width(), 20);
+    assert_eq!(app.view().overlay.explicit_sidebar_width, Some(20));
+
+    // Dragging past half the terminal clamps to term/2; dragging
+    // back to column 2 clamps to the 12-cell minimum.
+    app.handle_event(mouse_drag(39, 1)).expect("drag past half");
+    assert_eq!(app.explorer_width_cells(), Some(20));
+    assert_eq!(app.sidebar_width(), 20);
+    app.handle_event(mouse_drag(2, 1)).expect("drag below min");
+    assert_eq!(app.explorer_width_cells(), Some(12));
+    assert_eq!(app.sidebar_width(), 12);
+    app.handle_event(mouse_drag(19, 1))
+        .expect("drag back to 20");
+    assert_eq!(app.explorer_width_cells(), Some(20));
+
+    // Release ends the divider drag; a stray drag then does nothing.
+    assert_eq!(
+        app.handle_event(mouse_up(19, 1)).expect("divider release"),
+        Action::Redraw
+    );
+    assert_eq!(
+        app.handle_event(mouse_drag(10, 1)).expect("stray drag"),
+        Action::None
+    );
+    assert_eq!(app.explorer_width_cells(), Some(20));
+
+    // Document click/drag still works at the new sidebar offset.
+    app.handle_event(mouse_down(20, 0)).expect("body press");
+    app.handle_event(mouse_drag(22, 0)).expect("body drag");
+    assert_eq!(app.cursor_byte(), 2);
+    assert_eq!(app.selected_text(), "he");
+    app.handle_event(mouse_up(22, 0)).expect("body release");
+}
+
+#[test]
+fn explorer_hover_move_tracks_entries_without_side_effects() {
+    let mut app = make_app("orig").with_explorer(many_files_tree(3));
+    app.handle_event(ctrl_key('e')).expect("open explorer");
+    assert_eq!(app.focus(), PaneFocus::Document);
+    assert_eq!(app.explorer_hovered(), None);
+
+    // Row 2 draws entry 1 (row 0 header, row 1 entry 0).
+    assert_eq!(
+        app.handle_event(mouse_move(0, 2)).expect("move to entry 1"),
+        Action::Redraw
+    );
+    assert_eq!(app.explorer_hovered(), Some(1));
+    assert_eq!(app.view().overlay.sidebar_hovered, Some(1));
+    assert_eq!(app.focus(), PaneFocus::Document, "hover must not focus");
+    assert_eq!(app.view().overlay.sidebar_selected, 0);
+    assert_eq!(app.cursor_byte(), 0);
+
+    // Same move again: no change, no redraw (move floods are cheap).
+    assert_eq!(
+        app.handle_event(mouse_move(0, 2)).expect("same move"),
+        Action::None
+    );
+    assert_eq!(app.explorer_hovered(), Some(1));
+
+    // Header row hovers nothing (and does not focus).
+    assert_eq!(
+        app.handle_event(mouse_move(0, 0)).expect("move to header"),
+        Action::Redraw
+    );
+    assert_eq!(app.explorer_hovered(), None);
+    assert_eq!(app.focus(), PaneFocus::Document);
+
+    // Entry 0, then outside the sidebar clears the hover.
+    assert_eq!(
+        app.handle_event(mouse_move(0, 1)).expect("move to entry 0"),
+        Action::Redraw
+    );
+    assert_eq!(app.explorer_hovered(), Some(0));
+    assert_eq!(
+        app.handle_event(mouse_move(30, 1)).expect("move outside"),
+        Action::Redraw
+    );
+    assert_eq!(app.explorer_hovered(), None);
+    assert_eq!(
+        app.handle_event(mouse_move(30, 1)).expect("still outside"),
+        Action::None
+    );
+    // Blank row below the entries also hovers nothing.
+    assert_eq!(
+        app.handle_event(mouse_move(0, 5))
+            .expect("move to blank row"),
+        Action::None
+    );
+    assert_eq!(app.explorer_hovered(), None);
+
+    // While the palette is open, moves are ignored entirely.
+    app.handle_event(ctrl_key('p')).expect("open palette");
+    assert_eq!(
+        app.handle_event(mouse_move(0, 1)).expect("move in palette"),
+        Action::None
+    );
+    assert_eq!(app.explorer_hovered(), None);
+    assert!(app.is_palette_open());
+    app.handle_event(key(KC::Esc)).expect("close palette");
+}
+
+#[test]
+fn explorer_collapse_shrinks_list_and_clamps_scroll() {
+    let root = PathBuf::from("/root");
+    let mut entries: Vec<(PathBuf, bool)> = (0..20)
+        .map(|i| (root.join(format!("src/f{i:02}.md")), false))
+        .collect();
+    entries.push((root.join("a.txt"), false));
+    let tree = tide_explorer::ExplorerTree::build(root.clone(), entries);
+    let mut app = make_app("orig").with_explorer(tree);
+    app.handle_event(ctrl_key('e')).expect("open explorer");
+    // 22 visible entries (src + 20 files + a.txt), capacity 8:
+    // wheel to the last page (offset 14).
+    for _ in 0..5 {
+        app.handle_event(mouse(tide_terminal_api::MouseEventKind::ScrollDown, 0, 1))
+            .expect("wheel over sidebar");
+    }
+    assert_eq!(app.explorer_scroll_offset(), 14);
+    assert_eq!(app.view().overlay.sidebar_selected, 0, "selection is src/");
+    // Collapse src/ (the selected directory): 2 entries remain, so
+    // the effective scroll clamps to 0.
+    app.handle_event(key(KC::Left)).expect("collapse src");
+    assert_eq!(app.view().overlay.sidebar.len(), 2);
+    assert_eq!(app.explorer_scroll_offset(), 0);
+    assert_eq!(app.view().overlay.sidebar_scroll, 0);
+    assert_eq!(app.view().overlay.sidebar_selected, 0);
+}
+
+#[test]
+fn explorer_rich_rows_style_chevron_icons_and_modified_marker() {
+    let dir = unique_temp_dir("explorer-rich-rows");
+    let note = dir.join("note.md");
+    std::fs::write(&note, "hello").expect("write note");
+    let build_tree = |dir: &Path| {
+        tide_explorer::ExplorerTree::build(
+            dir.to_path_buf(),
+            [
+                (dir.join("src/main.rs"), false),
+                (dir.join("note.md"), false),
+            ],
+        )
+    };
+    let has_segment = |row: &SidebarRow, text: &str, style: &str| {
+        row.segments.iter().any(|(t, s)| t == text && s == style)
+    };
+
+    // Icons on (default) + active file with unsaved edits.
+    let mut app = App::new(
+        CropBuffer::from_text("hello"),
+        PulldownParser::new(),
+        Some(note.clone()),
+        40,
+        10,
+    )
+    .expect("app")
+    .with_explorer(build_tree(&dir));
+    app.handle_event(key(KC::Char('i'))).expect("enter insert");
+    app.handle_event(key(KC::Char('X')))
+        .expect("edit active file");
+    assert!(app.is_modified());
+    app.handle_event(ctrl_key('e')).expect("open explorer");
+    let overlay = app.view().overlay.clone();
+    // Directory row: ▾ chevron (guide) + folder icon/name (dir).
+    let src_row = &overlay.sidebar[0];
+    assert!(src_row.is_dir);
+    assert!(has_segment(src_row, "▾ ", "explorer_guide"), "{src_row:?}");
+    assert!(
+        has_segment(
+            src_row,
+            &format!("{} ", tide_explorer::folder_icon(true)),
+            "explorer_dir"
+        ),
+        "{src_row:?}"
+    );
+    assert!(has_segment(src_row, "src/", "explorer_dir"), "{src_row:?}");
+    // Active modified .md row: guide spacer, markdown icon style,
+    // active-file name, and the ● modified marker segment.
+    let note_row = overlay
+        .sidebar
+        .iter()
+        .find(|row| row.is_active)
+        .expect("active row");
+    assert!(note_row.is_modified);
+    assert!(
+        has_segment(note_row, "  ", "explorer_guide"),
+        "{note_row:?}"
+    );
+    assert!(
+        has_segment(
+            note_row,
+            &format!("{} ", tide_explorer::file_icon(&note)),
+            "icon_markdown"
+        ),
+        "{note_row:?}"
+    );
+    assert!(
+        has_segment(note_row, "note.md", "explorer_active_file"),
+        "{note_row:?}"
+    );
+    assert!(
+        has_segment(note_row, " ●", "explorer_modified"),
+        "{note_row:?}"
+    );
+    assert!(note_row.text().ends_with(" ●"), "{}", note_row.text());
+
+    // Icons off: no icon_* segment anywhere; rows keep their
+    // chevron/spacer alignment and styled names.
+    let mut config = tide_config_model::Config::default();
+    config.editor.file_icons = false;
+    let mut app = App::new(
+        CropBuffer::from_text("hello"),
+        PulldownParser::new(),
+        Some(note.clone()),
+        40,
+        10,
+    )
+    .expect("app icons off")
+    .with_config(config)
+    .with_explorer(build_tree(&dir));
+    app.handle_event(ctrl_key('e')).expect("open explorer");
+    let overlay = app.view().overlay.clone();
+    assert!(
+        overlay.sidebar.iter().all(|row| row
+            .segments
+            .iter()
+            .all(|(_, style)| !style.starts_with("icon_"))),
+        "icons off must emit no icon segments: {:?}",
+        overlay.sidebar
+    );
+    assert!(has_segment(&overlay.sidebar[0], "▾ ", "explorer_guide"));
+    assert!(has_segment(&overlay.sidebar[0], "src/", "explorer_dir"));
+    let note_row = overlay
+        .sidebar
+        .iter()
+        .find(|row| row.is_active)
+        .expect("active row");
+    assert!(!note_row.is_modified, "unmodified buffer: no marker");
+    assert_eq!(note_row.text(), "  note.md");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ---- Phase 4: block-image resolution + cache behind `ImageLoader` ----
