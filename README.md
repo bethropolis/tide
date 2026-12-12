@@ -137,27 +137,53 @@ live session is left untouched.
 
 ## Controls
 
-Conventional, non-modal editing, except while the fuzzy palette is open
-(see below). All bindings are implemented in
-`crates/application/tide-app/src/lib.rs` (`action_for`, `handle_key`,
-`handle_palette_key`, `handle_explorer_key`, `handle_mouse`).
+Custom Normal/Insert editing (not vim): a bound file opens in Normal
+mode, an empty unnamed buffer in Insert mode. `Esc` never quits — only
+`Ctrl+Q` does. The full, authoritative keymap lives in
+`crates/application/tide-app/README.md`; this is the condensed version.
 
-### Editing and cursor
+### Global (both modes, either pane focus, unless a modal is open)
+
+| Key | Action |
+|---|---|
+| Ctrl+Q | Quit |
+| Ctrl+S | Save (to the bound path; creates it if missing) |
+| Ctrl+E | Toggle explorer sidebar |
+| Ctrl+P | Fuzzy file palette |
+| Ctrl+O | Document outline picker |
+| Ctrl+F | Find bar |
+| Ctrl+T | Toggle the task marker (`[ ]` ↔ `[x]`) of the block containing the cursor |
+| Ctrl+Z / Ctrl+Y (or Ctrl+Shift+Z) | Undo / redo |
+| Ctrl+A | Select all |
+| Ctrl+C / Ctrl+X / Ctrl+V | Copy / cut / paste (see Clipboard) |
+| Alt+Enter | Copy the destination of the link/image under the cursor to the clipboard |
+
+### Insert mode
 
 | Key | Action |
 |---|---|
 | Typing, Enter, Tab | Insert text |
-| Arrow keys, Home/End, PgUp/PgDn | Move cursor (grapheme- and visual-line-aware) |
-| Backspace / Delete | Delete grapheme before / after cursor |
-| Ctrl+S | Save (to the bound path; creates it if missing) |
-| Ctrl+Q or Esc | Quit |
-| Ctrl+Z / Ctrl+Y (or Ctrl+Shift+Z) | Undo / redo |
-| Shift+arrows/Home/End/PgUp/PgDn | Extend selection |
-| Ctrl+A | Select all |
-| Typing, Backspace, Delete (with a selection) | Replace / delete the selection |
-| Ctrl+C / Ctrl+X / Ctrl+V | Copy / cut / paste (see Clipboard) |
-| Ctrl+T | Toggle the task marker (`[ ]` ↔ `[x]`) of the block containing the cursor |
-| Alt+Enter | Copy the destination of the link/image under the cursor to the clipboard (status shows it; no external opener). Alt rather than Ctrl because classic terminals send Ctrl+Enter as plain Enter |
+| Arrow keys, Home/End, PgUp/PgDn | Move cursor (Shift extends the selection) |
+| Backspace / Delete | Delete grapheme before / after cursor (replaces a selection) |
+| Esc | Switch to Normal (cursor and selection kept) |
+
+### Normal mode
+
+| Key | Action |
+|---|---|
+| `h`/`j`/`k`/`l` or arrows | Move by grapheme / visual line (Shift or uppercase extends the selection) |
+| Home / End, PgUp / PgDn | Line start/end, page up/down (Shift extends) |
+| Ctrl+D / Ctrl+U | Half a page down/up |
+| `g` / `G`, Ctrl+Home/End | Document start / end |
+| `i` `a` `I` `A` `o` `O` | Enter Insert at cursor / after grapheme / line start / line end / new line below / new line above |
+| Enter / Space | Contextual, in order: toggle task → fold/unfold `<details>` → activate link → enter Insert |
+| `u` | Undo |
+| `y` | Yank the selection (or the code block under the cursor) |
+| Esc | Clear the selection |
+| Tab / BackTab | Focus the explorer sidebar (if shown) |
+| `/` | Open the find bar |
+| `n` / `N` | Repeat the last find, next / previous match |
+| Other printable keys | Ignored — Normal mode never inserts |
 
 ### Explorer sidebar — Ctrl+E toggles
 
@@ -172,18 +198,19 @@ rebuilt whenever the file watcher reports a change in that directory
 start expanded). Directories start expanded. Opening a file from the
 sidebar leaves it open.
 
-| Key | Action (while sidebar open) |
+| Key | Action (while explorer pane is focused) |
 |---|---|
-| Up / Down | Move selection over visible entries |
+| Up / Down (`k`/`j`) | Move selection over visible entries |
 | PageUp / PageDown | Move selection by one visible page (clamped at both ends) |
-| Left | Collapse selected directory (on a file, falls through to cursor movement) |
-| Right | Expand selected directory (on a file, falls through) |
-| Enter | Toggle directory, or open file (sidebar stays open) |
-| Esc | Close the sidebar (does not quit) |
-| Ctrl+E | Toggle the sidebar |
+| Left (`h`) / Right (`l`) | Collapse / expand the selected directory (ignored on a file) |
+| Enter / Space | Toggle directory, or open file (sidebar stays open) |
+| Esc / Tab / BackTab | Focus the document (sidebar stays open) |
+| Ctrl+E | Toggle the sidebar (closing returns focus to the document) |
 
-Other keys (typing, `Ctrl+S`, `Ctrl+P`, …) fall through to normal editing
-while the sidebar is open.
+Tab in Normal mode focuses the sidebar; while it is focused, other
+printable keys are ignored with a status hint (the buffer is never
+edited). With the document focused, the sidebar stays open and normal
+editing keys apply.
 
 ### Fuzzy palette — Ctrl+P opens
 
@@ -204,6 +231,37 @@ Mouse wheel over the palette also moves its selection. Left-clicking a
 drawn palette item opens that file and closes the palette; clicks
 elsewhere (box chrome/outside the box) and clicks/drags on the document
 are ignored while the palette is open.
+
+### Outline picker — Ctrl+O opens
+
+Lists the document headings in order, indented by level. While open the
+picker is modal.
+
+| Key | Action (while outline open) |
+|---|---|
+| Up / Down (`k`/`j`) | Move selection (clamped) |
+| PageUp / PageDown | Move by one visible page |
+| Enter / Space | Jump the cursor to the heading's source and close |
+| Esc or Ctrl+O | Close without moving the cursor |
+
+Clicking a drawn heading jumps to it; the wheel moves the selection.
+
+### Find bar — `/` (Normal) or Ctrl+F opens
+
+Typing filters the buffer live: all matches are highlighted, the current
+one distinctly. Highlighting never touches your selection (the selection
+is drawn on top), and the cursor does not move until you accept.
+
+| Key | Action (while find bar open) |
+|---|---|
+| Typing, Backspace | Edit the query (matches recomputed live) |
+| Enter | Accept: move the cursor to the current match and close |
+| Down / Ctrl+N, Up / Ctrl+P | Next / previous match (wraps around) |
+| Esc or Ctrl+F | Close and restore the cursor/selection from before the search |
+
+Matching is case-insensitive for ASCII queries and exact for non-ASCII
+text. After closing, `n` / `N` in Normal mode repeat the last search
+forward / backward.
 
 ### Mouse
 
@@ -268,8 +326,9 @@ Watch failures are non-fatal: editing continues without auto-reload.
   `tide-history`
 - Ratatui presentation, Crossterm terminal I/O; providers wired only in
   `tide-bootstrap` (the composition root)
-- Syntect syntax highlighting, `ignore` file walking, `nucleo` fuzzy search,
-  `notify` watching, `arboard` clipboard — each behind a Tide-owned API crate
+- Syntect syntax highlighting, `ignore` file walking, `nucleo-matcher`
+  fuzzy search, `notify` watching, `arboard` clipboard, `image` decoding
+  (through `tide-image`) — each behind a Tide-owned API crate
 - TOML configuration (`tide-config-model` / `tide-config-toml`); see
   Configuration above for what is and isn't consumed yet
 - Plugin API/host are runtime-independent contracts: an in-process registry
@@ -302,29 +361,31 @@ revision/source/cursor/selection/options/syntax-epoch.
 
 Not yet wired into the app (library implementations exist):
 
-- Workspace persistence (`workspace.toml`) — no multi-root app concept.
+- Multi-root explorer UI — workspace state persists, but the sidebar
+  shows one tree.
 - Plugin execution — registry and capability checks only.
 
 ## Limitations
 
-- Palette and explorer file lists are rebuilt on watcher events in the
-  explorer's startup root directory (non-recursive: changes in
-  subdirectories do not trigger a rebuild), and opening a file elsewhere
-  does not rebuild the lists (the explorer only expands to reveal the
-  opened path if it is already in the tree).
+- Explorer and palette lists refresh on watcher events under the startup
+  root; a file opened later from outside that root is still editable and
+  saveable, but external changes to it do not trigger a list rebuild.
 - Palette navigation is Up/Down/PageUp/PageDown/Enter/Esc only (plus
   mouse wheel and click-to-open on a drawn item).
 - Explorer sidebar clicks select a row, and a second click on the
   already-selected row activates it; there is no double-click timing
   (activation is purely based on the current selection).
-- Explorer PageUp/PageDown move the selection by one visible page,
-  but the sidebar has no scroll window: on a tree taller than the
-  terminal the selection can move past the drawn rows (the same
-  pre-existing limitation as Down). Home/End still fall through to
-  document cursor movement while the sidebar is open.
+- Explorer Home/End fall through to document cursor movement while the
+  sidebar is focused.
+- Images render as true-colour half-blocks or cards only; native Kitty
+  graphics and Sixel presenters are not emitted yet (capability detection
+  and OSC 8 hyperlinks are wired; see
+  `docs/architecture/terminal-compatibility.md`).
 - No configurable keybindings, no LSP, no Tokio/async runtime, no plugin
   execution.
-- Full reparse and relayout on every edit (see `LayoutCache` above).
+- Full reparse and relayout on every edit (see `LayoutCache` above);
+  layout results and decoded images are cached, but parsing is not
+  incremental.
 - Saving an unnamed buffer (`[No Name]`) is not possible; there is no
   save-as prompt.
 
