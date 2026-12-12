@@ -447,6 +447,28 @@ pub(crate) fn tracing_level_for(log_level: &str) -> tracing::Level {
 /// example by an earlier call), the [`tracing::subscriber::set_global_default`]
 /// error is ignored and the existing subscriber is kept — this function
 /// never panics.
+/// Installs the panic hook that restores the terminal before the
+/// default hook reports: a panic while the TUI owns the screen
+/// would otherwise print its backtrace into the alternate screen
+/// and strand raw mode/mouse capture. Restoration is
+/// best-effort via `tide_terminal_crossterm::emergency_restore`;
+/// unwinding afterwards still runs `CrosstermTerminal`'s `Drop`
+/// (stop), which re-runs the same idempotent teardown. This is why
+/// the release profile deliberately avoids `panic = "abort"`
+/// (phase0-contracts §10.3). Idempotent: only the first call
+/// installs (later calls are no-ops, so tests/startup retries are
+/// safe).
+pub fn install_panic_hook() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let default_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            tide_terminal_crossterm::emergency_restore();
+            default_hook(info);
+        }));
+    });
+}
+
 pub fn init_logging(config: &tide_config_model::Config) {
     let subscriber = tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
@@ -581,6 +603,12 @@ mod tests {
         }
         session.open(active.to_path_buf());
         session
+    }
+
+    #[test]
+    fn panic_hook_install_is_idempotent() {
+        install_panic_hook();
+        install_panic_hook();
     }
 
     #[test]

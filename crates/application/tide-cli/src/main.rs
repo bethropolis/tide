@@ -208,6 +208,9 @@ fn main() -> anyhow::Result<()> {
     // before the terminal starts, so no log output can corrupt the TUI
     // on stdout. A double-initialisation error is ignored there.
     tide_bootstrap::init_logging(&config);
+    // Restore the terminal if anything panics from here on (before
+    // the backtrace would be printed into the alternate screen).
+    tide_bootstrap::install_panic_hook();
 
     let mut terminal =
         build_terminal_with_config(&config).context("failed to initialise terminal")?;

@@ -116,6 +116,20 @@ impl CrosstermTerminal {
     }
 }
 
+/// Best-effort terminal restoration for panic paths: runs the same
+/// teardown sequence as `stop` (leave alternate screen, show the
+/// cursor, disable mouse/paste capture, disable raw mode) without
+/// needing a `CrosstermTerminal` instance — a panic hook cannot
+/// reach the owned terminal. Errors are ignored (the process is
+/// already failing); calling it when the terminal was never started
+/// is harmless (the escapes are no-ops on a cooked terminal).
+/// Idempotent in effect: `CrosstermTerminal::stop`/Drop after this
+/// simply re-run the same teardown.
+pub fn emergency_restore() {
+    let mut stdout = io::stdout();
+    let _ = restore(&mut stdout);
+}
+
 /// Best-effort teardown in reverse start order. Returns the first
 /// error encountered (later steps still run) and whether raw mode
 /// was actually disabled — the load-bearing step: if it fails,
