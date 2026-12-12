@@ -258,6 +258,10 @@ Watch failures are non-fatal: editing continues without auto-reload.
 
 - Rust 2024 / Rust 1.100.0, 38-crate Cargo workspace (see
   `docs/architecture/project-architecture.md`)
+- Release profile: thin LTO, one codegen unit, stripped symbols
+  (measured in `docs/architecture/phase0-release-profile.md`); panics
+  unwind (never `panic = "abort"`) so terminal restoration — Drop
+  teardown plus a panic hook — always runs
 - Hybrid Markdown editing, GFM dialect (`pulldown-cmark` behind
   `tide-markdown-api`)
 - `crop` rope behind `tide-buffer-api`; undo/redo with transactions in
