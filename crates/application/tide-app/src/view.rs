@@ -5,10 +5,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use tide_buffer_api::TextBuffer;
 use tide_document::{BlockKind, Document, InlineKind};
-use tide_hit_test::position_of_source_snapped;
+use tide_hit_test::{CellPosition, position_of_source_snapped};
 use tide_layout::{LayoutImageMode, LayoutOptions};
 use tide_markdown_api::MarkdownParser;
 use tide_render_model::{DecodedPixels, OverlayData, PaletteData, RenderModel, SidebarRow};
@@ -21,6 +22,21 @@ use crate::app::{ImageCacheEntry, MAX_CACHED_IMAGES};
 use crate::types::{AppError, EditorMode, PaneFocus};
 
 impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
+    /// Snapped cursor position in the current model: the indexed
+    /// lookup when `refresh` built an index for this model, the
+    /// linear lookup otherwise (before the first successful
+    /// layout). The indexed variant is documented in
+    /// `tide-hit-test` to return exactly the linear result for the
+    /// model it was built from, so the choice never moves the
+    /// cursor.
+    fn snapped_cursor_position(&self) -> Option<CellPosition> {
+        if let Some(index) = &self.source_index {
+            index.position_of_source_snapped_indexed(&self.model, self.cursor)
+        } else {
+            position_of_source_snapped(&self.model, self.cursor)
+        }
+    }
+
     /// The current render model and view state for the drawing adapter.
     ///
     /// The selection is not carried here: layout already split it into
@@ -35,7 +51,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         let cursor = if document_cursor_hidden {
             None
         } else {
-            position_of_source_snapped(&self.model, self.cursor).map(|p| (p.line, p.column))
+            self.snapped_cursor_position().map(|p| (p.line, p.column))
         };
         let cursor_shape = if document_cursor_hidden {
             None
@@ -191,7 +207,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// so a margin near the end of the document never overscrolls into
     /// blank rows past the last line.
     pub(crate) fn ensure_cursor_visible(&mut self) {
-        let Some(pos) = position_of_source_snapped(&self.model, self.cursor) else {
+        let Some(pos) = self.snapped_cursor_position() else {
             return;
         };
         let rows = self.body_rows();
@@ -228,8 +244,43 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// document when a loader is wired and the mode is not `Card`),
     /// and the optional syntax highlighter through the layout cache
     /// (`LayoutCache::layout_cached`, keyed also on `syntax_epoch`).
+    ///
+    /// Source snapshot: the buffer text is cached in an
+    /// `Arc<str>` keyed by buffer revision, so a refresh after a
+    /// mere cursor move reuses the snapshot instead of cloning the
+    /// whole buffer. Validity rests on the `TextBuffer` contract
+    /// (`tide-buffer-api`): "increments on every successful edit",
+    /// over a `Revision` of which `tide-types` says "Every
+    /// successful edit produces a new revision" and which
+    /// saturates rather than wrapping, so for the one buffer this
+    /// app owns, an unchanged revision means no successful edit
+    /// intervened and the text is unchanged. The trait does not
+    /// spell that last step out, so the cache additionally
+    /// requires `cached_source.len() == buffer.byte_len()` — a
+    /// same-revision length change (including the saturating
+    /// revision corner) still misses. Residual assumption: a
+    /// conforming `TextBuffer` whose edits all bump the revision;
+    /// a same-revision, same-length byte change by a
+    /// non-conforming implementation would be served stale.
+    ///
+    /// After layout, the hit-test source index is rebuilt from
+    /// the new model (one pass over its grapheme sources), so
+    /// `view`/`ensure_cursor_visible` binary-search the model
+    /// they actually query instead of scanning from line 0.
     pub(crate) fn refresh(&mut self) -> Result<(), AppError> {
-        let source = self.buffer.text();
+        let revision = self.buffer.revision();
+        let source: Arc<str> = if self.cached_source_revision == Some(revision)
+            && self.cached_source.len() == self.buffer.byte_len()
+        {
+            self.source_cache_hits = self.source_cache_hits.saturating_add(1);
+            self.cached_source.clone()
+        } else {
+            self.source_cache_misses = self.source_cache_misses.saturating_add(1);
+            let source: Arc<str> = Arc::from(self.buffer.text());
+            self.cached_source = source.clone();
+            self.cached_source_revision = Some(revision);
+            source
+        };
         self.cursor = snap_to_grapheme_boundary(&source, self.cursor);
         self.selection_anchor = self
             .selection_anchor
@@ -269,6 +320,11 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             self.syntax.as_deref(),
             self.syntax_epoch,
         );
+        // Rebuild the hit-test index from the model just assigned,
+        // keeping the (model, index) pair consistent: both are
+        // only ever replaced here, together.
+        let source_index = tide_hit_test::SourceIndex::build(&self.model);
+        self.source_index = Some(source_index);
         self.status = self.default_status();
         Ok(())
     }
@@ -449,13 +505,33 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         format!("{name}{modified}  Ln {line}, Col {col}")
     }
 
+    /// The cached source snapshot when it is still current for
+    /// the buffer (same revision and same byte length; see the
+    /// validity contract in `refresh`), else `None`. Read-through
+    /// only: using it does not count as a cache hit in
+    /// `source_cache_stats`, which counts `refresh` consultations.
+    fn cached_source_if_current(&self) -> Option<&str> {
+        if self.cached_source_revision == Some(self.buffer.revision())
+            && self.cached_source.len() == self.buffer.byte_len()
+        {
+            Some(&self.cached_source)
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn cursor_line_col(&self) -> (usize, usize) {
-        let text = self.buffer.text();
-        let upto = &text[..self.cursor.min(text.len())];
-        let line = upto.matches('\n').count() + 1;
-        let line_start = upto.rfind('\n').map_or(0, |i| i + 1);
-        let col = tide_text::grapheme_count(&upto[line_start..]) + 1;
-        (line, col)
+        let line_col = |text: &str| {
+            let upto = &text[..self.cursor.min(text.len())];
+            let line = upto.matches('\n').count() + 1;
+            let line_start = upto.rfind('\n').map_or(0, |i| i + 1);
+            let col = tide_text::grapheme_count(&upto[line_start..]) + 1;
+            (line, col)
+        };
+        if let Some(cached) = self.cached_source_if_current() {
+            return line_col(cached);
+        }
+        line_col(&self.buffer.text())
     }
 }
 
