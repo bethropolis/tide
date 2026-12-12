@@ -513,7 +513,11 @@ pub fn draw_frame_with_body(
             overlay: &view.overlay,
         },
     );
-    tide_render_ratatui::body_rect(area, !view.overlay.sidebar.is_empty())
+    tide_render_ratatui::body_rect_with_width(
+        area,
+        !view.overlay.sidebar.is_empty(),
+        view.overlay.explicit_sidebar_width,
+    )
 }
 
 /// Visible hyperlink runs for `view` within `body`, mapped to the
