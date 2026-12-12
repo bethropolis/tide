@@ -41,6 +41,60 @@ impl PaletteData {
     }
 }
 
+/// One heading entry in the document outline picker.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OutlineItem {
+    /// Heading text as displayed (inline markup stripped).
+    pub label: String,
+    /// Heading level, 1–6 (drives indentation).
+    pub level: u8,
+}
+
+/// Modal outline-picker state (Ctrl+O): heading entries and the
+/// selected index. Entries are pre-order document order.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OutlineData {
+    /// Heading entries.
+    pub items: Vec<OutlineItem>,
+    /// Selected index into `items`.
+    pub selected: usize,
+    /// First visible item index (kept so `selected` is in the window).
+    pub scroll_offset: usize,
+}
+
+impl OutlineData {
+    /// The `(start, end)` window of `items` to draw for `capacity`
+    /// visible rows. See [`visible_window`].
+    #[must_use]
+    pub fn visible_window(&self, capacity: usize) -> (usize, usize) {
+        visible_window(
+            self.items.len(),
+            self.selected,
+            self.scroll_offset,
+            capacity,
+        )
+    }
+
+    /// `selected` clamped into the item list (`0` when empty), for
+    /// highlighting the item the window actually shows.
+    #[must_use]
+    pub fn clamped_selected(&self) -> usize {
+        self.selected.min(self.items.len().saturating_sub(1))
+    }
+}
+
+/// Inline find-bar state drawn on the status row while searching
+/// (`/` or Ctrl+F): the query being typed and match progress.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FindBarData {
+    /// Query text typed so far.
+    pub query: String,
+    /// Number of matches for `query` in the buffer.
+    pub match_count: usize,
+    /// Index of the current match within `match_count`, if any.
+    pub current: Option<usize>,
+}
+
 /// One structured sidebar (explorer) row.
 ///
 /// `segments` are `(text, style_name)` runs in left-to-right order;
@@ -113,6 +167,10 @@ pub struct OverlayData {
     /// Explorer root label drawn in the header row (row 0) whenever
     /// the sidebar is shown.
     pub sidebar_header: String,
+    /// Outline picker, when open (modal, like the palette).
+    pub outline: Option<OutlineData>,
+    /// Find bar, when searching: replaces the status row text.
+    pub find: Option<FindBarData>,
 }
 
 /// Computes the visible `(start, end)` slice of a list of

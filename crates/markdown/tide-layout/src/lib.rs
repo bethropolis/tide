@@ -110,6 +110,15 @@ pub struct LayoutOptions {
     /// How block images are slotted (see [`LayoutImageMode`]).
     /// [`LayoutImageMode::Auto`] by default.
     pub image_mode: LayoutImageMode,
+    /// Source ranges of every find-bar match. Graphemes intersecting
+    /// one are restyled `"search_match"` (weakest: the selection is
+    /// applied afterwards and wins). Empty (the default) disables
+    /// match highlighting.
+    pub search_matches: Vec<SourceRange>,
+    /// Source range of the current find-bar match, restyled
+    /// `"search_current"` instead of `"search_match"` when it also
+    /// intersects a match range.
+    pub search_current: Option<SourceRange>,
 }
 
 impl LayoutOptions {
@@ -125,6 +134,8 @@ impl LayoutOptions {
             collapsed_details: std::collections::HashSet::new(),
             images: std::collections::HashMap::new(),
             image_mode: LayoutImageMode::Auto,
+            search_matches: Vec::new(),
+            search_current: None,
         }
     }
 }

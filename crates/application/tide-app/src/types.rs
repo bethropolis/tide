@@ -22,6 +22,37 @@ pub(crate) struct PaletteState {
     pub(crate) scroll_offset: usize,
 }
 
+/// Modal outline-picker state (Ctrl+O): document headings with their
+/// source ranges, plus the selected index and scroll window.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct OutlineState {
+    /// Heading entries in document order.
+    pub(crate) items: Vec<tide_render_model::OutlineItem>,
+    /// Source range of each entry (parallel to `items`).
+    pub(crate) sources: Vec<tide_types::SourceRange>,
+    /// Selected index into `items`.
+    pub(crate) selected: usize,
+    /// First visible item index.
+    pub(crate) scroll_offset: usize,
+}
+
+/// Inline find-bar state (`/` or Ctrl+F): the live query, its matches
+/// over the buffer source, and the pre-search cursor/selection to
+/// restore on Escape.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct FindState {
+    /// Query text typed so far.
+    pub(crate) query: String,
+    /// Match source ranges, in document order.
+    pub(crate) matches: Vec<tide_types::SourceRange>,
+    /// Index of the current match within `matches`.
+    pub(crate) current: Option<usize>,
+    /// Cursor before the find bar opened (restored on Escape).
+    pub(crate) saved_cursor: usize,
+    /// Selection anchor before the find bar opened (restored on Escape).
+    pub(crate) saved_anchor: Option<usize>,
+}
+
 /// Editing mode, orthogonal to [`PaneFocus`].
 ///
 /// A bound file starts in [`EditorMode::Normal`]; an unnamed buffer

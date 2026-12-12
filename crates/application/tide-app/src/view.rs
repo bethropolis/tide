@@ -185,6 +185,10 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             sidebar_focused: self.focus == PaneFocus::Explorer,
             sidebar_hovered: self.explorer_hover,
             sidebar_header,
+            // Phase 7 scaffold defaults; the outline/find slices fill
+            // the real values.
+            outline: None,
+            find: None,
         }
     }
 

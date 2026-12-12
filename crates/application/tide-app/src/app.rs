@@ -24,7 +24,9 @@ use tide_syntax_api::SyntaxHighlighter;
 use tide_types::{ByteOffset, Revision};
 use tide_workspace::Workspace;
 
-use crate::types::{AppError, EditorMode, ImageLoader, LinkOpener, PaletteState, PaneFocus};
+use crate::types::{
+    AppError, EditorMode, FindState, ImageLoader, LinkOpener, OutlineState, PaletteState, PaneFocus,
+};
 
 /// Maximum number of decoded block images retained in the app-level
 /// image cache (see `App::image_cache`); least-recently-used entries
@@ -190,6 +192,14 @@ pub struct App<B: TextBuffer, P: MarkdownParser> {
     pub(crate) image_cache: HashMap<PathBuf, ImageCacheEntry>,
     /// Monotonic tick stamped into `ImageCacheEntry::last_used`.
     pub(crate) image_cache_clock: u64,
+    /// Outline picker state while open (Ctrl+O, modal like the
+    /// palette).
+    pub(crate) outline: Option<OutlineState>,
+    /// Find-bar state while open (`/` in Normal or Ctrl+F anywhere in
+    /// the document).
+    pub(crate) find: Option<FindState>,
+    /// Last accepted find query, repeated by Normal-mode `n`/`N`.
+    pub(crate) last_find_query: Option<String>,
 }
 
 impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
@@ -260,6 +270,9 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             image_loader: None,
             image_cache: HashMap::new(),
             image_cache_clock: 0,
+            outline: None,
+            find: None,
+            last_find_query: None,
         };
         app.refresh()?;
         app.capture_current_view_state();
