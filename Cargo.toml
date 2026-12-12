@@ -42,6 +42,14 @@ members = [
 ]
 default-members = ["crates/application/tide-cli"]
 
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+# panic = "abort" deliberately absent: unwinding-based terminal
+# restoration (Drop + panic hook) stays available; see
+# docs/architecture/phase0-release-profile.md measurements.
+
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
