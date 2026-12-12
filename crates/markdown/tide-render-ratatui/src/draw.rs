@@ -3,10 +3,14 @@
 use ratatui::{
     Frame,
     layout::{Position, Rect},
+    style::Color,
     text::{Line as UiLine, Span as UiSpan},
     widgets::Paragraph,
 };
-use tide_render_model::{OverlayData, RenderModel, Span, sidebar_width, visible_window};
+use tide_render_model::{
+    DecodedPixels, ImageSlot, OverlayData, RenderModel, Span, sidebar_width, visible_window,
+};
+use tide_text::GraphemeIndex;
 use tide_theme::{Style, Theme, style_name};
 
 use crate::palette::draw_palette;
@@ -90,6 +94,11 @@ pub fn draw(frame: &mut Frame, model: &RenderModel, theme: &Theme, params: &Fram
     }
     frame.render_widget(Paragraph::new(ui_lines), body);
 
+    // Image slots overlay their (blank) placeholder lines after the
+    // body text and before the palette, so the palette still draws
+    // on top of a slot it covers.
+    draw_image_slots(frame, model, theme, params.scroll_line, body);
+
     if let Some(palette) = &overlay.palette {
         draw_palette(frame, area, body_height, theme, palette);
     }
@@ -123,6 +132,240 @@ pub fn draw(frame: &mut Frame, model: &RenderModel, theme: &Theme, params: &Fram
         if y < area.y.saturating_add(body_height) && x < area.x.saturating_add(area.width) {
             frame.set_cursor_position(Position { x, y });
         }
+    }
+}
+
+/// One visible hyperlink run, in terminal cells, ready to hand to a
+/// presenter (e.g. OSC 8 in `tide-terminal-crossterm`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkRun {
+    /// Terminal cell column of the first linked character
+    /// (absolute, i.e. includes any sidebar offset via the body rect).
+    pub x: u16,
+    /// Terminal cell row of the linked text.
+    pub y: u16,
+    /// Visible link text, truncated grapheme-safely to the body width.
+    pub text: String,
+    /// Link destination, exactly as carried by the span.
+    pub destination: String,
+}
+
+/// Collects the hyperlink runs visible in `body` (a ratatui rect in
+/// absolute terminal cells) for the frame whose first model line is
+/// `scroll_line`.
+///
+/// Columns accumulate by grapheme display width (`tide_text`), so a
+/// wide grapheme shifts following runs by its cell width. A span
+/// produces a run only when it has a destination and non-empty
+/// text; the run text is truncated grapheme-safely to the remaining
+/// body width, and spans starting at or past the body's right edge
+/// are skipped (as is a run whose truncation leaves no grapheme
+/// fitting the remaining cells).
+#[must_use]
+pub fn link_runs(model: &RenderModel, scroll_line: usize, body: Rect) -> Vec<LinkRun> {
+    let mut runs = Vec::new();
+    if body.width == 0 || body.height == 0 {
+        return runs;
+    }
+    let body_width = usize::from(body.width);
+    for (row, line) in model
+        .lines
+        .iter()
+        .skip(scroll_line)
+        .take(usize::from(body.height))
+        .enumerate()
+    {
+        let mut col = 0_usize;
+        for span in &line.spans {
+            let width = tide_text::display_width(&span.text);
+            if let Some(destination) = &span.destination
+                && !span.text.is_empty()
+                && col < body_width
+            {
+                let text = truncate_to_width(&span.text, body_width - col);
+                if !text.is_empty() {
+                    runs.push(LinkRun {
+                        x: body
+                            .x
+                            .saturating_add(u16::try_from(col).unwrap_or(u16::MAX)),
+                        y: body
+                            .y
+                            .saturating_add(u16::try_from(row).unwrap_or(u16::MAX)),
+                        text,
+                        destination: destination.clone(),
+                    });
+                }
+            }
+            col = col.saturating_add(width);
+        }
+    }
+    runs
+}
+
+/// `text` truncated to at most `max_width` terminal cells, cut only
+/// at grapheme boundaries (a grapheme wider than the remaining
+/// cells is dropped whole). Zero-width graphemes are kept.
+fn truncate_to_width(text: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(text.len().min(max_width.saturating_mul(4)));
+    let mut used = 0_usize;
+    for i in 0..tide_text::grapheme_count(text) {
+        let start = tide_text::grapheme_to_byte(text, GraphemeIndex(i)).get();
+        let end = tide_text::grapheme_to_byte(text, GraphemeIndex(i + 1)).get();
+        let Some(grapheme) = text.get(start..end) else {
+            break;
+        };
+        let width = tide_text::grapheme_display_width(grapheme);
+        if used.saturating_add(width) > max_width {
+            break;
+        }
+        used = used.saturating_add(width);
+        out.push_str(grapheme);
+    }
+    out
+}
+
+/// Overlays every visible image slot in `model.images` onto the
+/// already-rendered body. Slots scrolled above the viewport or
+/// starting at/below the body's bottom edge draw nothing; all
+/// drawing is clipped to `body`.
+fn draw_image_slots(
+    frame: &mut Frame,
+    model: &RenderModel,
+    theme: &Theme,
+    scroll_line: usize,
+    body: Rect,
+) {
+    if model.images.is_empty() || body.width == 0 || body.height == 0 {
+        return;
+    }
+    let body_right = body.x.saturating_add(body.width);
+    let body_bottom = body.y.saturating_add(body.height);
+    for slot in &model.images {
+        let Some(row) = slot.line_start.checked_sub(scroll_line) else {
+            continue;
+        };
+        if row >= usize::from(body.height) {
+            continue;
+        }
+        // row < body.height (a u16), so it always fits.
+        let Ok(row) = u16::try_from(row) else {
+            continue;
+        };
+        let x0 = body.x.saturating_add(slot.col_offset);
+        if x0 >= body_right {
+            continue;
+        }
+        let top_y = body.y.saturating_add(row);
+        match &slot.pixels {
+            Some(pixels) => {
+                draw_pixel_slot(frame, slot, pixels, x0, top_y, body_right, body_bottom)
+            }
+            None => draw_card_slot(frame, theme, slot, x0, top_y, body_right, body_bottom),
+        }
+    }
+}
+
+/// Draws one pixel slot as upper-half blocks: cell `(c, r)` shows
+/// pixel row `2r` as the foreground and `2r + 1` as the background.
+/// Alpha is ignored (there is no blending against the cell beneath);
+/// pixels beyond the source size read as opaque black via
+/// [`DecodedPixels::pixel`].
+fn draw_pixel_slot(
+    frame: &mut Frame,
+    slot: &ImageSlot,
+    pixels: &DecodedPixels,
+    x0: u16,
+    top_y: u16,
+    body_right: u16,
+    body_bottom: u16,
+) {
+    let buffer = frame.buffer_mut();
+    for r in 0..slot.rows {
+        let y = top_y.saturating_add(r);
+        if y >= body_bottom {
+            break;
+        }
+        for c in 0..slot.cols {
+            let x = x0.saturating_add(c);
+            if x >= body_right {
+                break;
+            }
+            let upper = pixels.pixel(u32::from(c), u32::from(r).saturating_mul(2));
+            let lower = pixels.pixel(
+                u32::from(c),
+                u32::from(r).saturating_mul(2).saturating_add(1),
+            );
+            let cell = &mut buffer[(x, y)];
+            // Reset first so no style/attribute from the placeholder
+            // body text (or an earlier slot) leaks into the block.
+            cell.reset();
+            cell.set_symbol("▀");
+            cell.set_fg(Color::Rgb(upper[0], upper[1], upper[2]));
+            cell.set_bg(Color::Rgb(lower[0], lower[1], lower[2]));
+        }
+    }
+}
+
+/// Draws one card slot (no pixels) as a bordered `cols`×`rows` box
+/// in the theme `image` style: top border, labelled middle row(s),
+/// bottom border. Degenerate slots (`cols < 2` or `rows < 1`) draw
+/// nothing; `rows == 1` is only the top border and `rows == 2` is
+/// top + bottom with no middle.
+fn draw_card_slot(
+    frame: &mut Frame,
+    theme: &Theme,
+    slot: &ImageSlot,
+    x0: u16,
+    top_y: u16,
+    body_right: u16,
+    body_bottom: u16,
+) {
+    if slot.cols < 2 || slot.rows < 1 {
+        return;
+    }
+    let visible_cols = usize::from(slot.cols).min(usize::from(body_right.saturating_sub(x0)));
+    let interior = usize::from(slot.cols - 2);
+    let truncated = truncate_to_width(&card_label(slot), interior);
+    let padding = interior.saturating_sub(tide_text::display_width(&truncated));
+    let label_line = format!("│{}{}│", truncated, " ".repeat(padding));
+    let style = to_ratatui(theme.style(style_name::IMAGE));
+
+    let buffer = frame.buffer_mut();
+    for r in 0..slot.rows {
+        let y = top_y.saturating_add(r);
+        if y >= body_bottom {
+            break;
+        }
+        let line = if r == 0 {
+            format!("┌{}┐", "─".repeat(interior))
+        } else if r == slot.rows - 1 {
+            format!("└{}┘", "─".repeat(interior))
+        } else if r == 1 {
+            label_line.clone()
+        } else {
+            format!("│{}│", " ".repeat(interior))
+        };
+        // Reset the clipped segment first so stale cells (incl. the
+        // hidden half of a wide grapheme underneath) cannot leak
+        // through padding or a line clipped at the body edge.
+        let end_x = x0.saturating_add(u16::try_from(visible_cols).unwrap_or(u16::MAX));
+        for cx in x0..end_x {
+            buffer[(cx, y)].reset();
+        }
+        buffer.set_stringn(x0, y, &line, visible_cols, style);
+    }
+}
+
+/// Card label: alt text alone, the destination alone, or
+/// `"{alt} — {destination}"` when both are present.
+fn card_label(slot: &ImageSlot) -> String {
+    match (slot.alt.is_empty(), slot.destination.is_empty()) {
+        (true, _) => slot.destination.clone(),
+        (_, true) => slot.alt.clone(),
+        (false, false) => format!("{} — {}", slot.alt, slot.destination),
     }
 }
 
@@ -174,7 +417,7 @@ fn sidebar_lines(
 mod tests {
     use super::*;
     use ratatui::{Terminal, backend::TestBackend};
-    use tide_render_model::{Line, PaletteData, SidebarRow, Span};
+    use tide_render_model::{DecodedPixels, ImageSlot, Line, PaletteData, SidebarRow, Span};
     use tide_theme::Theme;
     use tide_types::{ByteOffset, Revision, SourceRange};
 
@@ -220,6 +463,50 @@ mod tests {
                 .map(|i| SourceRange::point(ByteOffset(i)))
                 .collect(),
         )
+    }
+
+    fn link_span(text: &str, destination: &str) -> Span {
+        let mut s = span(text, style_name::LINK);
+        s.destination = Some(destination.to_owned());
+        s
+    }
+
+    fn image_slot(
+        cols: u16,
+        rows: u16,
+        pixels: Option<DecodedPixels>,
+        alt: &str,
+        destination: &str,
+    ) -> ImageSlot {
+        ImageSlot {
+            source: SourceRange::point(ByteOffset(0)),
+            destination: destination.to_owned(),
+            alt: alt.to_owned(),
+            line_start: 0,
+            col_offset: 0,
+            cols,
+            rows,
+            pixels,
+        }
+    }
+
+    fn model_with_slot(lines: Vec<Line>, slot: ImageSlot) -> RenderModel {
+        let mut m = model_with(lines, 40);
+        m.images.push(slot);
+        m
+    }
+
+    fn two_by_two_pixels() -> DecodedPixels {
+        DecodedPixels {
+            width: 2,
+            height: 2,
+            rgba: vec![
+                255, 0, 0, 255, //
+                0, 255, 0, 128, //
+                0, 0, 255, 255, //
+                10, 20, 30, 255,
+            ],
+        }
     }
 
     #[test]
@@ -536,6 +823,333 @@ mod tests {
         assert!(
             row0.contains("Hello") && !row0.contains("saved"),
             "{row0:?}"
+        );
+    }
+
+    #[test]
+    fn pixel_slot_draws_upper_half_blocks_exact() {
+        use ratatui::style::Color;
+
+        let model = model_with_slot(
+            vec![Line::new()],
+            image_slot(2, 1, Some(two_by_two_pixels()), "alt", "img.png"),
+        );
+        let overlay = OverlayData::default();
+        let buffer = draw_with(
+            TestBackend::new(20, 4),
+            &model,
+            &Theme::dark(),
+            &params(&overlay),
+        );
+        // Upper pixel row is the foreground, lower row the background;
+        // the second pixel's alpha (128) is ignored.
+        let cell = &buffer[(0, 0)];
+        assert_eq!(cell.symbol(), "▀");
+        assert_eq!(cell.fg, Color::Rgb(255, 0, 0));
+        assert_eq!(cell.bg, Color::Rgb(0, 0, 255));
+        assert!(cell.modifier.is_empty(), "cell style reset: {cell:?}");
+        let cell = &buffer[(1, 0)];
+        assert_eq!(cell.symbol(), "▀");
+        assert_eq!(cell.fg, Color::Rgb(0, 255, 0));
+        assert_eq!(cell.bg, Color::Rgb(10, 20, 30));
+    }
+
+    #[test]
+    fn pixel_slot_col_offset_shifts_x_by_two() {
+        let mut slot = image_slot(2, 1, Some(two_by_two_pixels()), "", "img.png");
+        slot.col_offset = 2;
+        let model = model_with_slot(vec![Line::new()], slot);
+        let overlay = OverlayData::default();
+        let buffer = draw_with(
+            TestBackend::new(20, 4),
+            &model,
+            &Theme::dark(),
+            &params(&overlay),
+        );
+        assert_ne!(buffer[(0, 0)].symbol(), "▀");
+        assert_ne!(buffer[(1, 0)].symbol(), "▀");
+        assert_eq!(buffer[(2, 0)].symbol(), "▀");
+        assert_eq!(buffer[(3, 0)].symbol(), "▀");
+    }
+
+    #[test]
+    fn card_slot_borders_and_alt_destination_label() {
+        use ratatui::style::Color;
+
+        let model = model_with_slot(
+            vec![Line::new(), Line::new(), Line::new()],
+            image_slot(10, 3, None, "cat", "cat.png"),
+        );
+        let overlay = OverlayData::default();
+        let buffer = draw_with(
+            TestBackend::new(20, 5),
+            &model,
+            &Theme::dark(),
+            &params(&overlay),
+        );
+        assert_eq!(row_text(&buffer, 0, 10), "┌────────┐");
+        // "{alt} — {destination}" truncated to the 8-cell interior.
+        assert_eq!(row_text(&buffer, 1, 10), "│cat — ca│");
+        assert_eq!(row_text(&buffer, 2, 10), "└────────┘");
+        let image_fg = Theme::dark()
+            .style(style_name::IMAGE)
+            .foreground
+            .expect("image fg");
+        assert_eq!(
+            buffer[(0, 0)].fg,
+            Color::Rgb(image_fg.0, image_fg.1, image_fg.2)
+        );
+        assert_eq!(
+            buffer[(1, 1)].fg,
+            Color::Rgb(image_fg.0, image_fg.1, image_fg.2)
+        );
+    }
+
+    #[test]
+    fn card_slot_edge_rows_label_fallbacks_and_padding() {
+        use ratatui::style::Color;
+
+        let overlay = OverlayData::default();
+        let image_fg = Theme::dark()
+            .style(style_name::IMAGE)
+            .foreground
+            .expect("image fg");
+        let image_fg = Color::Rgb(image_fg.0, image_fg.1, image_fg.2);
+
+        // rows == 1: only the top border.
+        let model = model_with_slot(vec![Line::new()], image_slot(6, 1, None, "x", "x.png"));
+        let buffer = draw_with(
+            TestBackend::new(20, 4),
+            &model,
+            &Theme::dark(),
+            &params(&overlay),
+        );
+        assert_eq!(row_text(&buffer, 0, 10), "┌────┐    ");
+        assert_eq!(row_text(&buffer, 1, 10).trim(), "");
+
+        // rows == 2: top + bottom, no middle/label row.
+        let model = model_with_slot(
+            vec![Line::new(), Line::new()],
+            image_slot(6, 2, None, "x", "x.png"),
+        );
+        let buffer = draw_with(
+            TestBackend::new(20, 4),
+            &model,
+            &Theme::dark(),
+            &params(&overlay),
+        );
+        assert_eq!(row_text(&buffer, 0, 10), "┌────┐    ");
+        assert_eq!(row_text(&buffer, 1, 10), "└────┘    ");
+
+        // Alt-only label padded with card-styled spaces; extra middle
+        // rows are interior spaces between the side borders.
+        let model = model_with_slot(
+            vec![Line::new(), Line::new(), Line::new(), Line::new()],
+            image_slot(8, 4, None, "hi", ""),
+        );
+        let buffer = draw_with(
+            TestBackend::new(20, 6),
+            &model,
+            &Theme::dark(),
+            &params(&overlay),
+        );
+        assert_eq!(row_text(&buffer, 1, 8), "│hi    │");
+        assert_eq!(row_text(&buffer, 2, 8), "│      │");
+        assert_eq!(buffer[(6, 1)].symbol(), " ");
+        assert_eq!(buffer[(6, 1)].fg, image_fg);
+        assert_eq!(buffer[(6, 2)].fg, image_fg);
+
+        // Destination-only label (empty alt).
+        let model = model_with_slot(
+            vec![Line::new(), Line::new(), Line::new()],
+            image_slot(10, 3, None, "", "pic.png"),
+        );
+        let buffer = draw_with(
+            TestBackend::new(20, 5),
+            &model,
+            &Theme::dark(),
+            &params(&overlay),
+        );
+        assert_eq!(row_text(&buffer, 1, 10), "│pic.png │");
+
+        // cols < 2 draws nothing at all.
+        let model = model_with_slot(
+            vec![Line::new(), Line::new(), Line::new()],
+            image_slot(1, 3, None, "hi", "x.png"),
+        );
+        let buffer = draw_with(
+            TestBackend::new(20, 5),
+            &model,
+            &Theme::dark(),
+            &params(&overlay),
+        );
+        for y in 0..3 {
+            assert_eq!(row_text(&buffer, y, 10).trim(), "", "row {y}");
+        }
+    }
+
+    #[test]
+    fn scrolled_out_and_below_fold_slots_clip_without_panic() {
+        use ratatui::style::Color;
+
+        let overlay = OverlayData::default();
+        // Scrolled past the slot: nothing is drawn.
+        let model = model_with_slot(
+            vec![Line::new(); 6],
+            image_slot(8, 2, None, "gone", "gone.png"),
+        );
+        let mut p = params(&overlay);
+        p.scroll_line = 3;
+        let buffer = draw_with(TestBackend::new(20, 4), &model, &Theme::dark(), &p);
+        for y in 0..3 {
+            assert_eq!(row_text(&buffer, y, 20).trim(), "", "row {y}");
+        }
+
+        // Slot starting on the last body row and extending far past
+        // both edges of the body: clipped, never panics, and never
+        // touches the status row.
+        let mut slot = image_slot(50, 10, None, "wide", "wide.png");
+        slot.line_start = 2;
+        let model = model_with_slot(vec![Line::new(); 3], slot);
+        let mut p = params(&overlay);
+        p.status = "saved";
+        let buffer = draw_with(TestBackend::new(20, 4), &model, &Theme::dark(), &p);
+        assert!(
+            row_text(&buffer, 2, 20).starts_with('┌'),
+            "top border clipped"
+        );
+        let status_row = row_text(&buffer, 3, 20);
+        assert!(status_row.contains("saved"), "{status_row:?}");
+        assert!(!status_row.contains('─'), "{status_row:?}");
+
+        // Pixel slot extending past the right and bottom edges:
+        // out-of-source pixels read as opaque black, no panic.
+        let mut slot = image_slot(100, 5, Some(two_by_two_pixels()), "", "img.png");
+        slot.line_start = 2;
+        let model = model_with_slot(vec![Line::new(); 3], slot);
+        let buffer = draw_with(
+            TestBackend::new(20, 4),
+            &model,
+            &Theme::dark(),
+            &params(&overlay),
+        );
+        let cell = &buffer[(19, 2)];
+        assert_eq!(cell.symbol(), "▀");
+        assert_eq!(cell.fg, Color::Rgb(0, 0, 0));
+        assert_eq!(cell.bg, Color::Rgb(0, 0, 0));
+    }
+
+    #[test]
+    fn link_runs_basic_coords_include_body_offset() {
+        let model = model_with(
+            vec![Line::with_spans(vec![
+                span("hi ", "text"),
+                link_span("site", "https://example.com"),
+                span("!", "text"),
+            ])],
+            40,
+        );
+        let body = Rect {
+            x: 10,
+            y: 2,
+            width: 20,
+            height: 5,
+        };
+        assert_eq!(
+            link_runs(&model, 0, body),
+            vec![LinkRun {
+                x: 13,
+                y: 2,
+                text: "site".to_owned(),
+                destination: "https://example.com".to_owned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn link_runs_truncate_at_right_edge_and_skip_past_it() {
+        let model = model_with(
+            vec![
+                // Starts at col 3 of a 5-wide body: only "de" fits.
+                Line::with_spans(vec![
+                    span("abc", "text"),
+                    link_span("defgh", "https://example.com"),
+                ]),
+                // Starts past the right edge (col 6 >= 5): skipped.
+                Line::with_spans(vec![
+                    span("abcdef", "text"),
+                    link_span("x", "https://example.com"),
+                ]),
+            ],
+            40,
+        );
+        let body = Rect {
+            x: 0,
+            y: 0,
+            width: 5,
+            height: 4,
+        };
+        assert_eq!(
+            link_runs(&model, 0, body),
+            vec![LinkRun {
+                x: 3,
+                y: 0,
+                text: "de".to_owned(),
+                destination: "https://example.com".to_owned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn link_runs_non_link_and_empty_spans_yield_none() {
+        let mut empty_link = span("", style_name::LINK);
+        empty_link.destination = Some("https://example.com".to_owned());
+        let model = model_with(
+            vec![Line::with_spans(vec![
+                span("plain ", "text"),
+                span("styled", style_name::LINK),
+                empty_link,
+            ])],
+            40,
+        );
+        let body = Rect {
+            x: 4,
+            y: 1,
+            width: 20,
+            height: 3,
+        };
+        assert_eq!(link_runs(&model, 0, body), Vec::<LinkRun>::new());
+    }
+
+    #[test]
+    fn link_runs_scrolled_y_and_wide_grapheme_columns() {
+        // A wide (2-cell) grapheme shifts the link by its display
+        // width, and scroll_line moves the visible window's y.
+        let model = model_with(
+            vec![
+                Line::with_spans(vec![link_span("first", "https://a.test")]),
+                Line::with_spans(vec![
+                    span("你", "text"),
+                    link_span("second", "https://b.test"),
+                ]),
+                Line::with_spans(vec![link_span("below", "https://c.test")]),
+            ],
+            40,
+        );
+        let body = Rect {
+            x: 5,
+            y: 3,
+            width: 20,
+            height: 1,
+        };
+        assert_eq!(
+            link_runs(&model, 1, body),
+            vec![LinkRun {
+                x: 7,
+                y: 3,
+                text: "second".to_owned(),
+                destination: "https://b.test".to_owned(),
+            }]
         );
     }
 }

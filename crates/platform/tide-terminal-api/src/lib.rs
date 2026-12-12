@@ -12,9 +12,11 @@ pub use events::{
 
 /// Whether a terminal capability is supported.
 ///
-/// Detection/probing is Phase 4 work; this slice lands the types only,
-/// so freshly built values are [`Support::Unknown`] until an adapter
-/// (or config override) fills them in.
+/// Adapters fill these in from conservative detection (environment
+/// hints and facts about what the adapter itself emits) plus config
+/// overrides; anything not positively determined stays
+/// [`Support::Unknown`]. [`Support::Unknown`] always means "fall back
+/// to the safe behaviour", never support.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Support {
     /// The capability is present.
@@ -28,25 +30,29 @@ pub enum Support {
 
 /// Which grapheme-width semantics the terminal uses.
 ///
-/// Reserved for now and refined in Phase 4 (see the grapheme-width
-/// acceptance battery): [`UnicodeWidthProfile::Unknown`] means no
-/// profile has been selected/detected yet.
+/// Reserved for the grapheme-width acceptance battery (Phase 6):
+/// [`UnicodeWidthProfile::Unknown`] means no profile has been
+/// selected/detected yet, and consumers keep the safe default
+/// measurement until one is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UnicodeWidthProfile {
     /// No width profile selected or detected yet.
     #[default]
     Unknown,
-    /// Standard width semantics (to be pinned by the Phase 4 battery).
+    /// Standard width semantics (to be pinned by the Phase 6 battery).
     Standard,
 }
 
 /// Backend-neutral record of what the terminal can do.
 ///
-/// Pure data with no provider types. Detection is adapter-owned and
-/// lands in Phase 4; until then every field is
-/// [`Support::Unknown`] / [`UnicodeWidthProfile::Unknown`] (the
-/// [`Default`] impl), which consumers must treat as "fall back to the
-/// safe behaviour", never as support.
+/// Pure data with no provider types. Detection is adapter-owned
+/// (see [`Terminal::capabilities`]); the [`Default`] impl is all
+/// [`Support::Unknown`] / [`UnicodeWidthProfile::Unknown`], which
+/// consumers must treat as "fall back to the safe behaviour", never
+/// as support. Adapters may only report [`Support::Yes`] for what
+/// they have positively determined (an environment hint they trust,
+/// a mode they themselves enable, a protocol answer, or a config
+/// override) — brand names of terminals never imply support.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TerminalCapabilities {
     /// 24-bit colour (`COLORTERM=truecolor` / direct colour escapes).
@@ -82,7 +88,8 @@ pub struct TerminalCapabilities {
 ///
 /// Requested via [`Terminal::set_cursor_shape`]; backends degrade to
 /// the terminal-default cursor when `cursor_style` support is absent
-/// (capability gating is Phase 4).
+/// (gate on [`TerminalCapabilities::cursor_style`] from
+/// [`Terminal::capabilities`]; [`Support::Unknown`] is not support).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TerminalCursorShape {
     /// Solid block.
@@ -125,13 +132,30 @@ pub trait Terminal: Send {
     /// queried before `start`.
     fn size(&self) -> Result<(u16, u16), TerminalError>;
 
+    /// This terminal's capabilities, as positively determined by
+    /// this backend (detection plus any config overrides applied by
+    /// the composition root).
+    ///
+    /// The default implementation returns
+    /// [`TerminalCapabilities::default()`] — every field
+    /// [`Support::Unknown`] — so existing backends/fakes keep
+    /// compiling unchanged. [`Support::Unknown`] means "fall back to
+    /// the safe behaviour", never support: consumers must only use
+    /// a feature when its field is [`Support::Yes`]. Backends
+    /// override this to report what they detected (conservatively)
+    /// or what they themselves emit.
+    fn capabilities(&self) -> TerminalCapabilities {
+        TerminalCapabilities::default()
+    }
+
     /// Requests a cursor shape.
     ///
     /// The default implementation is a no-op returning `Ok(())`, so
     /// existing backends/fakes keep compiling unchanged; backends
     /// with programmable cursors override it (capability gating via
-    /// [`TerminalCapabilities::cursor_style`] is Phase 4 — shapes
-    /// degrade to the default cursor when unsupported). `Hidden`
+    /// [`TerminalCapabilities::cursor_style`]: shapes degrade to the
+    /// default cursor when unsupported, i.e. whenever the field is
+    /// not [`Support::Yes`]). `Hidden`
     /// asks the backend not to draw a cursor. Like drawing, this
     /// writes to the terminal, so backends may require `start`ed
     /// and return [`TerminalError::NotStarted`] otherwise.
@@ -259,5 +283,49 @@ mod tests {
         // override it keep compiling and succeed.
         assert_eq!(stub.set_cursor_shape(TerminalCursorShape::Bar), Ok(()));
         assert_eq!(stub.set_cursor_shape(TerminalCursorShape::Hidden), Ok(()));
+        // capabilities() has a default: impls that do not override it
+        // report the all-Unknown default (safe fallback, never Yes).
+        assert_eq!(stub.capabilities(), TerminalCapabilities::default());
+        assert_eq!(stub.capabilities().osc8_hyperlinks, Support::Unknown);
+        assert_eq!(stub.capabilities().true_color, Support::Unknown);
+    }
+
+    #[test]
+    fn capabilities_override_is_returned_verbatim() {
+        struct Rich;
+        impl Terminal for Rich {
+            fn start(&mut self) -> Result<(), TerminalError> {
+                Ok(())
+            }
+            fn stop(&mut self) -> Result<(), TerminalError> {
+                Ok(())
+            }
+            fn size(&self) -> Result<(u16, u16), TerminalError> {
+                Ok((80, 24))
+            }
+            fn capabilities(&self) -> TerminalCapabilities {
+                TerminalCapabilities {
+                    true_color: Support::Yes,
+                    osc8_hyperlinks: Support::No,
+                    focus_events: Support::No,
+                    ..TerminalCapabilities::default()
+                }
+            }
+            fn next_event(&mut self) -> Result<TerminalEvent, TerminalError> {
+                Err(TerminalError::NotStarted)
+            }
+            fn next_event_timeout(
+                &mut self,
+                _timeout: Duration,
+            ) -> Result<Option<TerminalEvent>, TerminalError> {
+                Ok(None)
+            }
+        }
+        let caps = Rich.capabilities();
+        assert_eq!(caps.true_color, Support::Yes);
+        assert_eq!(caps.osc8_hyperlinks, Support::No);
+        assert_eq!(caps.focus_events, Support::No);
+        // Untouched fields stay Unknown (safe fallback).
+        assert_eq!(caps.kitty_graphics, Support::Unknown);
     }
 }
