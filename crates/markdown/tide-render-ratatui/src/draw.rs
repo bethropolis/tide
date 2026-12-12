@@ -8,7 +8,7 @@ use ratatui::{
     widgets::Paragraph,
 };
 use tide_render_model::{
-    DecodedPixels, ImageSlot, OverlayData, RenderModel, Span, sidebar_width, visible_window,
+    DecodedPixels, ImageSlot, OverlayData, RenderModel, Span, sidebar_width_sized,
 };
 use tide_text::GraphemeIndex;
 use tide_theme::{Style, Theme, style_name};
@@ -38,10 +38,21 @@ pub struct FrameParams<'a> {
 /// exactly the geometry the renderer drew with.
 #[must_use]
 pub fn body_rect(area: Rect, sidebar_visible: bool) -> Rect {
+    body_rect_with_width(area, sidebar_visible, None)
+}
+
+/// Like [`body_rect`], but with an explicit (divider-dragged)
+/// sidebar width: `explicit` is clamped by
+/// `tide_render_model::sidebar_width_sized` to
+/// `SIDEBAR_MIN_WIDTH..=terminal_width / 2` (shrinking on narrow
+/// terminals, `0` when hidden or on a 1-cell terminal); `None`
+/// selects the automatic width.
+#[must_use]
+pub fn body_rect_with_width(area: Rect, sidebar_visible: bool, explicit: Option<usize>) -> Rect {
     // Last row is the status line — except on a 1-row frame, where
     // the body takes the only row and the status is skipped.
     let body_height = area.height.saturating_sub(1).max(1);
-    let sidebar_w = sidebar_width(usize::from(area.width), sidebar_visible);
+    let sidebar_w = sidebar_width_sized(usize::from(area.width), sidebar_visible, explicit);
     let sidebar_w = u16::try_from(sidebar_w).unwrap_or(0);
     Rect {
         x: area.x.saturating_add(sidebar_w),
@@ -62,7 +73,11 @@ pub fn draw(frame: &mut Frame, model: &RenderModel, theme: &Theme, params: &Fram
     let body_height = area.height.saturating_sub(1).max(1);
     let overlay = params.overlay;
 
-    let body = body_rect(area, !overlay.sidebar.is_empty());
+    let body = body_rect_with_width(
+        area,
+        !overlay.sidebar.is_empty(),
+        overlay.explicit_sidebar_width,
+    );
     let sidebar_w = body.x.saturating_sub(area.x);
 
     if sidebar_w > 0 {
@@ -71,15 +86,26 @@ pub fn draw(frame: &mut Frame, model: &RenderModel, theme: &Theme, params: &Fram
             height: body_height,
             ..area
         };
-        // Window so the selected row is always drawn (formerly only
-        // the first `body_height` rows were drawn, hiding a deep
-        // selection below the fold).
+        // Row 0 of the sidebar area is always the header row (blank
+        // when `sidebar_header` is empty); entries occupy the
+        // remaining `body_height - 1` rows. The window is driven
+        // solely by the app-owned `sidebar_scroll` — the renderer
+        // does NOT snap to the selection (keyboard navigation in the
+        // app adjusts the scroll; the wheel may scroll the selection
+        // out of view). `body_height >= 1` by construction, so the
+        // capacity may be 0 on a 1-row frame (header only).
         let selected = overlay
             .sidebar_selected
             .min(overlay.sidebar.len().saturating_sub(1));
-        let (start, end) =
-            visible_window(overlay.sidebar.len(), selected, 0, usize::from(body_height));
-        let lines = sidebar_lines(overlay, start, end, theme, selected);
+        let capacity = usize::from(body_height).saturating_sub(1);
+        let len = overlay.sidebar.len();
+        let start = overlay.sidebar_scroll.min(len.saturating_sub(capacity));
+        let end = start.saturating_add(capacity).min(len);
+        let mut lines = vec![UiLine::from(UiSpan::styled(
+            overlay.sidebar_header.clone(),
+            to_ratatui(theme.style(style_name::EXPLORER_HEADER)),
+        ))];
+        lines.extend(sidebar_lines(overlay, start, end, theme, selected));
         frame.render_widget(Paragraph::new(lines), sidebar_area);
     }
 
@@ -105,6 +131,24 @@ pub fn draw(frame: &mut Frame, model: &RenderModel, theme: &Theme, params: &Fram
         ui_lines.push(UiLine::from(spans));
     }
     frame.render_widget(Paragraph::new(ui_lines), body);
+
+    // Divider in the sidebar's last column (`body.x - 1`), drawn
+    // after both Paragraphs (the sidebar paragraph may have written
+    // that column; the body starts at `body.x`, so there is no
+    // overlap with body content) and before image slots (which
+    // start at `>= body.x`). The last sidebar column is therefore
+    // reserved for the divider. The palette modal, drawn later,
+    // still covers the centre.
+    if sidebar_w > 0 {
+        draw_sidebar_divider(
+            frame,
+            theme,
+            area,
+            body,
+            body_height,
+            overlay.sidebar_focused,
+        );
+    }
 
     // Image slots overlay their (blank) placeholder lines after the
     // body text and before the palette, so the palette still draws
@@ -398,6 +442,45 @@ fn span_style(theme: &Theme, span: &Span) -> Style {
     })
 }
 
+/// Draws the vertical divider in the sidebar's last column
+/// (`body.x - 1`) for every body row: `│` in `explorer_divider`
+/// normally, `┃` in `explorer_divider_focused` while the explorer
+/// pane is focused. Rows are clipped to the frame area (the body
+/// height is within it by construction; the guard keeps indexing
+/// into the frame buffer safe regardless).
+fn draw_sidebar_divider(
+    frame: &mut Frame,
+    theme: &Theme,
+    area: Rect,
+    body: Rect,
+    body_height: u16,
+    focused: bool,
+) {
+    let divider_x = body.x.saturating_sub(1);
+    if divider_x < area.x || divider_x >= area.x.saturating_add(area.width) {
+        return;
+    }
+    let symbol = if focused { "┃" } else { "│" };
+    let style = to_ratatui(theme.style(if focused {
+        style_name::EXPLORER_DIVIDER_FOCUSED
+    } else {
+        style_name::EXPLORER_DIVIDER
+    }));
+    let end_y = area
+        .y
+        .saturating_add(body_height)
+        .min(area.y.saturating_add(area.height));
+    let buffer = frame.buffer_mut();
+    for y in area.y..end_y {
+        let cell = &mut buffer[(divider_x, y)];
+        // Reset first so no style/attribute from the sidebar text
+        // beneath leaks into the divider cell.
+        cell.reset();
+        cell.set_symbol(symbol);
+        cell.set_style(style);
+    }
+}
+
 fn sidebar_lines(
     overlay: &OverlayData,
     start: usize,
@@ -409,6 +492,7 @@ fn sidebar_lines(
         .filter_map(|i| overlay.sidebar.get(i).map(|row| (i, row)))
         .map(|(i, row)| {
             let selection = theme.style(style_name::SELECTION);
+            let hover = theme.style(style_name::EXPLORER_HOVER);
             let spans: Vec<UiSpan<'static>> = row
                 .segments
                 .iter()
@@ -416,6 +500,13 @@ fn sidebar_lines(
                     let mut style = theme.style(style_name);
                     if i == selected {
                         style = style.overlay(selection);
+                    } else if overlay.sidebar_hovered == Some(i) {
+                        // Hover overlays only non-selected rows; the
+                        // `i != selected` half of the spec condition
+                        // is the `else if` (selected is checked first
+                        // above, with `selected` already clamped by
+                        // the caller).
+                        style = style.overlay(hover);
                     }
                     UiSpan::styled(text.clone(), to_ratatui(style))
                 })
@@ -649,7 +740,13 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_shifts_body_windows_to_selection_and_highlights_it() {
+    fn sidebar_shifts_body_uses_independent_scroll_and_highlights_it() {
+        // FLIPPED from `sidebar_shifts_body_windows_to_selection_…`:
+        // row 0 of the sidebar is now always the header row (blank
+        // here), so `a.md` moves row 0 → row 1 and selected `b.md`
+        // row 1 → row 2; and the renderer no longer windows to the
+        // selection — the app-owned `sidebar_scroll` alone decides
+        // the window (see the deep-selection assertions below).
         let model = model_with(vec![Line::with_spans(vec![span("BODY", "text")])], 60);
         let overlay = OverlayData {
             sidebar: vec![SidebarRow::plain("a.md"), SidebarRow::plain("b.md")],
@@ -664,21 +761,27 @@ mod tests {
             &params(&overlay),
         );
         let row0 = row_text(&buffer, 0, 60);
-        assert!(row0.contains("a.md") && row0.contains("BODY"), "{row0:?}");
-        assert!(row0.find("BODY").expect("body") >= 10, "{row0:?}");
-        // Selected sidebar row carries the selection background.
+        // BODY still starts at row 0, shifted right by the sidebar
+        // (60/3 = 20 cells); the blank header row holds no entry.
+        assert!(row0.contains("BODY"), "{row0:?}");
+        assert!(row0.find("BODY").expect("body") >= 20, "{row0:?}");
+        assert!(!row0.contains("a.md"), "header row reserved: {row0:?}");
+        assert!(row_text(&buffer, 1, 60).contains("a.md"));
+        assert!(row_text(&buffer, 2, 60).contains("b.md"));
+        // Selected sidebar row (b.md, now display row 2) carries the
+        // selection background.
         let sel_bg = Theme::dark()
             .style(style_name::SELECTION)
             .background
             .expect("bg");
-        assert_eq!(
-            buffer[(0, 1)].bg,
-            ratatui::style::Color::Rgb(sel_bg.0, sel_bg.1, sel_bg.2)
-        );
-        assert_ne!(buffer[(0, 0)].bg, buffer[(0, 1)].bg);
+        let sel_color = ratatui::style::Color::Rgb(sel_bg.0, sel_bg.1, sel_bg.2);
+        assert_eq!(buffer[(0, 2)].bg, sel_color);
+        assert_ne!(buffer[(0, 1)].bg, buffer[(0, 2)].bg);
 
-        // Deep selection: 20 rows, height 4 (body 3) — selected row
-        // must be in the drawn window (windowed, not first-rows-only).
+        // Deep selection: 20 rows, height 4 (body 3, entry capacity
+        // 2). FLIPPED: with `sidebar_scroll = 0` the selected row-15
+        // is NOT drawn (the renderer no longer snaps the window to
+        // the selection; the app owns scroll adjustments).
         let deep = OverlayData {
             sidebar: (0..20)
                 .map(|i| SidebarRow::plain(format!("row-{i:02}.md")))
@@ -698,9 +801,259 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
-            all.contains("row-15.md"),
-            "selected sidebar row missing:\n{all}"
+            !all.contains("row-15.md"),
+            "scroll=0 must not snap to selection:\n{all}"
         );
+        assert!(all.contains("row-00.md"), "first rows drawn:\n{all}");
+
+        // With `sidebar_scroll = 14` the window is rows 14..16
+        // (below the header), so the deep selected row is drawn.
+        let deep_scrolled = OverlayData {
+            sidebar_scroll: 14,
+            ..deep.clone()
+        };
+        let buffer = draw_with(
+            TestBackend::new(40, 4),
+            &model,
+            &Theme::dark(),
+            &params(&deep_scrolled),
+        );
+        let all: String = (0..4u16)
+            .map(|y| row_text(&buffer, y, 40))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            all.contains("row-15.md") && all.contains("row-14.md"),
+            "scrolled window rows 14-15 missing:\n{all}"
+        );
+        assert!(!all.contains("row-00.md"), "row-00 scrolled out:\n{all}");
+    }
+
+    #[test]
+    fn sidebar_header_row_renders_text_in_explorer_header_style() {
+        let model = model_with(vec![Line::with_spans(vec![span("BODY", "text")])], 60);
+        let overlay = OverlayData {
+            sidebar: vec![SidebarRow::plain("a.md")],
+            sidebar_selected: 0,
+            sidebar_header: "Files".to_owned(),
+            palette: None,
+            ..Default::default()
+        };
+        let buffer = draw_with(
+            TestBackend::new(60, 4),
+            &model,
+            &Theme::dark(),
+            &params(&overlay),
+        );
+        assert!(row_text(&buffer, 0, 60).contains("Files"));
+        assert!(row_text(&buffer, 1, 60).contains("a.md"));
+        let header_fg = Theme::dark()
+            .style(style_name::EXPLORER_HEADER)
+            .foreground
+            .expect("header fg");
+        assert_eq!(
+            buffer[(0, 0)].fg,
+            ratatui::style::Color::Rgb(header_fg.0, header_fg.1, header_fg.2)
+        );
+    }
+
+    #[test]
+    fn sidebar_divider_unfocused_and_focused_at_last_sidebar_column() {
+        let model = model_with(vec![Line::with_spans(vec![span("BODY", "text")])], 60);
+        let base = OverlayData {
+            sidebar: vec![SidebarRow::plain("a.md"), SidebarRow::plain("b.md")],
+            sidebar_selected: 0,
+            palette: None,
+            ..Default::default()
+        };
+        // Auto width at 60 cells is 20, so the divider column is 19
+        // and body rows are 0..3 (height 4 minus the status row).
+        let unfocused = draw_with(
+            TestBackend::new(60, 4),
+            &model,
+            &Theme::dark(),
+            &params(&base),
+        );
+        let divider_fg = Theme::dark()
+            .style(style_name::EXPLORER_DIVIDER)
+            .foreground
+            .expect("divider fg");
+        let divider_color = ratatui::style::Color::Rgb(divider_fg.0, divider_fg.1, divider_fg.2);
+        for y in 0..3_u16 {
+            assert_eq!(unfocused[(19, y)].symbol(), "│", "row {y}");
+            assert_eq!(unfocused[(19, y)].fg, divider_color, "row {y}");
+        }
+        // The status row below the body carries no divider.
+        assert_ne!(unfocused[(19, 3)].symbol(), "│");
+
+        let focused_overlay = OverlayData {
+            sidebar_focused: true,
+            ..base.clone()
+        };
+        let focused = draw_with(
+            TestBackend::new(60, 4),
+            &model,
+            &Theme::dark(),
+            &params(&focused_overlay),
+        );
+        let focused_fg = Theme::dark()
+            .style(style_name::EXPLORER_DIVIDER_FOCUSED)
+            .foreground
+            .expect("focused divider fg");
+        let focused_color = ratatui::style::Color::Rgb(focused_fg.0, focused_fg.1, focused_fg.2);
+        for y in 0..3_u16 {
+            assert_eq!(focused[(19, y)].symbol(), "┃", "row {y}");
+            assert_eq!(focused[(19, y)].fg, focused_color, "row {y}");
+        }
+        assert_ne!(focused[(19, 3)].symbol(), "┃");
+    }
+
+    #[test]
+    fn sidebar_hover_styles_hovered_non_selected_row_only() {
+        let model = model_with(vec![Line::with_spans(vec![span("BODY", "text")])], 60);
+        let make = |hovered: Option<usize>| OverlayData {
+            sidebar: vec![
+                SidebarRow::plain("a.md"),
+                SidebarRow::plain("b.md"),
+                SidebarRow::plain("c.md"),
+            ],
+            sidebar_selected: 1,
+            sidebar_hovered: hovered,
+            palette: None,
+            ..Default::default()
+        };
+        let theme = Theme::dark();
+        let hover_bg = theme
+            .style(style_name::EXPLORER_HOVER)
+            .background
+            .expect("hover bg");
+        let hover_color = ratatui::style::Color::Rgb(hover_bg.0, hover_bg.1, hover_bg.2);
+        let sel_bg = theme
+            .style(style_name::SELECTION)
+            .background
+            .expect("selection bg");
+        let sel_color = ratatui::style::Color::Rgb(sel_bg.0, sel_bg.1, sel_bg.2);
+
+        // Hovered a.md (row 1, non-selected): hover bg. Selected
+        // b.md (row 2): selection bg. Plain c.md (row 3): neither.
+        let overlay = make(Some(0));
+        let buffer = draw_with(TestBackend::new(60, 6), &model, &theme, &params(&overlay));
+        assert_eq!(buffer[(0, 1)].bg, hover_color);
+        assert_eq!(buffer[(0, 2)].bg, sel_color);
+        assert_ne!(buffer[(0, 3)].bg, hover_color);
+
+        // Hovering the selected row does not replace selection.
+        let overlay = make(Some(1));
+        let buffer = draw_with(TestBackend::new(60, 6), &model, &theme, &params(&overlay));
+        assert_eq!(buffer[(0, 2)].bg, sel_color);
+        assert_ne!(buffer[(0, 2)].bg, hover_color);
+    }
+
+    #[test]
+    fn sidebar_explicit_width_shifts_body_and_clamps_to_half() {
+        let area = Rect {
+            x: 0,
+            y: 0,
+            width: 60,
+            height: 4,
+        };
+        assert_eq!(body_rect_with_width(area, true, Some(20)).x, 20);
+        assert_eq!(body_rect_with_width(area, true, Some(20)).width, 40);
+        // 999 clamps to terminal_width / 2 via `sidebar_width_sized`.
+        assert_eq!(body_rect_with_width(area, true, Some(999)).x, 30);
+        assert_eq!(
+            body_rect_with_width(area, true, None),
+            body_rect(area, true)
+        );
+        assert_eq!(body_rect_with_width(area, false, Some(20)).x, 0);
+
+        let model = model_with(vec![Line::with_spans(vec![span("BODY", "text")])], 60);
+        let make = |width: usize| OverlayData {
+            sidebar: vec![SidebarRow::plain("a.md")],
+            sidebar_selected: 0,
+            explicit_sidebar_width: Some(width),
+            palette: None,
+            ..Default::default()
+        };
+        let buffer = draw_with(
+            TestBackend::new(60, 4),
+            &model,
+            &Theme::dark(),
+            &params(&make(20)),
+        );
+        let row0 = row_text(&buffer, 0, 60);
+        assert!(
+            row0.find("BODY").expect("body") >= 20,
+            "explicit 20: {row0:?}"
+        );
+        assert_eq!(buffer[(19, 0)].symbol(), "│");
+
+        let buffer = draw_with(
+            TestBackend::new(60, 4),
+            &model,
+            &Theme::dark(),
+            &params(&make(999)),
+        );
+        let row0 = row_text(&buffer, 0, 60);
+        assert!(
+            row0.find("BODY").expect("body") >= 30,
+            "explicit 999 clamped to half: {row0:?}"
+        );
+        assert_eq!(buffer[(29, 0)].symbol(), "│");
+    }
+
+    #[test]
+    fn sidebar_scroll_beyond_end_clamps_to_last_window() {
+        let model = model_with(vec![Line::with_spans(vec![span("BODY", "text")])], 40);
+        let overlay = OverlayData {
+            sidebar: (0..20)
+                .map(|i| SidebarRow::plain(format!("row-{i:02}.md")))
+                .collect(),
+            sidebar_selected: 0,
+            sidebar_scroll: 999,
+            palette: None,
+            ..Default::default()
+        };
+        let buffer = draw_with(
+            TestBackend::new(40, 4),
+            &model,
+            &Theme::dark(),
+            &params(&overlay),
+        );
+        let all: String = (0..4u16)
+            .map(|y| row_text(&buffer, y, 40))
+            .collect::<Vec<_>>()
+            .join("\n");
+        // Capacity 2: scroll clamps to start = 20 - 2 = 18.
+        assert!(
+            all.contains("row-19.md") && all.contains("row-18.md"),
+            "{all}"
+        );
+        assert!(!all.contains("row-00.md"), "{all}");
+        assert!(!all.contains("row-17.md"), "{all}");
+    }
+
+    #[test]
+    fn single_row_frame_sidebar_draws_header_only() {
+        let model = model_with(vec![Line::with_spans(vec![span("BODY", "text")])], 60);
+        let overlay = OverlayData {
+            sidebar: vec![SidebarRow::plain("a.md")],
+            sidebar_selected: 0,
+            sidebar_header: "EXPLORER".to_owned(),
+            palette: None,
+            ..Default::default()
+        };
+        let buffer = draw_with(
+            TestBackend::new(60, 1),
+            &model,
+            &Theme::dark(),
+            &params(&overlay),
+        );
+        let row0 = row_text(&buffer, 0, 60);
+        assert!(row0.contains("EXPLORER"), "{row0:?}");
+        assert!(row0.contains("BODY"), "{row0:?}");
+        assert!(!row0.contains("a.md"), "no entry room on 1 row: {row0:?}");
+        assert_eq!(buffer[(19, 0)].symbol(), "│");
     }
 
     #[test]

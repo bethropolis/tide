@@ -28,4 +28,4 @@ mod draw;
 mod palette;
 mod style;
 
-pub use draw::{FrameParams, LinkRun, body_rect, draw, link_runs};
+pub use draw::{FrameParams, LinkRun, body_rect, body_rect_with_width, draw, link_runs};
