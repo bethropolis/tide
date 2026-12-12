@@ -25,7 +25,8 @@ use tide_types::{ByteOffset, Revision};
 use tide_workspace::Workspace;
 
 use crate::types::{
-    AppError, EditorMode, FindState, ImageLoader, LinkOpener, OutlineState, PaletteState, PaneFocus,
+    AppError, EditorMode, FileKind, FindState, ImageLoader, LinkOpener, OutlineState, PaletteState,
+    PaneFocus,
 };
 
 /// Maximum number of decoded block images retained in the app-level
@@ -57,6 +58,14 @@ pub struct App<B: TextBuffer, P: MarkdownParser> {
     pub(crate) parser: CachingParser<P>,
     pub(crate) history: History,
     pub(crate) path: Option<PathBuf>,
+    /// How the bound path is rendered (Markdown or plain code), derived
+    /// from its extension by [`FileKind::from_path`] in `new` and
+    /// re-derived by `open_file`.
+    pub(crate) file_kind: FileKind,
+    /// Whether edits are refused because the bound file is a code file
+    /// (`file_kind == FileKind::Code`). Always false for Markdown and
+    /// unnamed buffers; `open_file` re-derives it with the path.
+    pub(crate) read_only: bool,
     pub(crate) cursor: usize,
     /// Byte offset where the current selection started, if any. The
     /// selection is the range between this anchor and `cursor`.
@@ -163,8 +172,9 @@ pub struct App<B: TextBuffer, P: MarkdownParser> {
     /// button held. Dragging the divider does not take keyboard
     /// focus for the explorer pane.
     pub(crate) divider_dragging: bool,
-    /// Explorer expand/collapse state (default: everything expanded,
-    /// set by `with_explorer`).
+    /// Explorer expand/collapse state (default: every directory
+    /// collapsed, so only the startup root's direct children show;
+    /// `with_explorer` resets it to empty).
     pub(crate) explorer_expansion: ExpansionState,
     /// Whether the left mouse button is currently held down over the
     /// document body (a drag extends the selection from its anchor).
@@ -224,11 +234,15 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         } else {
             EditorMode::Insert
         };
+        let file_kind = FileKind::from_path(path.as_deref());
+        let read_only = file_kind == FileKind::Code;
         let mut app = Self {
             buffer,
             parser: CachingParser::new(parser),
             history: History::new(),
             path,
+            file_kind,
+            read_only,
             cursor: 0,
             selection_anchor: None,
             clipboard: None,
@@ -372,6 +386,22 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     #[must_use]
     pub fn focus(&self) -> PaneFocus {
         self.focus
+    }
+
+    /// Whether the bound file is read-only because it opened as plain
+    /// code (see `FileKind`). Editing keys are refused while this is
+    /// true; navigation, find, outline, palette, explorer, details
+    /// folding and link activation stay available.
+    #[must_use]
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// Whether the bound path renders as Markdown (the unnamed buffer
+    /// counts as Markdown too).
+    #[must_use]
+    pub fn is_markdown(&self) -> bool {
+        self.file_kind == FileKind::Markdown
     }
 
     /// Gives keyboard focus to the explorer pane. No-op when the

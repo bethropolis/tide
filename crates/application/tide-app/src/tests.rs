@@ -6,6 +6,7 @@ use tide_session::{DocumentViewState, Session};
 use tide_terminal_api::{TerminalCursorShape, TerminalEvent};
 use tide_workspace::Workspace;
 
+use crate::types::FileKind;
 use crate::{Action, App, EditorMode, PaneFocus};
 use tide_buffer_crop::CropBuffer;
 use tide_markdown_pulldown::PulldownParser;
@@ -480,8 +481,14 @@ fn selection_is_styled_in_view_model_spans() {
         .iter()
         .map(|span| span.style.as_str())
         .collect();
-    assert_eq!(line_texts, ["h", "el", "lo"], "model: {:?}", view.model);
-    assert_eq!(styles[1], "selection");
+    // Markdown content is padded by one cell, so the pad span leads.
+    assert_eq!(
+        line_texts,
+        [" ", "h", "el", "lo"],
+        "model: {:?}",
+        view.model
+    );
+    assert_eq!(styles[2], "selection");
 }
 
 #[test]
@@ -491,12 +498,13 @@ fn config_tab_width_reaches_layout() {
     let mut app = make_app("a\tb").with_config(config);
     // Cursor starts inside the paragraph, so its source (with the
     // tab expanded to the configured width) is revealed.
+    // Markdown content is padded by one leading cell.
     let text = app.view().model.lines[0].text();
-    assert_eq!(text, "a        b", "8-cell tab expansion: {text:?}");
+    assert_eq!(text, " a        b", "8-cell tab expansion: {text:?}");
     assert_eq!(app.config().editor.tab_width, 8);
     // Sanity: the default (4) expands narrower.
     let default_app = make_app("a\tb");
-    assert_eq!(default_app.view().model.lines[0].text(), "a    b");
+    assert_eq!(default_app.view().model.lines[0].text(), " a    b");
     let _ = &mut app;
 }
 
@@ -1369,6 +1377,7 @@ fn explorer_sidebar_indents_and_marks_directories() {
     );
     let mut app = make_app("").with_explorer(tree);
     app.handle_event(ctrl_key('e')).expect("open");
+    // Collapsed default: only the root's direct children are visible.
     assert_eq!(
         app.view()
             .overlay
@@ -1378,6 +1387,21 @@ fn explorer_sidebar_indents_and_marks_directories() {
             .collect::<Vec<_>>(),
         // FLIP (Phase 5 rich rows): dirs gain a ▾/▸ chevron segment,
         // files gain the aligned 2-cell guide spacer.
+        vec![
+            "▸ \u{F07B} src/".to_string(),
+            format!("  {} a.txt", txt_file_icon())
+        ]
+    );
+    // Expanding the directory reveals its children, indented.
+    app.focus_explorer();
+    app.handle_event(key(KC::Right)).expect("expand src");
+    assert_eq!(
+        app.view()
+            .overlay
+            .sidebar
+            .iter()
+            .map(SidebarRow::text)
+            .collect::<Vec<_>>(),
         vec![
             "▾ \u{F07C} src/".to_string(),
             format!("    {} main.rs", rs_file_icon()),
@@ -1481,9 +1505,10 @@ fn external_change_without_path_is_noop() {
 #[test]
 fn mouse_click_places_cursor_and_clamps_overshoot() {
     let mut app = make_app("hello\nworld");
-    app.handle_event(mouse_down(2, 0)).expect("click");
+    // Markdown content starts after one pad cell, so cell 3 is 'l'.
+    app.handle_event(mouse_down(3, 0)).expect("click");
     assert_eq!(app.cursor_byte(), 2);
-    app.handle_event(mouse_up(2, 0)).expect("release");
+    app.handle_event(mouse_up(3, 0)).expect("release");
     assert_eq!(app.selection(), None, "plain click selects nothing");
     // Past the last line/column: clamps to the last grapheme end.
     app.handle_event(mouse_down(99, 99))
@@ -1500,10 +1525,12 @@ fn mouse_click_places_cursor_and_clamps_overshoot() {
 fn mouse_drag_extends_selection_from_press_anchor() {
     let mut app = make_app("hello");
     app.handle_event(mouse_down(1, 0)).expect("press");
-    app.handle_event(mouse_drag(4, 0)).expect("drag");
+    // One pad cell shifts the content: cell 4 is 'o', so the drag still
+    // spans "ell" (cells 1..=4).
+    app.handle_event(mouse_drag(5, 0)).expect("drag");
     assert_eq!(app.cursor_byte(), 4);
     assert_eq!(app.selected_text(), "ell");
-    app.handle_event(mouse_up(4, 0)).expect("release");
+    app.handle_event(mouse_up(5, 0)).expect("release");
     assert_eq!(app.selected_text(), "ell", "release keeps selection");
     // Drag events after release are ignored.
     app.handle_event(mouse_drag(0, 0)).expect("stray drag");
@@ -1518,7 +1545,8 @@ fn shift_click_extends_existing_selection() {
     assert_eq!(app.selected_text(), "h");
     let shift_click = TerminalEvent::Mouse(tide_terminal_api::MouseEvent {
         kind: tide_terminal_api::MouseEventKind::Down(tide_terminal_api::MouseButton::Left),
-        column: 4,
+        // One pad cell shifts the content: cell 5 is 'o'.
+        column: 5,
         row: 0,
         modifiers: tide_terminal_api::Modifiers::SHIFT,
     });
@@ -1620,7 +1648,22 @@ fn explorer_left_collapses_right_expands_and_enter_toggles() {
     app.handle_event(ctrl_key('e')).expect("open");
     // FLIP (Phase 1): focus the explorer pane before its keys apply.
     app.focus_explorer();
-    // Default expand-all: everything visible, `src` first.
+    // Collapsed default: only top-level entries, `src` first.
+    assert_eq!(
+        app.view()
+            .overlay
+            .sidebar
+            .iter()
+            .map(SidebarRow::text)
+            .collect::<Vec<_>>(),
+        vec![
+            "▸ \u{F07B} src/".to_string(),
+            format!("  {} a.txt", txt_file_icon())
+        ]
+    );
+    assert!(!app.explorer_expansion().is_expanded(&root.join("src")));
+    // Right expands the selected directory.
+    app.handle_event(key(KC::Right)).expect("expand");
     assert_eq!(
         app.view()
             .overlay
@@ -1636,7 +1679,7 @@ fn explorer_left_collapses_right_expands_and_enter_toggles() {
         ]
     );
     assert!(app.explorer_expansion().is_expanded(&root.join("src")));
-    // Left collapses the selected directory.
+    // Left collapses it again.
     app.handle_event(key(KC::Left)).expect("collapse");
     assert_eq!(
         app.view()
@@ -1651,26 +1694,14 @@ fn explorer_left_collapses_right_expands_and_enter_toggles() {
         ]
     );
     assert!(!app.explorer_expansion().is_expanded(&root.join("src")));
-    // Right expands it again.
-    app.handle_event(key(KC::Right)).expect("expand");
-    assert_eq!(app.view().overlay.sidebar.len(), 4);
     // Enter toggles a directory without closing the sidebar.
     app.handle_event(key(KC::Enter)).expect("toggle");
     assert!(app.is_explorer_open());
-    assert_eq!(
-        app.view()
-            .overlay
-            .sidebar
-            .iter()
-            .map(SidebarRow::text)
-            .collect::<Vec<_>>(),
-        vec![
-            "▸ \u{F07B} src/".to_string(),
-            format!("  {} a.txt", txt_file_icon())
-        ]
-    );
-    app.handle_event(key(KC::Enter)).expect("toggle back");
     assert_eq!(app.view().overlay.sidebar.len(), 4);
+    app.handle_event(key(KC::Enter)).expect("toggle back");
+    assert_eq!(app.view().overlay.sidebar.len(), 2);
+    // Re-expand so the file rows are reachable, then go down to a file.
+    app.handle_event(key(KC::Enter)).expect("expand again");
     // Down onto a file: FLIP (Phase 1) — while explorer-focused,
     // Left/Right on a file are ignored (no fall-through to document
     // cursor movement, which was the pre-modal behaviour).
@@ -1863,6 +1894,25 @@ fn explorer_second_click_on_directory_toggles_it() {
     );
     let mut app = make_app("hello").with_explorer(tree);
     app.handle_event(ctrl_key('e')).expect("open explorer");
+    // Collapsed default: only the top-level entries are drawn.
+    assert_eq!(
+        app.view()
+            .overlay
+            .sidebar
+            .iter()
+            .map(SidebarRow::text)
+            .collect::<Vec<_>>(),
+        vec![
+            "▸ \u{F07B} src/".to_string(),
+            format!("  {} a.txt", txt_file_icon())
+        ]
+    );
+    // FLIP (Phase 5): `src/` is drawn on row 1 (row 0 is the
+    // header) and is initially selected, so clicking it activates
+    // it: expands without closing the sidebar.
+    app.handle_event(mouse_down(0, 1))
+        .expect("click selected dir");
+    assert!(app.is_explorer_open());
     assert_eq!(
         app.view()
             .overlay
@@ -1876,29 +1926,11 @@ fn explorer_second_click_on_directory_toggles_it() {
             format!("  {} a.txt", txt_file_icon())
         ]
     );
-    // FLIP (Phase 5): `src/` is drawn on row 1 (row 0 is the
-    // header) and is initially selected, so clicking it activates
-    // it: collapses without closing the sidebar.
-    app.handle_event(mouse_down(0, 1))
-        .expect("click selected dir");
-    assert!(app.is_explorer_open());
-    assert_eq!(
-        app.view()
-            .overlay
-            .sidebar
-            .iter()
-            .map(SidebarRow::text)
-            .collect::<Vec<_>>(),
-        vec![
-            "▸ \u{F07B} src/".to_string(),
-            format!("  {} a.txt", txt_file_icon())
-        ]
-    );
-    assert!(!app.explorer_expansion().is_expanded(&root.join("src")));
-    // Clicking it again (still selected) expands it back.
-    app.handle_event(mouse_down(0, 1)).expect("click again");
-    assert_eq!(app.view().overlay.sidebar.len(), 3);
     assert!(app.explorer_expansion().is_expanded(&root.join("src")));
+    // Clicking it again (still selected) collapses it back.
+    app.handle_event(mouse_down(0, 1)).expect("click again");
+    assert_eq!(app.view().overlay.sidebar.len(), 2);
+    assert!(!app.explorer_expansion().is_expanded(&root.join("src")));
     assert_eq!(app.buffer_text(), "hello", "toggling must not edit");
 }
 
@@ -1954,7 +1986,8 @@ fn source_cache_hits_on_cursor_move_refresh_and_misses_after_edit() {
         (0, 1),
         "initial snapshot in new(): {after_new:?}"
     );
-    assert_eq!(app.view().cursor, Some((0, 0)));
+    // Markdown content is padded by one cell, so source 0 is at column 1.
+    assert_eq!(app.view().cursor, Some((0, 1)));
 
     // A cursor move refreshes without changing the revision, so
     // the cached source snapshot is reused (no new miss), and the
@@ -1965,7 +1998,7 @@ fn source_cache_hits_on_cursor_move_refresh_and_misses_after_edit() {
     assert_eq!(after_move.0, after_new.0 + 1, "{after_move:?}");
     assert_eq!(after_move.1, after_new.1, "{after_move:?}");
     assert_eq!(app.cursor_byte(), 1);
-    assert_eq!(app.view().cursor, Some((0, 1)));
+    assert_eq!(app.view().cursor, Some((0, 2)));
 
     // An unchanged refresh hits again, and rebuilding the source
     // index from the same model does not move the cursor.
@@ -1983,7 +2016,7 @@ fn source_cache_hits_on_cursor_move_refresh_and_misses_after_edit() {
     assert_eq!(after_edit.1, after_hit.1 + 1, "{after_edit:?}");
     assert_eq!(after_edit.0, after_hit.0, "{after_edit:?}");
     assert_eq!(app.buffer_text(), "h!ello world");
-    assert_eq!(app.view().model.lines[0].text(), "h!ello world");
+    assert_eq!(app.view().model.lines[0].text(), " h!ello world");
     // Status line/col comes from the new snapshot (insert mode
     // reveals the block, cursor rests after the inserted '!').
     assert!(
@@ -2240,7 +2273,7 @@ fn restored_view_state_snaps_mid_grapheme_and_clamps() {
 }
 
 #[test]
-fn explorer_down_uses_visible_entries_after_collapse() {
+fn explorer_down_uses_visible_entries_after_expand() {
     let root = PathBuf::from("/root");
     let tree = tide_explorer::ExplorerTree::build(
         root.clone(),
@@ -2254,7 +2287,8 @@ fn explorer_down_uses_visible_entries_after_collapse() {
     app.handle_event(ctrl_key('e')).expect("open");
     // FLIP (Phase 1): focus the explorer pane before its keys apply.
     app.focus_explorer();
-    app.handle_event(key(KC::Enter)).expect("collapse src");
+    // Collapsed default, then expand src so its child joins the list.
+    app.handle_event(key(KC::Enter)).expect("expand src");
     assert_eq!(
         app.view()
             .overlay
@@ -2263,7 +2297,8 @@ fn explorer_down_uses_visible_entries_after_collapse() {
             .map(SidebarRow::text)
             .collect::<Vec<_>>(),
         vec![
-            "▸ \u{F07B} src/".to_string(),
+            "▾ \u{F07C} src/".to_string(),
+            format!("    {} main.rs", rs_file_icon()),
             format!("  {} a.txt", txt_file_icon()),
             format!("  {} b.txt", txt_file_icon())
         ]
@@ -2272,7 +2307,7 @@ fn explorer_down_uses_visible_entries_after_collapse() {
     for _ in 0..5 {
         app.handle_event(key(KC::Down)).expect("down");
     }
-    assert_eq!(app.view().overlay.sidebar_selected, 2);
+    assert_eq!(app.view().overlay.sidebar_selected, 3);
 }
 
 #[test]
@@ -2384,6 +2419,9 @@ fn refresh_explorer_and_files_preserves_collapsed_state_and_stays_functional() {
     app.handle_event(ctrl_key('e')).expect("open explorer");
     // FLIP (Phase 1): focus the explorer pane before its keys apply.
     app.focus_explorer();
+    // The default is collapsed: expand `src` first so the collapse
+    // below is a real state change worth preserving across refresh.
+    app.handle_event(key(KC::Right)).expect("expand src");
     // Collapse `src` (selected row 0) via the explorer keys.
     app.handle_event(key(KC::Left)).expect("collapse src");
     assert_eq!(
@@ -2461,13 +2499,25 @@ fn refresh_explorer_and_files_preserves_collapsed_state_and_stays_functional() {
 }
 
 #[test]
-fn refresh_explorer_and_files_without_previous_explorer_expands_all() {
+fn refresh_explorer_and_files_without_previous_explorer_starts_collapsed() {
     let root = PathBuf::from("/root");
     let tree =
         tide_explorer::ExplorerTree::build(root.clone(), [(root.join("src/main.rs"), false)]);
     let mut app = make_app("");
     app.refresh_explorer_and_files(tree, vec![root.join("src/main.rs")]);
     app.handle_event(ctrl_key('e')).expect("open explorer");
+    assert_eq!(
+        app.view()
+            .overlay
+            .sidebar
+            .iter()
+            .map(SidebarRow::text)
+            .collect::<Vec<_>>(),
+        vec!["▸ \u{F07B} src/".to_string()]
+    );
+    // Expanding still reveals the child.
+    app.focus_explorer();
+    app.handle_event(key(KC::Right)).expect("expand src");
     assert_eq!(
         app.view()
             .overlay
@@ -2568,13 +2618,13 @@ fn explorer_click_maps_through_windowed_sidebar() {
     assert_eq!(app.buffer_text(), "orig");
     // A mouse selection does not re-scroll, so d11 stays drawn on
     // row 1. Clicking that drawn row again is a second click on the
-    // selected entry: it activates (collapses d11).
+    // selected entry: it activates (expands the collapsed d11).
     app.handle_event(mouse_down(0, 1))
         .expect("click drawn selected row");
     assert_eq!(app.view().overlay.sidebar_selected, 11);
     assert!(
-        !app.explorer_expansion().is_expanded(&root.join("d11")),
-        "clicking the drawn selected row must activate it (collapse d11)"
+        app.explorer_expansion().is_expanded(&root.join("d11")),
+        "clicking the drawn selected row must activate it (expand d11)"
     );
     assert!(app.is_explorer_open());
     assert_eq!(app.buffer_text(), "orig", "toggling must not edit");
@@ -2763,7 +2813,7 @@ fn width_one_terminal_has_no_sidebar_so_click_lands_in_body() {
     assert_eq!(app.cursor_byte(), 0, "click placed the body cursor");
     assert!(app.is_explorer_open());
     assert!(
-        app.explorer_expansion().is_expanded(&root.join("src")),
+        !app.explorer_expansion().is_expanded(&root.join("src")),
         "sidebar row must not have been toggled by the body click"
     );
 }
@@ -2784,6 +2834,24 @@ fn file_icons_on_by_default_sidebar_uses_nerd_font_glyphs() {
     let mut app = make_app("").with_explorer(tree);
     assert!(app.config().editor.file_icons, "icons on by default");
     app.handle_event(ctrl_key('e')).expect("open explorer");
+    // Collapsed default: the directory shows the closed glyph and its
+    // child is hidden.
+    assert_eq!(
+        app.view()
+            .overlay
+            .sidebar
+            .iter()
+            .map(SidebarRow::text)
+            .collect::<Vec<_>>(),
+        vec![
+            "▸ \u{F07B} src/".to_string(),
+            "  \u{E73E} note.md".to_string()
+        ]
+    );
+    // Expanding (then collapsing) `src` (selected row 0) flips the
+    // glyph; FLIP (Phase 1): focus the explorer pane first.
+    app.focus_explorer();
+    app.handle_event(key(KC::Right)).expect("expand src");
     assert_eq!(
         app.view()
             .overlay
@@ -2797,9 +2865,6 @@ fn file_icons_on_by_default_sidebar_uses_nerd_font_glyphs() {
             "  \u{E73E} note.md".to_string()
         ]
     );
-    // Collapsing `src` (selected row 0) flips it to the closed glyph.
-    // FLIP (Phase 1): focus the explorer pane before its keys apply.
-    app.focus_explorer();
     app.handle_event(key(KC::Left)).expect("collapse src");
     assert_eq!(
         app.view()
@@ -2840,6 +2905,19 @@ fn file_icons_off_sidebar_shows_plain_names() {
     let mut app = make_app("").with_config(config).with_explorer(tree);
     assert!(!app.config().editor.file_icons);
     app.handle_event(ctrl_key('e')).expect("open explorer");
+    // Collapsed default, then expand to see the aligned child row.
+    assert_eq!(
+        app.view()
+            .overlay
+            .sidebar
+            .iter()
+            .map(SidebarRow::text)
+            .collect::<Vec<_>>(),
+        vec!["▸ src/", "  note.md"]
+    );
+    // FLIP (Phase 1): focus the explorer pane before its keys apply.
+    app.focus_explorer();
+    app.handle_event(key(KC::Right)).expect("expand src");
     assert_eq!(
         app.view()
             .overlay
@@ -2849,8 +2927,6 @@ fn file_icons_off_sidebar_shows_plain_names() {
             .collect::<Vec<_>>(),
         vec!["▾ src/", "    main.rs", "  note.md"]
     );
-    // FLIP (Phase 1): focus the explorer pane before its keys apply.
-    app.focus_explorer();
     app.handle_event(key(KC::Left)).expect("collapse src");
     assert_eq!(
         app.view()
@@ -2910,26 +2986,26 @@ fn toggling_expansion_flips_folder_glyph_in_sidebar_view() {
     app.handle_event(ctrl_key('e')).expect("open explorer");
     // FLIP (Phase 1): focus the explorer pane before its keys apply.
     app.focus_explorer();
-    // Expand-all wiring: `src` starts expanded (folder-open glyph).
-    assert_eq!(
-        app.view().overlay.sidebar[0].text(),
-        "▾ \u{F07C} src/".to_string(),
-        "expanded dir must use the ▾ chevron then U+F07C"
-    );
-    // Enter toggles the selected directory: folder-open -> folder.
-    app.handle_event(key(KC::Enter)).expect("toggle collapse");
-    assert!(app.is_explorer_open());
+    // Collapsed default: `src` starts closed (folder glyph).
     assert_eq!(
         app.view().overlay.sidebar[0].text(),
         "▸ \u{F07B} src/".to_string(),
         "collapsed dir must use the ▸ chevron then U+F07B"
     );
-    // Toggling again flips back to folder-open.
+    // Enter toggles the selected directory: folder -> folder-open.
     app.handle_event(key(KC::Enter)).expect("toggle expand");
+    assert!(app.is_explorer_open());
     assert_eq!(
         app.view().overlay.sidebar[0].text(),
         "▾ \u{F07C} src/".to_string(),
-        "re-expanded dir must use the ▾ chevron then U+F07C again"
+        "expanded dir must use the ▾ chevron then U+F07C"
+    );
+    // Toggling again flips back to folder.
+    app.handle_event(key(KC::Enter)).expect("toggle collapse");
+    assert_eq!(
+        app.view().overlay.sidebar[0].text(),
+        "▸ \u{F07B} src/".to_string(),
+        "re-collapsed dir must use the ▸ chevron then U+F07B again"
     );
 }
 
@@ -3415,8 +3491,8 @@ fn normal_enter_on_details_summary_toggles_fold_without_editing() {
     assert!(app.collapsed_details().is_empty());
     let expanded = details_view_texts(&app);
     assert!(
-        expanded.iter().any(|line| line == "▾ Title")
-            && expanded.iter().any(|line| line == "Body text."),
+        expanded.iter().any(|line| line == " ▾ Title")
+            && expanded.iter().any(|line| line == " Body text."),
         "expanded by default: {expanded:?}"
     );
 
@@ -3440,7 +3516,7 @@ fn normal_enter_on_details_summary_toggles_fold_without_editing() {
     );
     let collapsed = details_view_texts(&app);
     assert!(
-        collapsed.iter().any(|line| line == "▸ Title")
+        collapsed.iter().any(|line| line == " ▸ Title")
             && !collapsed.iter().any(|line| line.contains("Body text.")),
         "collapsed projection: {collapsed:?}"
     );
@@ -3452,8 +3528,8 @@ fn normal_enter_on_details_summary_toggles_fold_without_editing() {
     assert_eq!(app.buffer_text(), DETAILS_APP_SOURCE);
     let reexpanded = details_view_texts(&app);
     assert!(
-        reexpanded.iter().any(|line| line == "▾ Title")
-            && reexpanded.iter().any(|line| line == "Body text."),
+        reexpanded.iter().any(|line| line == " ▾ Title")
+            && reexpanded.iter().any(|line| line == " Body text."),
         "re-expanded: {reexpanded:?}"
     );
 
@@ -3494,7 +3570,7 @@ fn normal_enter_on_details_body_does_not_toggle() {
     assert!(
         details_view_texts(&app)
             .iter()
-            .any(|line| line == "▾ Title"),
+            .any(|line| line == " ▾ Title"),
         "details stays expanded"
     );
 }
@@ -3684,10 +3760,10 @@ fn cursor_shape_and_position_follow_mode_focus_and_palette() {
     let mut app = make_named_app("hello");
     let view = app.view();
     assert_eq!(view.cursor_shape, Some(TerminalCursorShape::Block));
-    assert_eq!(view.cursor, Some((0, 0)));
+    assert_eq!(view.cursor, Some((0, 1)));
     app.handle_event(key(KC::Char('i'))).expect("to insert");
     assert_eq!(app.view().cursor_shape, Some(TerminalCursorShape::Bar));
-    assert_eq!(app.view().cursor, Some((0, 0)));
+    assert_eq!(app.view().cursor, Some((0, 1)));
     app.handle_event(key(KC::Esc)).expect("to normal");
     assert_eq!(app.view().cursor_shape, Some(TerminalCursorShape::Block));
 
@@ -3698,20 +3774,20 @@ fn cursor_shape_and_position_follow_mode_focus_and_palette() {
     assert_eq!(app.view().cursor, None);
     app.handle_event(key(KC::Esc)).expect("close palette");
     assert_eq!(app.view().cursor_shape, Some(TerminalCursorShape::Block));
-    assert_eq!(app.view().cursor, Some((0, 0)));
+    assert_eq!(app.view().cursor, Some((0, 1)));
 
     // Explorer-focused: hidden; back to document: restored.
     let root = PathBuf::from("/root");
     let tree = tide_explorer::ExplorerTree::build(root.clone(), [(root.join("a.txt"), false)]);
     let mut app = make_named_app("hello").with_explorer(tree);
     app.handle_event(ctrl_key('e')).expect("open explorer");
-    assert_eq!(app.view().cursor, Some((0, 0)));
+    assert_eq!(app.view().cursor, Some((0, 1)));
     app.focus_explorer();
     assert_eq!(app.view().cursor_shape, None);
     assert_eq!(app.view().cursor, None);
     app.handle_event(key(KC::Esc)).expect("esc to document");
     assert_eq!(app.view().cursor_shape, Some(TerminalCursorShape::Block));
-    assert_eq!(app.view().cursor, Some((0, 0)));
+    assert_eq!(app.view().cursor, Some((0, 1)));
 }
 
 #[test]
@@ -3929,10 +4005,11 @@ fn explorer_divider_drag_resizes_and_document_drag_still_works() {
 
     // Document click/drag still works at the new sidebar offset.
     app.handle_event(mouse_down(20, 0)).expect("body press");
-    app.handle_event(mouse_drag(22, 0)).expect("body drag");
+    // Body column 0 is the pad cell; column 3 is 'l' (source byte 2).
+    app.handle_event(mouse_drag(23, 0)).expect("body drag");
     assert_eq!(app.cursor_byte(), 2);
     assert_eq!(app.selected_text(), "he");
-    app.handle_event(mouse_up(22, 0)).expect("body release");
+    app.handle_event(mouse_up(23, 0)).expect("body release");
 }
 
 #[test]
@@ -4012,8 +4089,11 @@ fn explorer_collapse_shrinks_list_and_clamps_scroll() {
     let tree = tide_explorer::ExplorerTree::build(root.clone(), entries);
     let mut app = make_app("orig").with_explorer(tree);
     app.handle_event(ctrl_key('e')).expect("open explorer");
-    // 22 visible entries (src + 20 files + a.txt), capacity 8:
-    // wheel to the last page (offset 14).
+    // The default is collapsed: expand src first so all 22 entries
+    // (src + 20 files + a.txt) are visible.
+    app.focus_explorer();
+    app.handle_event(key(KC::Right)).expect("expand src");
+    // Capacity 8: wheel to the last page (offset 14).
     for _ in 0..5 {
         app.handle_event(mouse(tide_terminal_api::MouseEventKind::ScrollDown, 0, 1))
             .expect("wheel over sidebar");
@@ -4063,14 +4143,15 @@ fn explorer_rich_rows_style_chevron_icons_and_modified_marker() {
     assert!(app.is_modified());
     app.handle_event(ctrl_key('e')).expect("open explorer");
     let overlay = app.view().overlay.clone();
-    // Directory row: ▾ chevron (guide) + folder icon/name (dir).
+    // Directory row: ▸ chevron (guide) + folder icon/name (dir);
+    // the default expansion state is collapsed.
     let src_row = &overlay.sidebar[0];
     assert!(src_row.is_dir);
-    assert!(has_segment(src_row, "▾ ", "explorer_guide"), "{src_row:?}");
+    assert!(has_segment(src_row, "▸ ", "explorer_guide"), "{src_row:?}");
     assert!(
         has_segment(
             src_row,
-            &format!("{} ", tide_explorer::folder_icon(true)),
+            &format!("{} ", tide_explorer::folder_icon(false)),
             "explorer_dir"
         ),
         "{src_row:?}"
@@ -4130,7 +4211,7 @@ fn explorer_rich_rows_style_chevron_icons_and_modified_marker() {
         "icons off must emit no icon segments: {:?}",
         overlay.sidebar
     );
-    assert!(has_segment(&overlay.sidebar[0], "▾ ", "explorer_guide"));
+    assert!(has_segment(&overlay.sidebar[0], "▸ ", "explorer_guide"));
     assert!(has_segment(&overlay.sidebar[0], "src/", "explorer_dir"));
     let note_row = overlay
         .sidebar
@@ -4402,4 +4483,243 @@ fn subdir_image_destination_resolves_relative_to_document_dir() {
         [1, 30, 60, 255]
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---- file kinds, plain rendering, read-only code files ----
+
+#[test]
+fn file_kind_classifies_markdown_extensions_case_insensitively() {
+    for extension in [
+        "md", "markdown", "mdown", "mkd", "mdx", "mdwn", "mdtxt", "mdtext", "rmd", "MD", "Markdown",
+    ] {
+        let path = PathBuf::from(format!("note.{extension}"));
+        assert_eq!(
+            FileKind::from_path(Some(&path)),
+            FileKind::Markdown,
+            "{extension}"
+        );
+    }
+    assert_eq!(
+        FileKind::from_path(None),
+        FileKind::Markdown,
+        "an unnamed buffer is a Markdown scratch document"
+    );
+    for path in [
+        "script.sh",
+        "main.rs",
+        "data.json",
+        "notes.txt",
+        "Makefile",
+        "archive.md.bak",
+    ] {
+        let path = PathBuf::from(path);
+        assert_eq!(FileKind::from_path(Some(&path)), FileKind::Code, "{path:?}");
+    }
+}
+
+#[test]
+fn code_file_renders_plain_source_read_only_and_reopens_markdown() {
+    let dir = unique_temp_dir("code-plain");
+    let path = dir.join("script.sh");
+    let source = "# not a heading\n![x](y.png)\n";
+    std::fs::write(&path, source).expect("write script");
+    let mut app = App::new(
+        CropBuffer::from_text(source),
+        PulldownParser::new(),
+        Some(path),
+        40,
+        10,
+    )
+    .expect("code app");
+    assert!(app.is_read_only());
+    assert!(!app.is_markdown());
+    assert_eq!(app.mode(), EditorMode::Normal);
+    {
+        let view = app.view();
+        let first = view.model.lines[0].text();
+        assert_eq!(first, "1 # not a heading", "line-number gutter");
+        let texts: Vec<String> = view.model.lines.iter().map(|line| line.text()).collect();
+        assert!(
+            texts.iter().any(|text| text == "2 ![x](y.png)"),
+            "image syntax stays literal: {texts:?}"
+        );
+        assert!(
+            !view
+                .model
+                .lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .any(|span| span.style.starts_with("heading")),
+            "plain mode must not style Markdown headings"
+        );
+        assert!(view.model.images.is_empty(), "no image slot in plain mode");
+    }
+    // Selection is still allowed; it is not an edit.
+    app.handle_event(ctrl_key('a')).expect("select all");
+    assert_eq!(app.selected_text(), source);
+    app.handle_event(key(KC::Esc)).expect("clear selection");
+
+    // 'i' is refused: the mode stays Normal and the status explains it.
+    app.handle_event(key(KC::Char('i'))).expect("i refused");
+    assert_eq!(app.mode(), EditorMode::Normal);
+    assert_eq!(app.status(), "Read-only: code file");
+    type_chars(&mut app, "X");
+    assert_eq!(app.buffer_text(), source);
+    // Backspace, paste and Ctrl+T are blocked as well.
+    app.handle_event(key(KC::Backspace)).expect("backspace");
+    app.handle_event(TerminalEvent::Paste("X".to_owned()))
+        .expect("paste");
+    assert_eq!(app.status(), "Read-only: code file");
+    app.handle_event(ctrl_key('t')).expect("toggle task");
+    assert_eq!(app.status(), "Read-only: code file");
+    assert_eq!(app.buffer_text(), source);
+    assert!(!app.is_modified());
+
+    // Find still works over the plain source.
+    app.handle_event(ctrl_key('f')).expect("find opens");
+    type_chars(&mut app, "heading");
+    assert!(find_data(&app).match_count > 0, "find in a code file");
+    app.handle_event(key(KC::Esc)).expect("cancel find");
+
+    // Opening a Markdown file clears read-only and pads the content.
+    let markdown = dir.join("note.md");
+    std::fs::write(&markdown, "# Heading\n").expect("write md");
+    app.open_file(markdown).expect("open md");
+    assert!(!app.is_read_only());
+    assert!(app.is_markdown());
+    let first = app.view().model.lines[0].text();
+    assert!(
+        first.starts_with(' '),
+        "Markdown gets one leading pad cell: {first:?}"
+    );
+    assert_eq!(first.trim_start(), "Heading");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---- explorer collapsed default and Home/End ----
+
+#[test]
+fn explorer_starts_collapsed_and_expands_on_demand() {
+    let root = PathBuf::from("/root");
+    let tree = tide_explorer::ExplorerTree::build(
+        root.clone(),
+        [
+            (root.join("src/main.rs"), false),
+            (root.join("src/lib.rs"), false),
+            (root.join("docs/readme.md"), false),
+            (root.join("a.txt"), false),
+        ],
+    );
+    let mut app = make_app("").with_explorer(tree);
+    app.handle_event(ctrl_key('e')).expect("open");
+    let texts = |app: &App<CropBuffer, PulldownParser>| {
+        app.view()
+            .overlay
+            .sidebar
+            .iter()
+            .map(SidebarRow::text)
+            .collect::<Vec<_>>()
+    };
+    // Only the root's direct children: both dirs collapsed, no files
+    // from inside them.
+    assert_eq!(
+        texts(&app),
+        vec![
+            "▸ \u{F07B} docs/".to_string(),
+            "▸ \u{F07B} src/".to_string(),
+            format!("  {} a.txt", txt_file_icon())
+        ]
+    );
+    app.focus_explorer();
+    app.handle_event(key(KC::Down)).expect("down to src");
+    app.handle_event(key(KC::Right)).expect("expand src");
+    assert_eq!(
+        texts(&app),
+        vec![
+            "▸ \u{F07B} docs/".to_string(),
+            "▾ \u{F07C} src/".to_string(),
+            format!("    {} lib.rs", rs_file_icon()),
+            format!("    {} main.rs", rs_file_icon()),
+            format!("  {} a.txt", txt_file_icon())
+        ]
+    );
+}
+
+#[test]
+fn explorer_refresh_keeps_expanded_dir_and_new_dir_collapsed() {
+    let root = PathBuf::from("/root");
+    let tree = tide_explorer::ExplorerTree::build(
+        root.clone(),
+        [
+            (root.join("src/main.rs"), false),
+            (root.join("a.txt"), false),
+        ],
+    );
+    let mut app = make_app("").with_explorer(tree);
+    app.handle_event(ctrl_key('e')).expect("open");
+    app.focus_explorer();
+    // Expand the selected `src` manually.
+    app.handle_event(key(KC::Right)).expect("expand src");
+    assert!(app.explorer_expansion().is_expanded(&root.join("src")));
+
+    let new_tree = tide_explorer::ExplorerTree::build(
+        root.clone(),
+        [
+            (root.join("src/main.rs"), false),
+            (root.join("src/new.rs"), false),
+            (root.join("new/thing.rs"), false),
+            (root.join("a.txt"), false),
+        ],
+    );
+    app.refresh_explorer_and_files(
+        new_tree,
+        vec![
+            root.join("src/main.rs"),
+            root.join("src/new.rs"),
+            root.join("new/thing.rs"),
+            root.join("a.txt"),
+        ],
+    );
+    assert!(
+        app.explorer_expansion().is_expanded(&root.join("src")),
+        "a manually expanded directory stays expanded across refresh"
+    );
+    assert!(
+        !app.explorer_expansion().is_expanded(&root.join("new")),
+        "a directory new to the tree stays collapsed"
+    );
+    let texts: Vec<String> = app
+        .view()
+        .overlay
+        .sidebar
+        .iter()
+        .map(SidebarRow::text)
+        .collect();
+    assert!(texts.contains(&"▾ \u{F07C} src/".to_string()), "{texts:?}");
+    assert!(
+        texts.contains(&format!("    {} main.rs", rs_file_icon())),
+        "{texts:?}"
+    );
+    assert!(texts.contains(&"▸ \u{F07B} new/".to_string()), "{texts:?}");
+    assert!(
+        !texts.iter().any(|text| text.contains("thing.rs")),
+        "the new directory's child is hidden: {texts:?}"
+    );
+}
+
+#[test]
+fn explorer_home_end_jump_and_scroll_follow() {
+    let mut app = make_app("orig").with_explorer(many_files_tree(20));
+    app.handle_event(ctrl_key('e')).expect("open explorer");
+    app.focus_explorer();
+    app.handle_event(key(KC::PageDown)).expect("page down");
+    app.handle_event(key(KC::PageDown)).expect("page down");
+    assert_eq!(app.view().overlay.sidebar_selected, 18);
+    assert_eq!(app.view().overlay.sidebar_scroll, 11);
+    app.handle_event(key(KC::End)).expect("end");
+    assert_eq!(app.view().overlay.sidebar_selected, 19);
+    assert_eq!(app.view().overlay.sidebar_scroll, 12);
+    app.handle_event(key(KC::Home)).expect("home");
+    assert_eq!(app.view().overlay.sidebar_selected, 0);
+    assert_eq!(app.view().overlay.sidebar_scroll, 0);
 }

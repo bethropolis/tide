@@ -21,7 +21,7 @@ use tide_types::ByteOffset;
 
 use crate::App;
 use crate::app::{ImageCacheEntry, MAX_CACHED_IMAGES};
-use crate::types::{AppError, EditorMode, PaneFocus};
+use crate::types::{AppError, EditorMode, FileKind, PaneFocus};
 
 impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// Snapped cursor position in the current model: the indexed
@@ -209,6 +209,26 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         (self.height.saturating_sub(1).max(1)) as usize
     }
 
+    /// First source-backed cell on model `line`: the column where its
+    /// first sourced grapheme starts, with that grapheme's source byte.
+    /// Leading sourceless spans (the Markdown content padding) are
+    /// skipped; `None` when the line has no source mapping at all.
+    /// Hit-testing helpers use this so a click or Home in the left
+    /// padding resolves to the line start rather than the clamped end.
+    pub(crate) fn first_source_on_line(&self, line: usize) -> Option<(usize, usize)> {
+        let node = self.model.lines.get(line)?;
+        let mut column = 0usize;
+        for span in &node.spans {
+            if let Some(source) = span.grapheme_sources.first() {
+                return Some((column, source.start.get()));
+            }
+            // A fully sourceless span (the content padding) still
+            // occupies cells; account for them before the next span.
+            column += tide_text::display_width(&span.text);
+        }
+        None
+    }
+
     /// Scrolls so the cursor is visible with a context margin.
     ///
     /// The effective margin is `config.editor.scroll_off`, clamped to at
@@ -309,6 +329,34 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         let parsed = self.parser.parse_cached(&source, self.buffer.revision())?;
         let mut options = LayoutOptions::new(usize::from(self.width.max(1)));
         options.tab_width = self.config.editor.tab_width;
+        // File kind chooses the layout shape: code files render as
+        // plain source lines (line-number gutter, hard wrap, no
+        // Markdown structure), Markdown files keep the rich renderer.
+        options.plain_text = self.file_kind == FileKind::Code;
+        // The plain-mode syntax hint is the bound path's extension,
+        // lowercased (`script.SH` and `script.sh` both ask for `sh`);
+        // an extensionless path has no hint and gets the highlighter's
+        // plain fallback. Markdown mode never uses the hint.
+        options.plain_language = if options.plain_text {
+            self.path
+                .as_deref()
+                .and_then(Path::extension)
+                .map(|extension| extension.to_string_lossy().to_lowercase())
+        } else {
+            None
+        };
+        // Content padding: Markdown gets one cell on each side (a
+        // visual margin around rendered prose). Plain code keeps its
+        // left edge free because the line-number gutter already
+        // separates it from the sidebar, and reserves one trailing
+        // cell so the last column never touches the edge.
+        if options.plain_text {
+            options.left_padding = 0;
+            options.right_padding = 1;
+        } else {
+            options.left_padding = 1;
+            options.right_padding = 1;
+        }
         // Hybrid reveal follows the mode: Insert reveals the active
         // block's source, Normal renders every block.
         options.reveal_active_block = self.mode == EditorMode::Insert;

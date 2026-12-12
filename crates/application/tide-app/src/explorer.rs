@@ -18,19 +18,19 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// style, like `with_clipboard`).
     ///
     /// This is the startup builder, so it resets the explorer view
-    /// state wholesale: selection to the first row, scroll offset to
-    /// 0, explicit (dragged) width back to the automatic width
-    /// (`None`), hover cleared, and no divider drag in progress.
+    /// state wholesale: expansion to fully collapsed (only the root's
+    /// direct children visible), selection to the first row, scroll
+    /// offset to 0, explicit (dragged) width back to the automatic
+    /// width (`None`), hover cleared, and no divider drag in progress.
     /// In-place refreshes go through `refresh_explorer_and_files`,
     /// which preserves the user's place (and the dragged width).
     #[must_use]
     pub fn with_explorer(mut self, explorer: ExplorerTree) -> Self {
-        // Default expansion state is expand-all, preserving the
-        // pre-collapse behaviour (every node visible) until the user
-        // collapses a directory with Left/Enter in the sidebar.
-        let mut expansion = ExpansionState::new();
-        expansion.expand_all(&explorer);
-        self.explorer_expansion = expansion;
+        // Default expansion state is fully collapsed: only the startup
+        // root's direct children are visible until the user expands a
+        // directory with Right/Enter in the sidebar (or opens a file
+        // inside it, which expands its ancestors).
+        self.explorer_expansion = ExpansionState::new();
         self.explorer = Some(explorer);
         self.explorer_selected = 0;
         self.explorer_scroll = 0;
@@ -179,19 +179,19 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// burst) while the app keeps running.
     ///
     /// Unlike [`Self::with_explorer`] (the startup builder, which
-    /// expand-alls and resets the selection to the first row), this
-    /// preserves the user's explorer state as far as the new tree
-    /// allows:
+    /// resets the view state), this preserves the user's explorer
+    /// state as far as the new tree allows:
     ///
-    /// - A directory that existed in the previous tree and was
-    ///   collapsed stays collapsed; one that was expanded stays
-    ///   expanded. Directories that did not exist before (newly
-    ///   created on disk) start expanded, so new branches are visible.
+    /// - Expansion starts empty (the same collapsed default as
+    ///   startup) and only directories that were expanded before the
+    ///   refresh *and* still exist in the new tree are re-expanded.
+    ///   Newly created directories stay collapsed, so a watcher burst
+    ///   never opens branches the user has not opened.
     /// - The selected row is preserved by path when that path is
     ///   still visible in the new tree; otherwise the previous index
     ///   is clamped into the new visible range.
-    /// - With no previous explorer, this behaves like `with_explorer`
-    ///   (expand-all, selection reset).
+    /// - With no previous explorer, everything starts collapsed and
+    ///   the selection resets to the first row.
     ///
     /// An open palette's matches are recomputed over the new file
     /// list, exactly as in [`Self::with_files`].
@@ -201,25 +201,22 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         let previous_expanded: HashSet<PathBuf> = self
             .explorer_expansion
             .expanded_paths()
-            .iter()
-            .cloned()
+            .into_iter()
             .collect();
-        let previous_paths: HashSet<PathBuf> = self
-            .explorer
-            .as_ref()
-            .map(|tree| tree.flatten().into_iter().map(|entry| entry.path).collect())
-            .unwrap_or_default();
         let had_explorer = self.explorer.is_some();
+        let new_paths: HashSet<PathBuf> = explorer
+            .flatten()
+            .into_iter()
+            .map(|entry| entry.path)
+            .collect();
 
         let mut expansion = ExpansionState::new();
-        expansion.expand_all(&explorer);
         if had_explorer {
-            // Re-collapse directories the user had collapsed before
-            // the refresh (only those that existed previously; new
-            // directories stay expanded).
-            for path in &previous_paths {
-                if !previous_expanded.contains(path) {
-                    expansion.collapse(path);
+            // Re-expand only paths the user had expanded that still
+            // exist in the new tree; everything else stays collapsed.
+            for path in &previous_expanded {
+                if new_paths.contains(path) {
+                    expansion.expand(path.clone());
                 }
             }
         }
@@ -332,6 +329,8 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// - `Up`/`k`, `Down`/`j`: move the selection by one entry.
     /// - `PageUp`/`PageDown`: move by one visible page
     ///   (`body_rows()` entries, clamped; a no-op on an empty tree).
+    /// - `Home`/`End`: jump to the first/last visible entry (clamped;
+    ///   the scroll offset follows to keep it visible).
     /// - `Left`/`h`: collapse the selected directory (ignored on a
     ///   file). `Right`/`l`: expand it (ignored on a file).
     /// - `Enter`/`Space`: activate (toggle a directory, or open a
@@ -384,6 +383,17 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                         .saturating_add(page)
                         .min(len - 1);
                 }
+                self.ensure_explorer_visible();
+                Ok(Action::Redraw)
+            }
+            KeyCode::Home => {
+                self.explorer_selected = 0;
+                self.ensure_explorer_visible();
+                Ok(Action::Redraw)
+            }
+            KeyCode::End => {
+                let len = self.visible_explorer_entries().len();
+                self.explorer_selected = len.saturating_sub(1);
                 self.ensure_explorer_visible();
                 Ok(Action::Redraw)
             }

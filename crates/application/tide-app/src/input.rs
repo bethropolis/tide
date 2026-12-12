@@ -389,6 +389,11 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         if let Some(destination) = self.activatable_link_destination_at_cursor() {
             return self.activate_link_destination(&destination);
         }
+        // Read-only code files have no Insert mode: refuse the
+        // fallback without changing the mode.
+        if self.refuse_read_only() {
+            return Ok(Action::Redraw);
+        }
         self.mode = EditorMode::Insert;
         self.refresh()?;
         self.ensure_cursor_visible();
@@ -449,6 +454,9 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// Enters Insert mode at `byte`, collapsing any selection, and
     /// re-lays out (the reveal state flips with the mode).
     fn enter_insert_mode_at(&mut self, byte: usize) -> Result<Action, AppError> {
+        if self.refuse_read_only() {
+            return Ok(Action::Redraw);
+        }
         self.cursor = byte.min(self.buffer.byte_len());
         self.selection_anchor = None;
         self.mode = EditorMode::Insert;
@@ -460,6 +468,9 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// Normal-mode `o`: inserts `"\n"` at the current line's end and
     /// enters Insert with the cursor after it, on the new line.
     fn open_line_below(&mut self) -> Result<Action, AppError> {
+        if self.refuse_read_only() {
+            return Ok(Action::Redraw);
+        }
         let text = self.buffer.text();
         let (_, line_end) = source_line_bounds(&text, self.cursor);
         self.cursor = line_end;
@@ -475,6 +486,9 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// above (i.e. back at the line start, before the inserted
     /// newline).
     fn open_line_above(&mut self) -> Result<Action, AppError> {
+        if self.refuse_read_only() {
+            return Ok(Action::Redraw);
+        }
         let text = self.buffer.text();
         let (line_start, _) = source_line_bounds(&text, self.cursor);
         self.cursor = line_start;
@@ -534,6 +548,12 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                 Ok(Action::Redraw)
             }
             EditorAction::Backspace => {
+                // Backspace with no selection edits through history
+                // directly, so the read-only guard lives here as well
+                // as in `delete_selection`.
+                if self.refuse_read_only() {
+                    return Ok(Action::Redraw);
+                }
                 if let Some(range) = self.selection() {
                     self.delete_selection(range)?;
                 } else {
@@ -562,6 +582,9 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                 Ok(Action::Redraw)
             }
             EditorAction::Delete => {
+                if self.refuse_read_only() {
+                    return Ok(Action::Redraw);
+                }
                 if let Some(range) = self.selection() {
                     self.delete_selection(range)?;
                 } else {
@@ -627,13 +650,10 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             EditorAction::MoveHome(extend) => {
                 self.prepare_move(extend);
                 if let Some(pos) = position_of_source_snapped(&self.model, self.cursor)
-                    && let Some(byte) = source_at(
-                        &self.model,
-                        CellPosition {
-                            line: pos.line,
-                            column: 0,
-                        },
-                    )
+                    // Column 0 may be sourceless content padding, so
+                    // aim at the first source-backed cell (the same
+                    // line-start result as before padding existed).
+                    && let Some((_, byte)) = self.first_source_on_line(pos.line)
                 {
                     self.cursor = byte;
                 }

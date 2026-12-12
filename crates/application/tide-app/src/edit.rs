@@ -12,13 +12,18 @@ use tide_markdown_api::MarkdownParser;
 use tide_types::ByteOffset;
 
 use crate::App;
-use crate::types::{Action, AppError};
+use crate::types::{Action, AppError, EditorMode, FileKind};
 use crate::view::snap_to_grapheme_boundary;
 
 impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// Opens `path` in the buffer: replaces the whole contents via
     /// `buffer.replace` (not through history), clears history, and
     /// resets cursor/selection/path/saved revision, then refreshes.
+    ///
+    /// The file kind is re-derived from the new path: a code file
+    /// becomes read-only and is forced to Normal mode, a Markdown file
+    /// clears read-only and keeps the current mode. Because history is
+    /// cleared here, undo/redo need no read-only guard.
     pub(crate) fn open_file(&mut self, path: PathBuf) -> Result<(), AppError> {
         let text = std::fs::read_to_string(&path)
             .map_err(|e| AppError::Io(format!("{}: {e}", path.display())))?;
@@ -36,6 +41,16 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         }
         self.session.open(path.clone());
         self.path = Some(path);
+        // Re-derive the file kind from the newly bound path: Markdown
+        // clears read-only, code sets it. Code files never open in
+        // Insert mode (there is nothing to insert into), so the mode
+        // is forced back to Normal; Markdown keeps the current mode
+        // policy (a bound file is Normal by default).
+        self.file_kind = FileKind::from_path(self.path.as_deref());
+        self.read_only = self.file_kind == FileKind::Code;
+        if self.read_only {
+            self.mode = EditorMode::Normal;
+        }
         self.saved_revision = self.buffer.revision();
         self.refresh()?;
         // Re-opening a document this session has seen before restores
@@ -125,6 +140,11 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// when attached); for a cut, also deletes it as one undoable edit.
     /// With no selection this only annotates the status line.
     pub(crate) fn copy_or_cut(&mut self, cut: bool) -> Result<Action, AppError> {
+        // A cut is an edit; keep the read-only status hint instead of
+        // letting the "Cut N bytes" message overwrite it.
+        if cut && self.refuse_read_only() {
+            return Ok(Action::Redraw);
+        }
         let Some(range) = self.selection() else {
             self.status = "Nothing selected".to_owned();
             return Ok(Action::Redraw);
@@ -205,6 +225,9 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// them with the default `path  Ln/Col` status. This matches the
     /// existing copy/save/reload messages.
     pub(crate) fn toggle_task_at_cursor(&mut self) -> Result<Action, AppError> {
+        if self.refuse_read_only() {
+            return Ok(Action::Redraw);
+        }
         // Resolve everything needed from the (immutable) document and
         // buffer text before taking the mutable history borrow.
         let resolved = self.command_block_at_cursor().and_then(|block| {
@@ -461,8 +484,26 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         Action::Redraw
     }
 
+    /// Guards an editing or Insert-entry path against a read-only
+    /// (code) file: sets the status hint and returns `true` when the
+    /// caller must stop without touching the buffer or the mode.
+    ///
+    /// Undo/redo need no such guard: `open_file` clears history, so a
+    /// read-only file has nothing to undo.
+    pub(crate) fn refuse_read_only(&mut self) -> bool {
+        if self.read_only {
+            self.status = "Read-only: code file".to_owned();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Deletes the current selection as one undoable edit.
     pub(crate) fn delete_selection(&mut self, range: SourceRange) -> Result<(), AppError> {
+        if self.refuse_read_only() {
+            return Ok(());
+        }
         self.history
             .delete(&mut self.buffer, range, ByteOffset(self.cursor))?;
         self.cursor = range.start.get();
@@ -471,6 +512,9 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     }
 
     pub(crate) fn insert_text(&mut self, text: &str) -> Result<(), AppError> {
+        if self.refuse_read_only() {
+            return Ok(());
+        }
         if text.is_empty() {
             return Ok(());
         }

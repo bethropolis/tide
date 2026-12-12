@@ -1,11 +1,52 @@
 //! Core public types of the application layer: errors, the terminal-loop
 //! action, and the (crate-internal) fuzzy-palette state.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use tide_buffer_api::BufferError;
 use tide_history::HistoryError;
 use tide_markdown_api::ParseError;
+
+/// How the app treats the bound path: Markdown files get the rich
+/// Markdown renderer (and stay editable), everything else opens as
+/// plain, read-only source with a line-number gutter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FileKind {
+    /// Rich Markdown rendering and normal editing.
+    Markdown,
+    /// Plain source rendering (line numbers, syntax hint, hard wrap)
+    /// with editing refused.
+    Code,
+}
+
+impl FileKind {
+    /// Classifies `path` by extension (case-insensitive).
+    ///
+    /// `None` (an unnamed buffer) is Markdown: the empty buffer starts
+    /// as a Markdown scratch document. The Markdown extensions are
+    /// `md`, `markdown`, `mdown`, `mkd`, `mdx`, `mdwn`, `mdtxt`,
+    /// `mdtext` and `rmd`; a path with any other extension, or no
+    /// extension at all, is [`FileKind::Code`].
+    pub(crate) fn from_path(path: Option<&Path>) -> Self {
+        let Some(path) = path else {
+            return Self::Markdown;
+        };
+        let Some(extension) = path.extension() else {
+            return Self::Code;
+        };
+        let extension = extension.to_string_lossy();
+        if [
+            "md", "markdown", "mdown", "mkd", "mdx", "mdwn", "mdtxt", "mdtext", "rmd",
+        ]
+        .iter()
+        .any(|known| extension.eq_ignore_ascii_case(known))
+        {
+            Self::Markdown
+        } else {
+            Self::Code
+        }
+    }
+}
 
 /// Fuzzy-palette state: the query being typed, the paths it currently
 /// matches (in display order), and the selected index into `filtered`.

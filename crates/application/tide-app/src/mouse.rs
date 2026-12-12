@@ -308,13 +308,21 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
 
     /// Source byte at a body-relative cell, via hit-testing's clamped
     /// mapping (overshoot resolves to the nearest grapheme).
+    ///
+    /// A cell inside the leading sourceless content padding resolves to
+    /// the line's first source instead: the clamped mapping would
+    /// otherwise return the end of the line for a click in the left
+    /// margin.
     pub(crate) fn source_byte_at_cell(&self, column: usize, row: usize) -> Option<usize> {
-        source_at_clamped(
-            &self.model,
-            CellPosition {
-                line: self.scroll_line + row,
-                column,
-            },
-        )
+        let position = CellPosition {
+            line: self.scroll_line + row,
+            column,
+        };
+        if let Some((first_column, byte)) = self.first_source_on_line(position.line)
+            && column < first_column
+        {
+            return Some(byte);
+        }
+        source_at_clamped(&self.model, position)
     }
 }

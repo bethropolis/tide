@@ -24,8 +24,9 @@ elsewhere while the palette is open are ignored).
   with no path (empty unnamed buffer) it starts in **Insert**.
   `with_restored_session` on an app bound to a path (re)sets Normal.
   Other builders preserve the mode. Opening a file
-  (`open_file`, via palette/explorer/link) does not itself change
-  the mode or pane focus.
+  (`open_file`, via palette/explorer/link) does not change pane
+  focus; it keeps the current mode for Markdown files and forces
+  Normal for code files (they are read-only, see below).
 - Focus transitions: opening the explorer (`Ctrl+E`, or
   `with_explorer_open(true)` at startup) leaves/becomes **Document**
   focus. Closing it while explorer-focused returns focus to the
@@ -48,6 +49,33 @@ Normal (cursor/selection kept), in Normal document focus it clears
 the selection, and in the explorer pane it returns focus to the
 document without closing the sidebar. `Ctrl+Q` is the only quit key
 from the document.
+
+## File kinds and read-only code files
+
+The bound path's extension decides how the app treats it
+(`FileKind::from_path`, case-insensitive): `md`, `markdown`, `mdown`,
+`mkd`, `mdx`, `mdwn`, `mdtxt`, `mdtext` and `rmd` are **Markdown**;
+every other extension, and an extensionless path, is **Code**. An
+unnamed buffer counts as Markdown.
+
+- Markdown files use the rich renderer and stay editable.
+  `App::is_markdown()` reports this kind. Layout gets one cell of
+  left and right content padding.
+- Code files render as plain source: one source line per row with a
+  `line_number` gutter, syntax highlighting hinted by the lowercased
+  extension, and hard wrapping (`LayoutOptions::plain_text` /
+  `plain_language`). They get no left padding (the gutter is the
+  margin) and one trailing cell. Markdown syntax is literal there:
+  `#` lines are not headings and `![x](y)` is not an image slot.
+- Code files are **read-only** (`App::is_read_only()`): `open_file`
+  re-derives the kind and forces Normal mode, and
+  `refuse_read_only` blocks insertion/deletion (`insert_text`,
+  `delete_selection`, Backspace/Delete), cut, task toggling
+  (`Ctrl+T`) and every Insert entry (`i`/`a`/`I`/`A`/`o`/`O`, and the
+  Normal Enter fallback), with the status `Read-only: code file`.
+  Navigation, selections, find, outline, palette, explorer, details
+  folding and link activation remain available. Undo/redo need no
+  guard because opening a file clears history.
 
 ## Keymap
 
@@ -126,6 +154,7 @@ offsets, excluding the line terminator).
 |---|---|
 | `Up`/`k`, `Down`/`j` | Move explorer selection by one entry |
 | `PageUp` / `PageDown` | Move by one visible page (clamped) |
+| `Home` / `End` | Jump to the first / last visible entry (scroll follows) |
 | `Left`/`h` | Collapse the selected directory (ignored on a file) |
 | `Right`/`l` | Expand the selected directory (ignored on a file) |
 | `Enter` / `Space` | Activate: toggle a directory, or open a file (sidebar stays open, focus stays on the explorer) |
@@ -272,6 +301,13 @@ previous query the status says `No previous search`.
   inner text kept plain; nothing is ever executed or fetched.
 
 ## Explorer sidebar rendering
+
+The explorer starts fully collapsed: only the startup root's direct
+children are visible. `Right`/`Enter` (or clicking a directory)
+expands it, `Left` collapses it. A watcher refresh re-expands only
+directories that were expanded before and still exist in the new
+tree; newly created directories stay collapsed, and the selected
+path is preserved when it is still visible.
 
 Nerd Font file icons are on by default: explorer sidebar lines and
 fuzzy palette items are prefixed with a single-glyph icon
