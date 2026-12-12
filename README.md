@@ -208,16 +208,22 @@ are ignored while the palette is open.
 ### Mouse
 
 Mouse capture is enabled by the Crossterm terminal. Left-button only;
-middle/right buttons and hover movement are ignored.
+middle/right buttons are ignored. The explorer sidebar has a header
+row naming its root and a divider column (brighter/`┃` while the
+explorer pane is focused); its rows show tree chevrons, file-type
+icons, the active file highlighted, and a `●` marker when the active
+file has unsaved changes.
 
 | Interaction | Action |
 |---|---|
 | Left click in document | Place cursor (hit-tested against the current layout) |
 | Left drag in document | Extend selection from the press point |
 | Shift+click / Shift+drag | Extend selection from the existing anchor (or cursor) |
-| Left click in explorer sidebar | Select that row; clicking the already-selected row again activates it like Enter (toggle directory / open file) |
+| Left click in explorer sidebar | Select that row and focus the pane; clicking the already-selected row again activates it like Enter (toggle directory / open file). Clicking the header row only focuses the pane |
+| Drag the sidebar divider | Resize the sidebar (clamped between 12 columns and half the terminal width) |
+| Hover over an explorer row | Highlight that row (selection and focus unchanged) |
 | Wheel over document | Scroll 3 lines per notch (cursor does not move) |
-| Wheel over explorer sidebar | Move explorer selection by one entry |
+| Wheel over explorer sidebar | Scroll the explorer list by 3 rows per notch without moving the selection |
 | Wheel anywhere with palette open | Move palette selection by one entry |
 | Left click on a palette item | Open that file and close the palette |
 | Click on the status row | Ignored |
@@ -234,21 +240,23 @@ used. Copy/cut with no selection only updates the status line
 
 ## Watching
 
-The CLI watches the parent directory of the current file (non-recursive,
-via `notify`). When the current file changes on disk:
+The CLI watches the explorer root recursively (via `notify`), falling
+back to the current file's parent directory (non-recursive) when no
+explorer tree is wired. Events under noisy directories (`.git`,
+`target`, `node_modules`) are filtered out. Any event burst refreshes
+the explorer tree and palette file list (preserving the user's place);
+when the current file itself changes on disk:
 
 - an unmodified buffer is reloaded (`Reloaded (changed on disk)`; history
   is cleared);
 - a modified buffer is never clobbered — the status line warns
   `File changed on disk (buffer modified - not reloaded)`.
 
-Opening a file in another directory (palette/explorer) re-aims the watcher
-at the new parent. Watch failures are non-fatal: editing continues without
-auto-reload.
+Watch failures are non-fatal: editing continues without auto-reload.
 
 ## Architecture decisions
 
-- Rust 2024 / Rust 1.100.0, 37-crate Cargo workspace (see
+- Rust 2024 / Rust 1.100.0, 38-crate Cargo workspace (see
   `docs/architecture/project-architecture.md`)
 - Hybrid Markdown editing, GFM dialect (`pulldown-cmark` behind
   `tide-markdown-api`)
