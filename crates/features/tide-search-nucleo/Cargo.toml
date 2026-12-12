@@ -11,13 +11,7 @@ path = "src/lib.rs"
 
 [dependencies]
 tide_search_api = { workspace = true }
-# Direct version (not yet workspace-centralised): root Cargo.toml and
-# Cargo.lock are integrator-owned. Integrator follow-up: add
-# `nucleo_matcher = { package = "nucleo-matcher", version = "0.3.1" }`
-# to [workspace.dependencies], switch this to `workspace = true`,
-# drop `nucleo = "0.5"`, and regenerate Cargo.lock. Version matches
-# the 0.3.1 already locked transitively via `nucleo` 0.5.
-nucleo-matcher = "0.3.1"
+nucleo_matcher = { workspace = true }
 
 [lints]
 workspace = true

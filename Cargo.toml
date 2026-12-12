@@ -52,19 +52,19 @@ license = "MIT"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 crossterm = "0.29"
 crop = "0.4.3"
-pulldown_cmark = { package = "pulldown-cmark", version = "0.13.6" }
+pulldown_cmark = { package = "pulldown-cmark", version = "0.13.6", default-features = false }
 syntect = { version = "5.3.0", default-features = false, features = ["parsing", "regex-fancy", "default-syntaxes", "dump-load"] }
 ignore = "0.4"
-nucleo = "0.5"
+nucleo_matcher = { package = "nucleo-matcher", version = "0.3.1" }
 serde = { version = "1", features = ["derive"] }
 toml = "1"
 toml_edit = "0.25"
 thiserror = "2"
 anyhow = "1"
 tracing = "0.1"
-tracing-subscriber = "0.3"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 notify = "9"
-arboard = "3"
+arboard = { version = "3", default-features = false }
 usage_rs = { package = "usage-rs", version = "7" }
 unicode_segmentation = { package = "unicode-segmentation", version = "1.14" }
 unicode_width = { package = "unicode-width", version = "0.2" }

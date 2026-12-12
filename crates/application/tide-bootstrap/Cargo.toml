@@ -35,13 +35,9 @@ tide_walker_api = { workspace = true }
 tide_theme = { workspace = true }
 ratatui = { workspace = true }
 tracing = { workspace = true }
-# Logging is fmt-to-stderr only (init_logging): the `fmt` feature
-# suffices. Defaults would add `ansi` (nu-ansi-term; the builder
-# already passes with_ansi(false)), `tracing-log` (bridge never
-# installed) and `smallvec`. Integrator follow-up: centralise
-# default-features=false + features=["fmt"] in the root
-# workspace manifest and regenerate Cargo.lock.
-tracing-subscriber = { workspace = true, default-features = false, features = ["fmt"] }
+# Logging is fmt-to-stderr only (init_logging); the root manifest
+# selects just tracing-subscriber's `fmt` feature.
+tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
 tide_terminal_api = { workspace = true }

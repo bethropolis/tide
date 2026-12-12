@@ -11,13 +11,10 @@ path = "src/lib.rs"
 
 [dependencies]
 tide_clipboard_api = { workspace = true }
-# Text-only adapter: arboard's default `image-data` feature pulls the
-# `image` crate (png on Linux) for image APIs this crate never calls.
-# Integrator follow-up: centralise this feature choice in the root
-# workspace manifest (`arboard = { version = "3", default-features =
-# false }` there, plain `workspace = true` here) and regenerate
-# Cargo.lock (root manifests are integrator-owned).
-arboard = { workspace = true, default-features = false }
+# Text-only adapter: the root manifest disables arboard's default
+# `image-data` feature (it pulls the `image` crate for APIs this
+# crate never calls).
+arboard = { workspace = true }
 
 [lints]
 workspace = true
