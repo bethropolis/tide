@@ -164,6 +164,9 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                 self.refresh()?;
                 // A new height changes how many palette items fit.
                 self.ensure_palette_selection_visible();
+                // ...and how many explorer entries fit: clamp the
+                // independent sidebar scroll offset to the new page.
+                self.clamp_explorer_scroll();
                 Ok(Action::Redraw)
             }
             TerminalEvent::Paste(text) => {

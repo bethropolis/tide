@@ -135,14 +135,38 @@ navigation keys move the document, not the explorer selection.
 
 ### Mouse
 
-A sidebar click selects the clicked row, and clicking the
-already-selected row activates it like Enter (the sidebar stays
-open); it also focuses the explorer pane. A document click places
-the cursor/starts a drag exactly as before and focuses the document.
-The wheel over the sidebar focuses the explorer and moves its
-selection (Phase 5 changes the wheel to scroll without moving the
-selection); the wheel elsewhere scrolls the document by 3 lines per
-notch. Clicks on blank sidebar rows or the status row are ignored.
+Sidebar geometry (Phase 5): row 0 is the header (the tree-root
+label), entries are drawn on body rows `1..body_rows()`, and the
+last sidebar column is the divider. The entry capacity is
+`body_rows() - 1` (at least 1).
+
+- A sidebar entry click selects the entry drawn on that row
+  (mapped through the current scroll offset), and clicking the
+  already-selected row activates it like Enter (the sidebar stays
+  open); it also focuses the explorer pane. A header-row click
+  focuses the explorer without changing the selection. A document
+  click places the cursor/starts a drag exactly as before and
+  focuses the document. Clicks on blank sidebar rows or the status
+  row are ignored.
+- The explorer has an independent scroll offset (the first drawn
+  entry; see `App::explorer_scroll_offset`): the wheel over the
+  sidebar focuses the explorer and scrolls that offset by 3
+  entries without moving the selection, while keyboard navigation,
+  collapse/expand and refresh scroll it to keep the selection
+  visible. The wheel elsewhere scrolls the document by 3 lines
+  per notch.
+- Dragging the divider (press on the last sidebar column, then
+  drag) sets an explicit sidebar width
+  (`App::explorer_width_cells`, clamped to 12..terminal width/2 by
+  the shared `sidebar_width_sized`); it does not take explorer
+  keyboard focus. The explicit width survives hide/show, refresh
+  and file opens, and is reset only by the startup builder
+  `with_explorer`.
+- Pointer moves with no button held track sidebar hover
+  (`App::explorer_hovered`): moving onto an entry highlights it in
+  the overlay without changing focus, selection or the document
+  cursor, and a move that does not change the hovered entry is a
+  no-op. Hover is cleared on refresh.
 
 ### Link activation (Normal-mode Enter/Space)
 
@@ -197,8 +221,19 @@ fuzzy palette items are prefixed with a single-glyph icon
 (`tide_explorer::file_icon` / `folder_icon`; directories keep their
 trailing `/`, and an expanded directory uses the folder-open glyph).
 This requires a terminal font with Nerd Font glyphs (private-use-area
-codepoints render as one cell). To render the plain legacy names
-instead, opt out in the configuration:
+codepoints render as one cell).
+
+Phase 5 rich rows: each sidebar row is built from styled segments
+— indent and `▾`/`▸` chevrons in `explorer_guide`, directory
+names/folder icons in `explorer_dir`, file icons in an `icon_*`
+style chosen by extension (`icon_markdown`, `icon_rust`,
+`icon_config`, `icon_git`, `icon_image`, `icon_doc`, `icon_code`,
+else `icon_default`), the active file's name in
+`explorer_active_file` with a ` ●` marker in `explorer_modified`
+when it has unsaved edits. Files carry a 2-cell guide spacer where
+directories carry the chevron, so names align with icons on or
+off. To render the plain names instead (still with chevron/spacer
+alignment), opt out in the configuration:
 
 ```toml
 [editor]
@@ -225,8 +260,9 @@ Wave-2 notes (typed coordinates & shared geometry):
   into `AppError::Buffer`, because `HistoryError::OpenTransaction`
   has no buffer-error equivalent.
 - Sidebar width and palette-box placement are no longer re-derived
-  here: they come from `tide_render_model::sidebar_width` /
-  `palette_box`, the same functions the renderer draws with.
+  here: they come from `tide_render_model::sidebar_width_sized`
+  (the explicit dragged width when set) / `palette_box`, the same
+  functions the renderer draws with.
   Palette hit-testing uses `PaletteBox::first_item_row()` /
   `capacity()` / `contains_column()`, so borderless tiny boxes
   (height < 3 or width < 2) hit-test on their drawn item rows.
