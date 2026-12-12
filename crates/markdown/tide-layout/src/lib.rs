@@ -492,11 +492,14 @@ fn cells_to_u16(cells: usize) -> u16 {
 /// A block qualifies when it is a paragraph or blockquote
 /// paragraph (including quote-stamped paragraphs and the
 /// standalone-`<img>` conversion, which arrives as a paragraph)
-/// whose inlines are exactly one `Image` span with a destination.
-/// `revealed` (reveal on and cursor inside the block) declines so
-/// the existing source-lines path shows the markup; images mixed
-/// with other inline content never reach here and keep their
-/// inline alt-text rendering.
+/// whose inlines are exactly one `Image` span with a destination
+/// and whose block text is exactly that span's alt text. The text
+/// check matters because plain prose is carried by `block.text`,
+/// not by an inline span: `See ![alt](x) end` has one inline (the
+/// image) but is not a block image. `revealed` (reveal on and
+/// cursor inside the block) declines so the existing source-lines
+/// path shows the markup; images mixed with other content never
+/// reach here and keep their inline alt-text rendering.
 ///
 /// Geometry (available width `A` = `width - 2 * quote_level`):
 /// with pixels in `opts.images` (exact destination key) and mode
@@ -522,7 +525,7 @@ fn pending_image_slot(
         return None;
     }
     let span = block.inlines.first()?;
-    if block.inlines.len() != 1 || span.kind != InlineKind::Image {
+    if block.inlines.len() != 1 || span.kind != InlineKind::Image || block.text != span.text {
         return None;
     }
     let destination = span.destination.clone()?;

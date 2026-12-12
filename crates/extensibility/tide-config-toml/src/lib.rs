@@ -1004,7 +1004,12 @@ mod tests {
         };
         let text = render(&config, None).expect("renders");
         assert!(text.contains("image_mode = \"card\""), "{text}");
-        assert!(text.contains("[terminal]"), "{text}");
+        // Rendered as an inline table (same style as `editor`), not a
+        // `[terminal]` section header.
+        assert!(
+            text.contains("terminal = { kitty_graphics = true"),
+            "{text}"
+        );
         assert!(text.contains("kitty_graphics = true"), "{text}");
         assert!(text.contains("sixel = false"), "{text}");
         assert!(text.contains("osc8 = true"), "{text}");
