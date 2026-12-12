@@ -1344,45 +1344,48 @@ mod tests {
         );
         assert_counters(&cache, 1, 2, 2);
 
-        // Cursor change (reveals the bold source, changing output).
+        // Cursor change with reveal off: the cursor byte is not a
+        // layout input (rendered mode lays out every block regardless
+        // of the cursor), so this hits the base entry instead of
+        // recomputing. See `cache_cursor_move_without_reveal_hits`.
         let _ = cached_model(&mut cache, &doc, source, Some(8), &base, None, 0);
-        assert_counters(&cache, 1, 3, 3);
+        assert_counters(&cache, 2, 2, 2);
 
         // Selection change.
         let mut with_selection = base.clone();
         with_selection.selection = Some(selection);
         let _ = cached_model(&mut cache, &doc, source, None, &with_selection, None, 0);
-        assert_counters(&cache, 1, 4, 4);
+        assert_counters(&cache, 2, 3, 3);
 
         // Tab-width change.
         let mut wide_tabs = base.clone();
         wide_tabs.tab_width = 8;
         let _ = cached_model(&mut cache, &doc, source, None, &wide_tabs, None, 0);
-        assert_counters(&cache, 1, 5, 4);
+        assert_counters(&cache, 2, 4, 4);
 
         // Source change (and its document), everything else at base.
         let other_source = "Hello brave new world";
         let other_doc = parse_doc(other_source, Revision::INITIAL);
         let _ = cached_model(&mut cache, &other_doc, other_source, None, &base, None, 0);
-        assert_counters(&cache, 1, 6, 4);
+        assert_counters(&cache, 2, 5, 4);
 
         // Revision change only: same source, same blocks.
         let rev_doc = parse_doc(source, Revision(9));
         let revised = cached_model(&mut cache, &rev_doc, source, None, &base, None, 0);
         assert_eq!(revised.revision, Revision(9));
-        assert_counters(&cache, 1, 7, 4);
+        assert_counters(&cache, 2, 6, 4);
 
         // Syntax presence + epoch: highlighting the code block.
         let _ = cached_model(&mut cache, &doc, source, None, &base, Some(&highlighter), 1);
-        assert_counters(&cache, 1, 8, 4);
+        assert_counters(&cache, 2, 7, 4);
 
         // Epoch bump alone must miss even though output is unchanged.
         let _ = cached_model(&mut cache, &doc, source, None, &base, Some(&highlighter), 2);
-        assert_counters(&cache, 1, 9, 4);
+        assert_counters(&cache, 2, 8, 4);
 
         // Presence toggle at the same epoch must also miss.
         let _ = cached_model(&mut cache, &doc, source, None, &base, None, 2);
-        assert_counters(&cache, 1, 10, 4);
+        assert_counters(&cache, 2, 9, 4);
     }
 
     #[test]
@@ -1418,6 +1421,121 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(joined.contains("**brave**"), "revealed: {joined:?}");
+    }
+
+    #[test]
+    fn cache_cursor_move_without_reveal_hits() {
+        // Normal mode (`reveal_active_block == false`): layout ignores
+        // the cursor entirely, so every cursor position — including
+        // `None` and EOF — must hit the one retained entry and match
+        // direct layout. This is the Phase 6 hot path: cursor moves
+        // used to miss and re-lay-out the whole document per move.
+        let source = "Hello **brave** world\n\nSecond **block** here";
+        let doc = parse_doc(source, Revision::INITIAL);
+        let opts = LayoutOptions::new(40);
+        let second = source.find("Second").expect("second block offset");
+        let mut cache = LayoutCache::new();
+
+        for cursor in [None, Some(0), Some(8), Some(second), Some(source.len())] {
+            let _ = cached_model(&mut cache, &doc, source, cursor, &opts, None, 0);
+        }
+        assert_counters(&cache, 4, 1, 1);
+    }
+
+    #[test]
+    fn cache_cursor_move_within_block_with_reveal_hits() {
+        // Insert/reveal mode: layout depends on the cursor only
+        // through which block(s) contain it, so moves within one
+        // block hit; the retained model must still equal direct
+        // layout for each byte (asserted by `cached_model`).
+        let source = "Hello **brave** world\n\nSecond **block** here";
+        let doc = parse_doc(source, Revision::INITIAL);
+        let mut opts = LayoutOptions::new(40);
+        opts.reveal_active_block = true;
+        let mut cache = LayoutCache::new();
+
+        for cursor in [8usize, 12, 0, 20] {
+            let model = cached_model(&mut cache, &doc, source, Some(cursor), &opts, None, 0);
+            let joined = model
+                .lines
+                .iter()
+                .map(|line| line.text())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(joined.contains("**brave**"), "revealed: {joined:?}");
+            assert!(!joined.contains("**block**"), "rendered: {joined:?}");
+        }
+        assert_counters(&cache, 3, 1, 1);
+    }
+
+    #[test]
+    fn cache_cursor_move_across_blocks_with_reveal_misses() {
+        // Reveal mode: crossing into another block changes which
+        // block is revealed, so it must miss and recompute — while
+        // the end-inclusive block end still keys as inside its block,
+        // and a cursor in no block keys exactly like `None`.
+        let source = "Hello **brave** world\n\nSecond **block** here";
+        let doc = parse_doc(source, Revision::INITIAL);
+        let mut opts = LayoutOptions::new(40);
+        opts.reveal_active_block = true;
+        let second = source.find("Second").expect("second block offset");
+        let block0_end = doc.blocks[0].source.end.get();
+        let mut cache = LayoutCache::new();
+
+        let joined = |model: &RenderModel| {
+            model
+                .lines
+                .iter()
+                .map(|line| line.text())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        // Block 0 revealed.
+        let model = cached_model(&mut cache, &doc, source, Some(8), &opts, None, 0);
+        assert!(joined(&model).contains("**brave**"), "{}", joined(&model));
+        assert_counters(&cache, 0, 1, 1);
+
+        // Block 1 revealed instead: miss, and the model swaps reveals.
+        let model = cached_model(&mut cache, &doc, source, Some(second), &opts, None, 0);
+        let text = joined(&model);
+        assert!(text.contains("**block**"), "revealed: {text:?}");
+        assert!(!text.contains("**brave**"), "rendered: {text:?}");
+        assert_counters(&cache, 0, 2, 2);
+
+        // The end-inclusive end of block 0 counts as inside block 0:
+        // it hits the block-0 entry retained above.
+        let model = cached_model(&mut cache, &doc, source, Some(block0_end), &opts, None, 0);
+        assert!(joined(&model).contains("**brave**"), "{}", joined(&model));
+        assert_counters(&cache, 1, 2, 2);
+
+        // A cursor before the first block (in no block) reveals
+        // nothing and keys exactly like `None`: miss, then hit.
+        let leading_source = "\n\nHello **brave** world";
+        let leading_doc = parse_doc(leading_source, Revision::INITIAL);
+        let mut leading_cache = LayoutCache::new();
+        let model = cached_model(
+            &mut leading_cache,
+            &leading_doc,
+            leading_source,
+            Some(0),
+            &opts,
+            None,
+            0,
+        );
+        let text = joined(&model);
+        assert!(!text.contains("**"), "nothing revealed: {text:?}");
+        assert_counters(&leading_cache, 0, 1, 1);
+        let _ = cached_model(
+            &mut leading_cache,
+            &leading_doc,
+            leading_source,
+            None,
+            &opts,
+            None,
+            0,
+        );
+        assert_counters(&leading_cache, 1, 1, 1);
     }
 
     #[test]

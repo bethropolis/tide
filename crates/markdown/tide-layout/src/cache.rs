@@ -3,8 +3,9 @@
 //! Keys reuse the canonical fingerprints from `tide-markdown-api`
 //! ([`SourceFingerprint`] + [`document_fingerprint`]) — the same
 //! identities the parse cache validates against — plus layout-only
-//! inputs (cursor, [`LayoutOptions`], syntax presence/epoch). There is
-//! no second, layout-local hashing scheme to drift from the parser's.
+//! inputs (the cursor's containing blocks under reveal,
+//! [`LayoutOptions`], syntax presence/epoch). There is no second,
+//! layout-local hashing scheme to drift from the parser's.
 
 use tide_document::Document;
 use tide_markdown_api::{SourceFingerprint, document_fingerprint};
@@ -16,6 +17,29 @@ use crate::{LayoutImageMode, LayoutOptions, layout_with_syntax};
 
 /// Default number of recent layout results a [`LayoutCache`] retains.
 pub const DEFAULT_LAYOUT_CACHE_CAPACITY: usize = 4;
+
+/// The `LayoutCacheKey::cursor_blocks` component for one call: the
+/// indexes of blocks containing `cursor` when reveal is active, else
+/// empty. See the field docs for why the exact byte carries no layout
+/// information beyond containment.
+fn cursor_blocks(
+    document: &Document,
+    cursor: Option<usize>,
+    reveal_active_block: bool,
+) -> Vec<usize> {
+    if !reveal_active_block {
+        return Vec::new();
+    }
+    let Some(cursor) = cursor.map(ByteOffset) else {
+        return Vec::new();
+    };
+    document
+        .blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(index, block)| block.source.contains(cursor).then_some(index))
+        .collect()
+}
 
 /// Deterministic hash of a collapsed-details id set: the ids are
 /// sorted ascending (so set iteration order cannot affect the
@@ -95,7 +119,23 @@ pub struct CacheStats {
 struct LayoutCacheKey {
     source: SourceFingerprint,
     document_fingerprint: u64,
-    cursor: Option<ByteOffset>,
+    /// Indexes of the blocks whose source contains the cursor, when
+    /// reveal is active; empty otherwise (reveal off, no cursor, or a
+    /// cursor in no block — all three lay out identically).
+    ///
+    /// The exact cursor byte is *not* a layout input: every cursor
+    /// sink in layout (active-block reveal, collapsed-<details>
+    /// unhiding, block-image slot suppression, code-fence reveal,
+    /// table-cell reveal) tests only
+    /// `reveal_active_block && block.source.contains(cursor)`, so the
+    /// output depends on the cursor only through this containing-block
+    /// set. Keying on the byte made every Normal-mode cursor move (and
+    /// every within-block Insert-mode move) miss and re-laid-out the
+    /// whole document for an identical model. `contains` is
+    /// end-inclusive, so a cursor on a shared block boundary lists
+    /// both blocks; the separate `reveal_active_block` field below
+    /// keeps the reveal-off empty set distinct from reveal-on.
+    cursor_blocks: Vec<usize>,
     /// Width normalized with `max(1)`, matching layout's own clamping.
     width: usize,
     /// Tab width normalized with `max(1)`, matching layout's expansion.
@@ -207,6 +247,11 @@ impl LayoutCache {
     /// changes in a way that could alter output for otherwise identical
     /// inputs. `0` is a fine constant while highlighting never changes
     /// (see [`LayoutCache::layout_cached_without_syntax`]).
+    ///
+    /// The cursor contributes only its containing-block set (see the
+    /// `cursor_blocks` key field): moving it within a block —
+    /// or anywhere, when reveal is off — hits the retained entry
+    /// instead of re-laying out.
     #[must_use]
     pub fn layout_cached(
         &mut self,
@@ -220,7 +265,7 @@ impl LayoutCache {
         let key = LayoutCacheKey {
             source: SourceFingerprint::new(source, document.revision),
             document_fingerprint: document_fingerprint(document),
-            cursor: cursor.map(ByteOffset),
+            cursor_blocks: cursor_blocks(document, cursor, opts.reveal_active_block),
             width: opts.width.max(1),
             tab_width: opts.tab_width.max(1),
             reveal_active_block: opts.reveal_active_block,
