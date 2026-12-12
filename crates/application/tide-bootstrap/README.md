@@ -40,3 +40,35 @@ spawns `xdg-open` with the URL as a single argv entry (never via a
 shell); non-Unix targets leave the opener unset. Startup mode is
 Normal for an existing file and Insert with no file; Esc no longer
 quits (Ctrl+Q quits).
+
+## Dependencies
+
+`tracing-subscriber` sets `default-features = false` with only the `fmt`
+feature: the sole use is `init_logging` here — a `fmt` subscriber writing
+to stderr with a `LevelFilter` from `log_level` and `with_ansi(false)`.
+The defaults would also compile `ansi` (`nu-ansi-term`, already disabled
+at runtime by that builder call), `tracing-log` (the `log` bridge is
+never installed — no `LogTracer` anywhere in the workspace), and the
+`smallvec` feature. Phase 0 measured experiment (guide §10.7), Linux
+x86_64 against `dev` @ `886a0cf`, package counts via
+`cargo tree --edges normal --prefix none | sort -u`:
+
+- Workspace and `tide-cli` graphs: **221 → 219** unique packages; this
+  crate's subtree **209 → 207**. `nu-ansi-term` and `tracing-log` leave
+  the graph entirely (their only path was `tracing-subscriber →
+  tide-bootstrap`); the local `Cargo.lock` also drops the now-
+  unreferenced `valuable` entry. The `smallvec` and `log` packages
+  remain via other crates (`parking_lot_core`, `arboard`, `mio`,
+  `ignore`) — only tracing-subscriber's feature use of them goes.
+- `tide` release binary: 8,620,736 → 8,590,712 bytes (−30,024, −0.35%);
+  `--help` exits 0 before and after.
+- Behaviour unchanged: ANSI output was already off, and no `log`-bridge
+  installation exists to lose. The `env-filter`, `json`, and `valuable`
+  features were not enabled before and remain off.
+
+The feature choice lives on this crate's dependency line for now; the
+integrator should centralise it in the root workspace manifest
+(`tracing-subscriber = { version = "0.3", default-features = false,
+features = ["fmt"] }`) and regenerate `Cargo.lock` (root manifests are
+integrator-owned; the local lock is deliberately left untouched in this
+slice).

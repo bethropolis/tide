@@ -11,6 +11,11 @@
 //! path helpers the CLI persists through. Other concrete providers
 //! (clipboard, search, syntax, vfs, walker, watcher) stay private
 //! wiring details selected inside `build_app_with_config`.
+//!
+//! Logging uses only `tracing-subscriber`'s `fmt` feature (stderr,
+//! `with_ansi(false)` in `init_logging`); the default `ansi` and
+//! `tracing-log` features stay disabled — see `Cargo.toml` and the
+//! crate README.
 
 pub use tide_app::{Action, AppError};
 pub use tide_session::{Session, default_session_path};
