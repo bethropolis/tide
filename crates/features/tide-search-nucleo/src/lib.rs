@@ -1,24 +1,28 @@
-//! `nucleo`-backed implementation of the [`FuzzyMatcher`] contract.
+//! `nucleo-matcher`-backed implementation of the [`FuzzyMatcher`]
+//! contract.
 //!
 //! Matching itself is synchronous and in-process: the low-level
-//! `nucleo` matcher engine scores each item on the calling thread
-//! instead of using `nucleo`'s background worker pool. That keeps the
-//! adapter deterministic and simple for interactive-sized item lists;
-//! a streaming/large-list consumer can layer the async `nucleo`
-//! worker on top of the same [`tide_search_api`] contract later.
+//! `nucleo-matcher` engine (the sync core that the `nucleo` crate
+//! re-exports) scores each item on the calling thread instead of
+//! using `nucleo`'s background worker pool, so this adapter pulls
+//! in neither `rayon` nor the async worker. That keeps it
+//! deterministic and simple for interactive-sized item lists; a
+//! streaming/large-list consumer can layer the async `nucleo`
+//! worker on top of the same [`tide_search_api`] contract later
+//! (reintroducing the `nucleo` provider behind this crate boundary).
 
 #![forbid(unsafe_code)]
 
 use std::cmp::Reverse;
 use std::sync::Mutex;
 
-use nucleo::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
-use nucleo::{Config, Matcher as EngineMatcher, Utf32Str};
+use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
+use nucleo_matcher::{Config, Matcher as EngineMatcher, Utf32Str};
 use tide_search_api::{FuzzyMatch, FuzzyMatcher, unfiltered_matches};
 
-/// Fuzzy matcher backed by the `nucleo` crate.
+/// Fuzzy matcher backed by the `nucleo-matcher` crate.
 ///
-/// The `nucleo` engine carries ~135 KiB of reusable scratch state, so
+/// The `nucleo-matcher` engine carries ~135 KiB of reusable scratch state, so
 /// one engine is kept behind a mutex and reused across searches
 /// instead of being rebuilt per query. Searches serialise on that
 /// mutex; each individual match is allocation-light.
@@ -28,7 +32,7 @@ pub struct NucleoFuzzyMatcher {
 }
 
 impl NucleoFuzzyMatcher {
-    /// Creates a matcher with `nucleo`'s default configuration
+    /// Creates a matcher with `nucleo-matcher`'s default configuration
     /// (case-smart: a lowercase query ignores case, an uppercase
     /// letter in the query makes that letter case-sensitive;
     /// diacritics in items are normalised for ASCII queries).
@@ -49,7 +53,7 @@ impl FuzzyMatcher for NucleoFuzzyMatcher {
         // `Pattern::new` (not `parse`): whitespace splits the query
         // into independently matched fuzzy words, but characters such
         // as `^`, `$`, `!` and `'` in the query are literal text, not
-        // nucleo pattern syntax.
+        // nucleo-matcher pattern syntax.
         let pattern = Pattern::new(
             query,
             CaseMatching::Smart,
@@ -75,7 +79,7 @@ impl FuzzyMatcher for NucleoFuzzyMatcher {
             let Some(score) = pattern.indices(haystack, &mut engine, &mut char_indices) else {
                 continue;
             };
-            // nucleo reports matched *character* positions; convert
+            // nucleo-matcher reports matched *character* positions; convert
             // them to UTF-8 byte offsets of those characters by
             // walking the item once (no per-item offset table).
             let mut char_positions: Vec<usize> = char_indices.iter().map(|&c| c as usize).collect();
@@ -99,7 +103,7 @@ impl FuzzyMatcher for NucleoFuzzyMatcher {
             });
         }
 
-        // nucleo scores an exact match and a longer prefix match
+        // nucleo-matcher scores an exact match and a longer prefix match
         // equally (trailing characters are unpenalised), so break
         // ties toward the shorter item: exact beats prefix.
         if results.len() > 1 {
@@ -341,7 +345,7 @@ mod tests {
     #[test]
     fn best_match_tie_breaks_by_shorter_then_earlier_via_real_matcher() {
         let matcher = NucleoFuzzyMatcher::new();
-        // nucleo scores `foo` and `foobar` equally; the shorter item
+        // nucleo-matcher scores `foo` and `foobar` equally; the shorter item
         // wins, and between the two identical `foo` items the earlier
         // position wins.
         let items = ["foobar", "foo", "foo"];
@@ -357,5 +361,31 @@ mod tests {
         );
         assert!(matcher.best_match("zzz", &items).is_none());
         assert!(matcher.best_match("foo", &[]).is_none());
+    }
+
+    #[test]
+    fn multi_word_indices_merge_sorted_without_duplicates() {
+        // `Pattern::indices` appends per-atom indices in query order
+        // (here "beta" before "alpha"); the adapter must present one
+        // sorted, deduplicated list of byte offsets into the item.
+        let matcher = NucleoFuzzyMatcher::new();
+        let items = ["alpha beta"];
+        let matches = matcher.search("beta alpha", &items);
+        assert_eq!(matches.len(), 1, "{matches:?}");
+        assert_eq!(matches[0].index, 0);
+        // "alpha" = bytes 0..5, " " = 5, "beta" = 6..10.
+        assert_eq!(
+            matches[0].matched_indices,
+            vec![0, 1, 2, 3, 4, 6, 7, 8, 9],
+            "{matches:?}"
+        );
+        // Every reported offset starts a char of the matched word it
+        // belongs to, never the separator or a mid-char position.
+        let hit: String = matches[0]
+            .matched_indices
+            .iter()
+            .map(|&b| items[0][b..].chars().next().expect("char boundary"))
+            .collect();
+        assert_eq!(hit, "alphabeta");
     }
 }
