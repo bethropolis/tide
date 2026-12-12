@@ -199,8 +199,10 @@ session document may still open, but does not move the root). Built via
 the `ignore`-backed walker with a single-level filesystem fallback, and
 rebuilt whenever the file watcher reports a change in that directory
 (collapsed/expanded state and selection are preserved; new directories
-start expanded). Directories start expanded. Opening a file from the
-sidebar leaves it open.
+start collapsed). Subdirectories start collapsed: only the root's direct
+children are shown until you expand a directory (Enter/Right/click), and
+the sidebar scrolls independently of the selection. Opening a file from
+the sidebar leaves it open.
 
 | Key | Action (while explorer pane is focused) |
 |---|---|
@@ -299,6 +301,18 @@ the system clipboard when it yields non-empty text, otherwise from the
 internal yank buffer. With no display backend the internal buffer alone is
 used. Copy/cut with no selection only updates the status line
 (`Nothing selected`).
+
+## File kinds
+
+Markdown files (`.md`, `.markdown`, `.mdown`, `.mkd`, `.mdx`, `.mdwn`,
+`.mdtxt`, `.mdtext`, `.rmd`) get the full hybrid rendering: rich layout in
+Normal mode, source reveal while editing, images, tables, details and
+search. Every other file (`.sh`, `.rs`, `.json`, `.txt`, extensionless
+scripts, …) opens as **plain source**: no Markdown interpretation, a
+line-number gutter, syntax highlighting by extension, hard wrapping, and
+**read-only Normal mode** (navigation, find, outline, palette and the
+explorer still work; edits and Insert mode are refused with a status
+hint). An unnamed buffer is treated as Markdown.
 
 ## Watching
 
