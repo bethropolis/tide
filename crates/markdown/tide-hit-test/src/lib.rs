@@ -5,12 +5,15 @@
 //! per-grapheme source mapping carried by the render model. Source byte
 //! offsets are never conflated with grapheme indexes or cell columns.
 //!
-//! Module map: [`lookup`] (cell -> source) and [`position`]
-//! (source -> cell).
+//! Module map: [`lookup`] (cell -> source), [`position`]
+//! (source -> cell) and [`index`] (the binary-search
+//! [`SourceIndex`] over the same snapped lookup).
 
+mod index;
 mod lookup;
 mod position;
 
+pub use index::SourceIndex;
 pub use lookup::{source_at, source_at_clamped, source_range_at};
 pub use position::{position_of_source, position_of_source_snapped};
 
@@ -579,5 +582,306 @@ mod tests {
             position_of_source(&rendered, folder_icon),
             Some(CellPosition { line: 0, column: 0 })
         );
+    }
+
+    /// Asserts the indexed snapped lookup equals the linear one for
+    /// every byte offset of a fixture whose source is `source_len`
+    /// bytes long, plus past-the-end offsets.
+    fn assert_indexed_snapped_matches_linear(m: &RenderModel, source_len: usize) {
+        let index = SourceIndex::build(m);
+        assert_eq!(index.line_count(), index.len(), "accessor alias");
+        for byte in 0..=source_len {
+            assert_eq!(
+                index.position_of_source_snapped_indexed(m, byte),
+                position_of_source_snapped(m, byte),
+                "byte {byte} of {source_len}"
+            );
+        }
+        for byte in [source_len + 1, source_len + 2, source_len + 101] {
+            assert_eq!(
+                index.position_of_source_snapped_indexed(m, byte),
+                position_of_source_snapped(m, byte),
+                "past-end byte {byte} of {source_len}"
+            );
+        }
+    }
+
+    #[test]
+    fn indexed_snapped_matches_linear_plain_wrapped_prose() {
+        let source = "Alpha beta gamma delta epsilon zeta eta theta iota \
+                      kappa lambda mu nu xi omicron pi rho sigma tau.";
+        let m = model(source, None, 20);
+        assert!(m.lines.len() > 1, "fixture must actually wrap: {m:?}");
+        assert_indexed_snapped_matches_linear(&m, source.len());
+    }
+
+    #[test]
+    fn indexed_snapped_matches_linear_heading_and_code_card() {
+        let source = "# Title\n\n```rust\nfn main() { println!(\"hi\"); }\nlet x = 1;\n```\n\nAfter **bold** text.";
+        let m = model(source, None, 40);
+        assert_indexed_snapped_matches_linear(&m, source.len());
+    }
+
+    #[test]
+    fn indexed_snapped_matches_linear_bordered_table() {
+        let source = "| Name | Value |\n|---|---|\n| alpha | 1 |\n| beta | 22 |\n\nAfter.";
+        let m = model(source, None, 40);
+        assert_indexed_snapped_matches_linear(&m, source.len());
+    }
+
+    #[test]
+    fn indexed_snapped_matches_linear_collapsed_details() {
+        let source = "<details>\n<summary>Title</summary>\n\nBody text that is hidden.\n\n</details>\n\nAfter.";
+        let doc = PulldownParser::new()
+            .parse(source, Revision::INITIAL)
+            .expect("parse");
+        let mut opts = LayoutOptions::new(40);
+        opts.collapsed_details = [1].into_iter().collect();
+        let m = layout(&doc, source, None, opts);
+        // The body is really hidden in this fixture.
+        assert!(
+            !m.lines.iter().any(|line| line.text().contains("hidden")),
+            "{m:?}"
+        );
+        assert_indexed_snapped_matches_linear(&m, source.len());
+    }
+
+    #[test]
+    fn indexed_snapped_matches_linear_block_image_slot() {
+        let source = "Before.\n\n![alt text](img.png)\n\nAfter **bold**.";
+        let m = model(source, None, 40);
+        assert!(!m.images.is_empty(), "fixture must slot the image: {m:?}");
+        assert_indexed_snapped_matches_linear(&m, source.len());
+    }
+
+    #[test]
+    fn indexed_snapped_matches_linear_emoji_cjk_and_combining_widths() {
+        let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+        let flag = "\u{1f1fa}\u{1f1f8}";
+        let source =
+            format!("a {family} x {flag} y \u{4e16}\u{754c} e\u{301}clair \u{4e2d}\u{6587} done");
+        let rendered = model(&source, None, 12);
+        assert_indexed_snapped_matches_linear(&rendered, source.len());
+        // Revealed (cursor inside), where the same grapheme sources
+        // lay out verbatim instead of wrapped-rendered.
+        let revealed = model(&source, Some(0), 12);
+        assert_indexed_snapped_matches_linear(&revealed, source.len());
+    }
+
+    #[test]
+    fn indexed_snapped_matches_linear_markup_gaps() {
+        let source = "a **b** c and [link](https://example.com) end";
+        let m = model(source, None, 40);
+        assert_indexed_snapped_matches_linear(&m, source.len());
+        // Revealed block: the `**` bytes are real graphemes then.
+        let b = source.find('b').expect("b");
+        let revealed = model(source, Some(b), 40);
+        assert_indexed_snapped_matches_linear(&revealed, source.len());
+        // Heading markup (`# `) is a gap in rendered mode too.
+        let heading_source = "# Title **bold**\n\nSome [link](https://example.com) text.";
+        let heading = model(heading_source, None, 40);
+        assert_indexed_snapped_matches_linear(&heading, heading_source.len());
+    }
+
+    #[test]
+    fn source_index_build_skips_spanless_and_sourceless_lines() {
+        use tide_render_model::{Line, Span};
+        use tide_types::SourceRange;
+        let range = |start: usize, end: usize| SourceRange {
+            start: tide_types::ByteOffset(start),
+            end: tide_types::ByteOffset(end),
+        };
+        let mut m = RenderModel::new(Revision::INITIAL, 40);
+        m.lines = vec![
+            // Line 0: sourced.
+            Line::with_spans(vec![Span::new(
+                "ab",
+                "text",
+                vec![range(0, 1), range(1, 2)],
+            )]),
+            // Line 1: spanless (e.g. a block-image placeholder).
+            Line::new(),
+            // Line 2: spans present but no grapheme sources.
+            Line::with_spans(vec![Span::new("cd", "text", Vec::new())]),
+            // Line 3: sourced again.
+            Line::with_spans(vec![Span::new(
+                "ef",
+                "text",
+                vec![range(5, 6), range(6, 7)],
+            )]),
+        ];
+        let index = SourceIndex::build(&m);
+        assert_eq!(index.len(), 2, "only the two sourced lines are indexed");
+        assert_eq!(index.line_count(), 2);
+        assert!(!index.is_empty());
+        assert!(!index.uses_linear_fallback());
+        // Line indexes are preserved across the skipped lines: the
+        // gap bytes (2..5) snap forward to line 3.
+        for byte in 0..=8 {
+            assert_eq!(
+                index.position_of_source_snapped_indexed(&m, byte),
+                position_of_source_snapped(&m, byte),
+                "byte {byte}"
+            );
+        }
+        assert_eq!(
+            index.position_of_source_snapped_indexed(&m, 3),
+            Some(CellPosition { line: 3, column: 0 })
+        );
+    }
+
+    #[test]
+    fn source_index_empty_model_has_no_entries() {
+        let m = RenderModel::new(Revision::INITIAL, 80);
+        let index = SourceIndex::build(&m);
+        assert_eq!(index.len(), 0);
+        assert_eq!(index.line_count(), 0);
+        assert!(index.is_empty());
+        assert_eq!(index.position_of_source_snapped_indexed(&m, 0), None);
+        assert_eq!(index.position_of_source_snapped_indexed(&m, 99), None);
+    }
+
+    #[test]
+    fn indexed_snapped_boundary_sourcemap_and_sourceless_grapheme() {
+        use tide_render_model::{Line, Span};
+        use tide_types::SourceRange;
+        // Hand-built monotonic model pinning the boundary rules the
+        // binary search must reproduce:
+        // - line 0 "ab" covers 0..1, 10..11 (bytes 1..10 are a gap);
+        // - line 1 has a sourceless "x" (occupying column 0) before
+        //   "cd" covering 11..12, 12..13, so byte 11 is both line
+        //   0's end and line 1's first mapped start.
+        let range = |start: usize, end: usize| SourceRange {
+            start: tide_types::ByteOffset(start),
+            end: tide_types::ByteOffset(end),
+        };
+        let mut m = RenderModel::new(Revision::INITIAL, 40);
+        m.lines = vec![
+            Line::with_spans(vec![Span::new(
+                "ab",
+                "text",
+                vec![range(0, 1), range(10, 11)],
+            )]),
+            Line::with_spans(vec![
+                Span::new("x", "text", Vec::new()),
+                Span::new("cd", "text", vec![range(11, 12), range(12, 13)]),
+            ]),
+        ];
+        let index = SourceIndex::build(&m);
+        assert!(
+            !index.uses_linear_fallback(),
+            "synthetic model is monotonic"
+        );
+        for byte in 0..=14 {
+            assert_eq!(
+                index.position_of_source_snapped_indexed(&m, byte),
+                position_of_source_snapped(&m, byte),
+                "byte {byte}"
+            );
+        }
+        // Gap byte snaps to the next grapheme in the same line.
+        assert_eq!(
+            index.position_of_source_snapped_indexed(&m, 5),
+            Some(CellPosition { line: 0, column: 1 })
+        );
+        // Shared boundary: line 0's end-of-line wins over line 1's
+        // first grapheme.
+        assert_eq!(
+            index.position_of_source_snapped_indexed(&m, 11),
+            Some(CellPosition { line: 0, column: 2 })
+        );
+        // The sourceless "x" still occupies column 0 of line 1, so
+        // "c" is at column 1 and "d" (byte 12) at column 2.
+        assert_eq!(
+            index.position_of_source_snapped_indexed(&m, 12),
+            Some(CellPosition { line: 1, column: 2 })
+        );
+        assert_eq!(
+            index.position_of_source_snapped_indexed(&m, 13),
+            Some(CellPosition { line: 1, column: 3 })
+        );
+        assert_eq!(index.position_of_source_snapped_indexed(&m, 14), None);
+    }
+
+    #[test]
+    fn indexed_snapped_handles_excess_sources_through_end_of_line() {
+        use tide_render_model::{Line, Span};
+        use tide_types::SourceRange;
+        // One grapheme, two sources: the second is beyond the
+        // grapheme count, so only the linear end-of-line check can
+        // see it (byte 6). The flat build sequence is monotonic, so
+        // the indexed path must reproduce exactly that.
+        let mut m = RenderModel::new(Revision::INITIAL, 40);
+        m.lines = vec![Line::with_spans(vec![Span::new(
+            "a",
+            "text",
+            vec![
+                SourceRange {
+                    start: tide_types::ByteOffset(0),
+                    end: tide_types::ByteOffset(1),
+                },
+                SourceRange {
+                    start: tide_types::ByteOffset(5),
+                    end: tide_types::ByteOffset(6),
+                },
+            ],
+        )])];
+        let index = SourceIndex::build(&m);
+        assert!(!index.uses_linear_fallback());
+        for byte in 0..=7 {
+            assert_eq!(
+                index.position_of_source_snapped_indexed(&m, byte),
+                position_of_source_snapped(&m, byte),
+                "byte {byte}"
+            );
+        }
+        assert_eq!(
+            index.position_of_source_snapped_indexed(&m, 6),
+            Some(CellPosition { line: 0, column: 1 })
+        );
+        assert_eq!(index.position_of_source_snapped_indexed(&m, 5), None);
+    }
+
+    #[test]
+    fn source_index_falls_back_for_nonmonotonic_table_shaped_model() {
+        use tide_render_model::{Line, Span};
+        use tide_types::SourceRange;
+        // Bordered-table shape: border graphemes are points at the
+        // first cell's start (byte 10), interleaved with cell
+        // sources that run past it. Scan-order starts decrease, so
+        // the index must fall back to the linear scan.
+        let point = |at: usize| SourceRange::point(tide_types::ByteOffset(at));
+        let range = |start: usize, end: usize| SourceRange {
+            start: tide_types::ByteOffset(start),
+            end: tide_types::ByteOffset(end),
+        };
+        let mut m = RenderModel::new(Revision::INITIAL, 40);
+        m.lines = vec![
+            Line::with_spans(vec![Span::new(
+                "top",
+                "table_border",
+                vec![point(10), point(10), point(10)],
+            )]),
+            Line::with_spans(vec![
+                Span::new("\u{2502}", "table_border", vec![point(10)]),
+                Span::new("ab", "table", vec![range(10, 11), range(11, 12)]),
+                Span::new("\u{2502}", "table_border", vec![point(10)]),
+            ]),
+            Line::with_spans(vec![Span::new(
+                "bot",
+                "table_border",
+                vec![point(10), point(10), point(10)],
+            )]),
+        ];
+        let index = SourceIndex::build(&m);
+        assert!(index.uses_linear_fallback());
+        for byte in 0..=13 {
+            assert_eq!(
+                index.position_of_source_snapped_indexed(&m, byte),
+                position_of_source_snapped(&m, byte),
+                "byte {byte}"
+            );
+        }
+        assert_eq!(index.position_of_source_snapped_indexed(&m, 999), None);
     }
 }

@@ -1,6 +1,11 @@
 //! Source -> cell lookups: [`position_of_source`] and its snapping
 //! variant [`position_of_source_snapped`]. Widths are terminal cells
 //! measured exactly as layout measures them (see [`crate::lookup`]).
+//!
+//! The per-line helpers below are the single-line slices of the
+//! linear scans; the indexed lookup in [`crate::index`] reuses them
+//! for its candidate line(s) so indexed and linear results cannot
+//! drift apart in how a line is interpreted.
 
 use tide_render_model::RenderModel;
 use tide_types::ByteOffset;
@@ -8,50 +13,102 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{CellPosition, grapheme_width};
 
+/// Exact position within one line: the first grapheme whose source
+/// contains `byte` (end inclusive for zero-length point sources, so
+/// a cursor at a point sits before that grapheme), or — failing
+/// that — the end-of-line position when `byte` is exactly the end
+/// of the line's last mapped grapheme. This is precisely the part
+/// of [`position_of_source`] attributable to a single line, in the
+/// same order (grapheme scan first, end-of-line check second).
+pub(crate) fn exact_position_in_line(
+    model: &RenderModel,
+    line_index: usize,
+    byte: usize,
+) -> Option<CellPosition> {
+    let line = model.lines.get(line_index)?;
+    let byte = ByteOffset(byte);
+    let mut column = 0usize;
+    for span in &line.spans {
+        for (i, grapheme) in span.text.graphemes(true).enumerate() {
+            let width = grapheme_width(grapheme);
+            let Some(source) = span.grapheme_sources.get(i).copied() else {
+                // Sourceless graphemes still occupy cells.
+                column += width;
+                continue;
+            };
+            if byte >= source.start && byte < source.end {
+                return Some(CellPosition {
+                    line: line_index,
+                    column,
+                });
+            }
+            if byte == source.end && source.start == source.end {
+                return Some(CellPosition {
+                    line: line_index,
+                    column,
+                });
+            }
+            column += width;
+        }
+    }
+    // Cursor exactly at the end of the line's last grapheme.
+    let last_end = line
+        .spans
+        .iter()
+        .flat_map(|s| s.grapheme_sources.iter())
+        .last()
+        .map(|r| r.end);
+    if last_end == Some(byte) {
+        return Some(CellPosition {
+            line: line_index,
+            column,
+        });
+    }
+    None
+}
+
+/// First position strictly after `byte` within one line: the first
+/// grapheme whose source starts after `byte`, with the columns of
+/// any preceding (including sourceless) graphemes accounted. This
+/// is precisely the per-line step of the snapping half of
+/// [`position_of_source_snapped`].
+pub(crate) fn first_position_after_in_line(
+    model: &RenderModel,
+    line_index: usize,
+    byte: usize,
+) -> Option<CellPosition> {
+    let line = model.lines.get(line_index)?;
+    let byte = ByteOffset(byte);
+    let mut column = 0usize;
+    for span in &line.spans {
+        for (i, grapheme) in span.text.graphemes(true).enumerate() {
+            let width = grapheme_width(grapheme);
+            let Some(source) = span.grapheme_sources.get(i).copied() else {
+                // Sourceless graphemes still occupy cells.
+                column += width;
+                continue;
+            };
+            if source.start > byte {
+                return Some(CellPosition {
+                    line: line_index,
+                    column,
+                });
+            }
+            column += width;
+        }
+    }
+    None
+}
+
 /// Visual position of source byte `byte`, if the model covers it.
 ///
 /// Finds the first grapheme whose source range contains `byte` (end
 /// inclusive, so a cursor at a grapheme boundary sits before that grapheme).
 #[must_use]
 pub fn position_of_source(model: &RenderModel, byte: usize) -> Option<CellPosition> {
-    let byte = ByteOffset(byte);
-    for (line_index, line) in model.lines.iter().enumerate() {
-        let mut column = 0usize;
-        for span in &line.spans {
-            for (i, grapheme) in span.text.graphemes(true).enumerate() {
-                let width = grapheme_width(grapheme);
-                let Some(source) = span.grapheme_sources.get(i).copied() else {
-                    // Sourceless graphemes still occupy cells.
-                    column += width;
-                    continue;
-                };
-                if byte >= source.start && byte < source.end {
-                    return Some(CellPosition {
-                        line: line_index,
-                        column,
-                    });
-                }
-                if byte == source.end && source.start == source.end {
-                    return Some(CellPosition {
-                        line: line_index,
-                        column,
-                    });
-                }
-                column += width;
-            }
-        }
-        // Cursor exactly at the end of the line's last grapheme.
-        let last_end = line
-            .spans
-            .iter()
-            .flat_map(|s| s.grapheme_sources.iter())
-            .last()
-            .map(|r| r.end);
-        if last_end == Some(byte) {
-            return Some(CellPosition {
-                line: line_index,
-                column,
-            });
+    for line_index in 0..model.lines.len() {
+        if let Some(position) = exact_position_in_line(model, line_index, byte) {
+            return Some(position);
         }
     }
     None
@@ -68,28 +125,12 @@ pub fn position_of_source(model: &RenderModel, byte: usize) -> Option<CellPositi
 /// Bytes inside a grapheme resolve exactly as in [`position_of_source`].
 #[must_use]
 pub fn position_of_source_snapped(model: &RenderModel, byte: usize) -> Option<CellPosition> {
-    let byte = ByteOffset(byte);
-    if let Some(pos) = position_of_source(model, byte.get()) {
+    if let Some(pos) = position_of_source(model, byte) {
         return Some(pos);
     }
-    for (line_index, line) in model.lines.iter().enumerate() {
-        let mut column = 0usize;
-        for span in &line.spans {
-            for (i, grapheme) in span.text.graphemes(true).enumerate() {
-                let width = grapheme_width(grapheme);
-                let Some(source) = span.grapheme_sources.get(i).copied() else {
-                    // Sourceless graphemes still occupy cells.
-                    column += width;
-                    continue;
-                };
-                if source.start > byte {
-                    return Some(CellPosition {
-                        line: line_index,
-                        column,
-                    });
-                }
-                column += width;
-            }
+    for line_index in 0..model.lines.len() {
+        if let Some(position) = first_position_after_in_line(model, line_index, byte) {
+            return Some(position);
         }
     }
     None

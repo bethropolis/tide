@@ -87,6 +87,26 @@ pub struct App<B: TextBuffer, P: MarkdownParser> {
     /// cached layout computed under a different highlighter is never
     /// reused. `LayoutCache` cannot hash an opaque `&dyn` highlighter.
     pub(crate) syntax_epoch: u64,
+    /// Binary-search index over `model`'s lines for snapped cursor
+    /// lookups, rebuilt from the freshly laid-out model at the end
+    /// of every successful `refresh` (the two are always replaced
+    /// together, so the index never describes a stale model).
+    /// `None` before the first successful layout; cursor mapping
+    /// then uses the linear lookup in `tide-hit-test`.
+    pub(crate) source_index: Option<tide_hit_test::SourceIndex>,
+    /// Snapshot of the buffer text at `cached_source_revision`,
+    /// shared behind `Arc` so a `refresh` whose revision is
+    /// unchanged reuses it instead of cloning the whole buffer
+    /// again (see `refresh` in `view` for the validity contract
+    /// and its byte-length guard). Holds at most one stale copy of
+    /// the document between an edit and the next `refresh`.
+    pub(crate) cached_source: Arc<str>,
+    /// Buffer revision `cached_source` was taken at, if any.
+    pub(crate) cached_source_revision: Option<Revision>,
+    /// `refresh` consultations served from `cached_source`.
+    pub(crate) source_cache_hits: u64,
+    /// `refresh` consultations that re-snapshotted the buffer.
+    pub(crate) source_cache_misses: u64,
     /// Parse-local `<details>` ids currently collapsed (folded).
     /// Session-volatile view state only: toggling never edits the
     /// buffer, and the ids are re-derived from each parse (they are
@@ -214,6 +234,11 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             syntax: None,
             layout_cache: LayoutCache::new(),
             syntax_epoch: 0,
+            source_index: None,
+            cached_source: Arc::from(""),
+            cached_source_revision: None,
+            source_cache_hits: 0,
+            source_cache_misses: 0,
             collapsed_details: HashSet::new(),
             session,
             workspace: Workspace::new(),
@@ -381,6 +406,16 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     #[must_use]
     pub fn parse_cache_stats(&self) -> ParseCacheStats {
         self.parser.stats()
+    }
+
+    /// Cumulative source-cache hit/miss evidence as
+    /// `(hits, misses)` over `refresh` consultations (for
+    /// tests/diagnostics; read-through uses outside `refresh`, e.g.
+    /// `cursor_line_col`, do not count). Mirrors
+    /// [`App::layout_cache_stats`]/[`App::parse_cache_stats`].
+    #[must_use]
+    pub fn source_cache_stats(&self) -> (u64, u64) {
+        (self.source_cache_hits, self.source_cache_misses)
     }
 
     /// Attaches typed configuration (builder style) and re-lays out so

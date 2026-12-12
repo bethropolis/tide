@@ -10,6 +10,10 @@ the render model.
 
 - `lookup` — cell -> source (`source_at`, `source_range_at`, `source_at_clamped`)
 - `position` — source -> cell (`position_of_source`, `position_of_source_snapped`)
+- `index` — binary-search `SourceIndex` for the snapped lookup;
+  provably identical to the linear function on monotonic models,
+  linear fallback on non-monotonic ones (bordered tables, code
+  cards; see the module docs)
 
 ## Coordinates
 

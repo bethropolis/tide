@@ -1507,6 +1507,93 @@ fn parse_cache_hits_on_unchanged_refresh_and_misses_after_edit() {
 }
 
 #[test]
+fn source_cache_hits_on_cursor_move_refresh_and_misses_after_edit() {
+    let mut app = make_app("hello world");
+    // (hits, misses): the initial layout in new() snapshots once.
+    let after_new = app.source_cache_stats();
+    assert_eq!(
+        after_new,
+        (0, 1),
+        "initial snapshot in new(): {after_new:?}"
+    );
+    assert_eq!(app.view().cursor, Some((0, 0)));
+
+    // A cursor move refreshes without changing the revision, so
+    // the cached source snapshot is reused (no new miss), and the
+    // view cursor reflects the move exactly as the linear lookup
+    // would place it.
+    app.handle_event(key(KC::Right)).expect("right");
+    let after_move = app.source_cache_stats();
+    assert_eq!(after_move.0, after_new.0 + 1, "{after_move:?}");
+    assert_eq!(after_move.1, after_new.1, "{after_move:?}");
+    assert_eq!(app.cursor_byte(), 1);
+    assert_eq!(app.view().cursor, Some((0, 1)));
+
+    // An unchanged refresh hits again, and rebuilding the source
+    // index from the same model does not move the cursor.
+    let cursor_before = app.view().cursor;
+    app.refresh().expect("unchanged refresh");
+    let after_hit = app.source_cache_stats();
+    assert_eq!(after_hit.0, after_move.0 + 1, "{after_hit:?}");
+    assert_eq!(after_hit.1, after_move.1, "{after_hit:?}");
+    assert_eq!(app.view().cursor, cursor_before);
+
+    // An edit bumps the revision: the next refresh misses,
+    // re-snapshots, and parses/lays out the new text.
+    app.handle_event(key(KC::Char('!'))).expect("type");
+    let after_edit = app.source_cache_stats();
+    assert_eq!(after_edit.1, after_hit.1 + 1, "{after_edit:?}");
+    assert_eq!(after_edit.0, after_hit.0, "{after_edit:?}");
+    assert_eq!(app.buffer_text(), "h!ello world");
+    assert_eq!(app.view().model.lines[0].text(), "h!ello world");
+    // Status line/col comes from the new snapshot (insert mode
+    // reveals the block, cursor rests after the inserted '!').
+    assert!(
+        app.status().contains("Ln 1, Col 3"),
+        "status: {}",
+        app.status()
+    );
+}
+
+#[test]
+fn source_cache_misses_after_external_reload() {
+    let dir = unique_temp_dir("source-cache-external");
+    let path = dir.join("note.md");
+    std::fs::write(&path, "one\n").expect("seed");
+    let mut app = App::new(
+        CropBuffer::from_text("one\n"),
+        PulldownParser::new(),
+        Some(path.clone()),
+        40,
+        10,
+    )
+    .expect("app");
+    let after_new = app.source_cache_stats();
+    assert_eq!(
+        after_new,
+        (0, 1),
+        "initial snapshot in new(): {after_new:?}"
+    );
+
+    std::fs::write(&path, "x\n").expect("external edit");
+    app.handle_external_change().expect("reload");
+    assert_eq!(app.buffer_text(), "x\n");
+    // The reload replaces the buffer (new revision) before its
+    // refresh, so that refresh misses and stores the new text.
+    let after_reload = app.source_cache_stats();
+    assert_eq!(after_reload.1, after_new.1 + 1, "{after_reload:?}");
+    assert_eq!(after_reload.0, after_new.0, "{after_reload:?}");
+
+    // The reloaded snapshot is the one now cached: a further
+    // unchanged refresh hits.
+    app.refresh().expect("unchanged refresh");
+    let after_hit = app.source_cache_stats();
+    assert_eq!(after_hit.0, after_reload.0 + 1, "{after_hit:?}");
+    assert_eq!(after_hit.1, after_reload.1, "{after_hit:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn session_save_prunes_paths_that_no_longer_exist() {
     let dir = unique_temp_dir("session-prune");
     let real = dir.join("real.md");
