@@ -89,13 +89,18 @@ fn effective_list_depth(block: &Block, raw_prefix: &str) -> u8 {
     u8::try_from(indent / 2 + 1).unwrap_or(u8::MAX)
 }
 
-/// Rendered list prefix: unordered `-` markers become depth bullets
-/// (`•`/`–`/`·`, keeping the indent and anything after the marker);
-/// ordered numeric prefixes pass through unchanged.
+/// Rendered list prefix: two cells of indent per nesting level beyond
+/// the first, then the depth marker.
+///
+/// Unordered markers become depth bullets (`•`/`–`/`·`) and ordered
+/// numeric markers keep their number, trimmed of the raw prefix
+/// indentation (which pulldown makes unreliable): the prefix is the
+/// source of the *marker*, the depth is the source of the indent.
+/// Any trailing space after the marker is preserved.
 fn rendered_list_prefix(raw_prefix: &str, depth: u8) -> String {
-    let indent_len = raw_prefix.len() - raw_prefix.trim_start_matches(' ').len();
-    let (indent, rest) = raw_prefix.split_at(indent_len);
-    match rest.strip_prefix('-') {
+    let indent = " ".repeat(2 * usize::from(depth.saturating_sub(1)));
+    let marker = raw_prefix.trim_start_matches(' ');
+    match marker.strip_prefix('-') {
         Some(after) => {
             let bullet = match depth {
                 0 | 1 => "•",
@@ -104,7 +109,7 @@ fn rendered_list_prefix(raw_prefix: &str, depth: u8) -> String {
             };
             format!("{indent}{bullet}{after}")
         }
-        None => raw_prefix.to_owned(),
+        None => format!("{indent}{marker}"),
     }
 }
 

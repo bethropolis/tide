@@ -53,7 +53,7 @@ use rendered::rendered_lines;
 use search::apply_search;
 use selection::apply_selection;
 use source_lines::{code_card_lines, code_lines, revealed_code_lines, source_lines};
-use spans::{grapheme_width, point_span, style_name};
+use spans::{StyledGrapheme, grapheme_width, point_span, spans_from_styled, style_name};
 use tables::{is_table_cell, table_column_widths, table_grid_lines};
 
 /// How block-level images are slotted by layout.
@@ -79,6 +79,12 @@ pub enum LayoutImageMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LayoutOptions {
     /// Available terminal width in cells.
+    ///
+    /// This is always the full terminal width: in Markdown mode
+    /// [`LayoutOptions::left_padding`] and
+    /// [`LayoutOptions::right_padding`] are carved out of it for
+    /// content, and in plain-text mode the line-number gutter is
+    /// carved out as well.
     pub width: usize,
     /// Columns a tab character expands to.
     pub tab_width: usize,
@@ -121,11 +127,33 @@ pub struct LayoutOptions {
     /// `"search_current"` instead of `"search_match"` when it also
     /// intersects a match range.
     pub search_current: Option<SourceRange>,
+    /// Whether to lay the buffer out as plain source text (a code
+    /// file) instead of Markdown: one source line per row with a
+    /// line-number gutter, syntax highlighting from
+    /// [`LayoutOptions::plain_language`], hard wrapping, and no
+    /// Markdown structure. Tables, details, images, quote bars,
+    /// headings, reveal and block separators are all ignored;
+    /// find-bar highlighting and the selection still apply.
+    /// `false` (the default) keeps the Markdown layout.
+    pub plain_text: bool,
+    /// Language hint passed to the syntax highlighter in plain-text
+    /// mode (for example a file extension such as `"rs"`). `None`
+    /// (the default) asks the highlighter for its plain fallback.
+    pub plain_language: Option<String>,
+    /// Blank cells reserved before every content line.
+    ///
+    /// In Markdown mode this shrinks the content width and prefixes
+    /// every emitted line with a sourceless pad span; in plain-text
+    /// mode it precedes the line-number gutter. `0` by default.
+    pub left_padding: usize,
+    /// Blank cells reserved after content. Nothing is drawn for
+    /// them: they only shrink the content width. `0` by default.
+    pub right_padding: usize,
 }
 
 impl LayoutOptions {
     /// Options for a terminal of the given width (tab width 4, no
-    /// selection, no source reveal).
+    /// selection, no source reveal, no padding, Markdown mode).
     #[must_use]
     pub fn new(width: usize) -> Self {
         Self {
@@ -138,6 +166,10 @@ impl LayoutOptions {
             image_mode: LayoutImageMode::Auto,
             search_matches: Vec::new(),
             search_current: None,
+            plain_text: false,
+            plain_language: None,
+            left_padding: 0,
+            right_padding: 0,
         }
     }
 }
@@ -186,6 +218,23 @@ pub fn layout_with_syntax(
     let cursor = cursor.map(ByteOffset);
     let width = opts.width.max(1);
     let mut model = RenderModel::new(document.revision, width);
+    // Plain-text (code file) mode: no Markdown structure at all. The
+    // same post-processing helper as the Markdown path still applies
+    // find-bar highlighting and the selection (and the left pad).
+    if opts.plain_text {
+        let mut lines = plain_text_lines(source, &opts, highlighter);
+        finish_unit_lines(&mut lines, &opts);
+        model.lines = lines;
+        return model;
+    }
+    // Content padding in Markdown mode: the inner width drives every
+    // wrapping and table-width decision, while the model keeps the
+    // full terminal width for callers. Pads are added per emitted
+    // line by `finish_unit_lines`.
+    let mut opts = opts;
+    opts.width = width
+        .saturating_sub(opts.left_padding.saturating_add(opts.right_padding))
+        .max(1);
     let table_widths = table_column_widths(document, opts.tab_width);
     // `<details>` projection: hidden block indexes (collapsed bodies,
     // including anything nested inside a collapsed ancestor) and the
@@ -213,6 +262,12 @@ pub fn layout_with_syntax(
     // legacy cell-per-line rendering for their segment.
     let mut index = 0;
     let mut first_unit = true;
+    // Previous *emitted* unit, for tight-list grouping: its quote
+    // level when it was a list item, `None` otherwise (or before the
+    // first unit). Units that emit nothing (hidden details,
+    // structural tags) leave this untouched, exactly like
+    // `first_unit`.
+    let mut previous_list_item: Option<u8> = None;
     while index < document.blocks.len() {
         // Block-image slot for this unit, if any (see
         // `pending_image_slot`): computed before the unit branch so
@@ -368,25 +423,27 @@ pub fn layout_with_syntax(
             index = next_index;
             continue;
         }
-        if !first_unit {
+        // Consecutive list items at the same quote level are one tight
+        // list: no blank separator between them. Anything else (a
+        // paragraph, a table run, a different quote level) keeps the
+        // usual separator.
+        let current_list_item = match document.blocks[index].kind {
+            BlockKind::ListItem { .. } => Some(document.blocks[index].quote_level),
+            _ => None,
+        };
+        let same_tight_list =
+            !first_unit && current_list_item.is_some() && previous_list_item == current_list_item;
+        if !first_unit && !same_tight_list {
             model.lines.push(Line::new());
         }
         first_unit = false;
-        // Find-bar highlighting is applied before the selection:
-        // both restyle the same graphemes and the selection wins.
-        // Every emitted unit flows through here (table grids and
+        previous_list_item = current_list_item;
+        // Content padding, find-bar highlighting, then the selection:
+        // every emitted unit flows through here (table grids and
         // fallback cell lines included); image-slot placeholder
-        // lines have no spans, so search is a no-op for them.
-        if !opts.search_matches.is_empty() || opts.search_current.is_some() {
-            for line in &mut lines {
-                apply_search(line, &opts.search_matches, opts.search_current);
-            }
-        }
-        if let Some(selection) = opts.selection {
-            for line in &mut lines {
-                apply_selection(line, selection);
-            }
-        }
+        // lines have no spans, so only the padding step is skipped
+        // for them (slots own their geometry).
+        finish_unit_lines(&mut lines, &opts);
         if let Some(slot) = pending_slot {
             model.images.push(ImageSlot {
                 source: slot.source,
@@ -403,6 +460,213 @@ pub fn layout_with_syntax(
         index = next_index;
     }
     model
+}
+
+/// Shared post-processing for one emitted layout unit: the left
+/// content pad, then find-bar highlighting, then the selection
+/// (weakest to strongest).
+///
+/// The pad is a sourceless `"text"` span prepended before every other
+/// prefix (quote bars, list markers, table borders, the plain-mode
+/// gutter). Right padding draws nothing, so it only shrinks the width
+/// upstream. Lines with no spans (image-slot placeholders, blank
+/// fallback separators) are left untouched: there is nothing to
+/// indent and slots own their geometry.
+fn finish_unit_lines(lines: &mut [Line], opts: &LayoutOptions) {
+    if opts.left_padding > 0 {
+        for line in lines.iter_mut() {
+            if line.spans.is_empty() {
+                continue;
+            }
+            let mut spans = Vec::with_capacity(line.spans.len() + 1);
+            spans.push(Span::new(" ".repeat(opts.left_padding), "text", Vec::new()));
+            spans.append(&mut line.spans);
+            line.spans = spans;
+        }
+    }
+    if !opts.search_matches.is_empty() || opts.search_current.is_some() {
+        for line in lines.iter_mut() {
+            apply_search(line, &opts.search_matches, opts.search_current);
+        }
+    }
+    if let Some(selection) = opts.selection {
+        for line in lines.iter_mut() {
+            apply_selection(line, selection);
+        }
+    }
+}
+
+/// One plain-mode source row: the absolute byte offset of its first
+/// grapheme and its display text. A trailing `\r` of a CRLF pair is
+/// dropped from the text (as in every other source-lines path); the
+/// offset still counts the raw bytes.
+fn plain_source_rows(source: &str) -> Vec<(usize, &str)> {
+    let mut rows: Vec<(usize, &str)> = Vec::new();
+    let mut offset = 0usize;
+    for line in source.split('\n') {
+        rows.push((offset, line.strip_suffix('\r').unwrap_or(line)));
+        offset = offset.saturating_add(line.len()).saturating_add(1);
+    }
+    // A trailing newline terminates the last line instead of opening
+    // an extra blank row (editors show the final newline without an
+    // additional empty line); an all-empty source still yields one row.
+    if source.ends_with('\n') && rows.len() > 1 {
+        rows.pop();
+    }
+    rows
+}
+
+/// Byte-offset syntax-style lookup over one highlight pass.
+///
+/// Highlight spans partition the source in ascending order, so
+/// resolving graphemes while walking the source forward is amortized
+/// O(1) (the cursor only advances). Offsets no span covers (an empty
+/// highlight or a byte the highlighter skipped) fall back to `"text"`.
+struct StyleLookup<'a> {
+    spans: &'a [tide_syntax_api::HighlightedSpan],
+    index: usize,
+}
+
+impl<'a> StyleLookup<'a> {
+    fn new(spans: &'a [tide_syntax_api::HighlightedSpan]) -> Self {
+        Self { spans, index: 0 }
+    }
+
+    /// Style covering byte `offset`, or `"text"`.
+    fn style_at(&mut self, offset: usize) -> &'a str {
+        while self
+            .spans
+            .get(self.index)
+            .is_some_and(|span| span.range.end.get() <= offset)
+        {
+            self.index += 1;
+        }
+        self.spans
+            .get(self.index)
+            .filter(|span| span.range.start.get() <= offset && offset < span.range.end.get())
+            .map_or("text", |span| span.style.as_str())
+    }
+}
+
+/// Appends one plain-mode visual line: the gutter span, then the
+/// wrapped content chunk grouped into spans (`"text"` when empty).
+fn push_plain_visual_line(
+    lines: &mut Vec<Line>,
+    chunk: &mut Vec<StyledGrapheme>,
+    gutter: Span,
+    tab_width: usize,
+) {
+    let mut spans = vec![gutter];
+    spans.extend(spans_from_styled(std::mem::take(chunk), tab_width, "text"));
+    lines.push(Line::with_spans(spans));
+}
+
+/// Plain-text (code file) layout: `source` split into rows, each row
+/// prefixed by its 1-based line number in a right-aligned gutter and
+/// hard-wrapped at the content width. Markdown structure is ignored.
+///
+/// Gutter: `digits` is the decimal width of the row count (min 1); a
+/// row's first visual line starts with `"{n:>digits$} "` and
+/// continuations with `digits + 1` spaces, all styled
+/// `"line_number"` and sourceless (empty `grapheme_sources`), so
+/// hit-testing skips them and the cursor maps to real text.
+///
+/// Content: the whole source is highlighted once (with
+/// `opts.plain_language` as the hint, or a single plain span without
+/// a highlighter) and every grapheme takes the style covering its
+/// first byte (`"text"` when uncovered) while keeping its exact
+/// absolute source range. Tabs expand to `tab_width` spaces that keep
+/// the tab's source. Content wraps by display width at
+/// `width - left_padding - right_padding - (digits + 1)`, hard (no
+/// word wrapping); a grapheme wider than that stays alone on its
+/// line. Every visual line gets `left_padding` leading cells from
+/// [`finish_unit_lines`] (right padding draws nothing).
+fn plain_text_lines(
+    source: &str,
+    opts: &LayoutOptions,
+    highlighter: Option<&dyn SyntaxHighlighter>,
+) -> Vec<Line> {
+    let rows = plain_source_rows(source);
+    let digits = rows.len().to_string().len().max(1);
+    let gutter_width = digits + 1;
+    let content_width = opts
+        .width
+        .max(1)
+        .saturating_sub(
+            opts.left_padding
+                .saturating_add(opts.right_padding)
+                .saturating_add(gutter_width),
+        )
+        .max(1);
+    let highlighted = match highlighter {
+        Some(highlighter) => highlighter.highlight(source, opts.plain_language.as_deref()),
+        None if source.is_empty() => Vec::new(),
+        None => vec![tide_syntax_api::HighlightedSpan::plain(
+            SourceRange {
+                start: ByteOffset::ZERO,
+                end: ByteOffset(source.len()),
+            },
+            source,
+        )],
+    };
+    let mut lookup = StyleLookup::new(&highlighted);
+    let tab_width = opts.tab_width.max(1);
+    let mut lines: Vec<Line> = Vec::new();
+    for (index, (start, text)) in rows.iter().enumerate() {
+        let number = index + 1;
+        let first_gutter = Span::new(format!("{number:>digits$} "), "line_number", Vec::new());
+        let continuation_gutter = Span::new(" ".repeat(gutter_width), "line_number", Vec::new());
+        let mut first_visual = true;
+        let mut chunk: Vec<StyledGrapheme> = Vec::new();
+        let mut chunk_width = 0usize;
+        let mut offset = *start;
+        for grapheme in text.graphemes(true) {
+            let grapheme_start = offset;
+            let grapheme_end = offset.saturating_add(grapheme.len());
+            offset = grapheme_end;
+            let style = lookup.style_at(grapheme_start);
+            let source_range = SourceRange {
+                start: ByteOffset(grapheme_start),
+                end: ByteOffset(grapheme_end),
+            };
+            let pieces: Vec<&str> = if grapheme == "\t" {
+                vec![" "; tab_width]
+            } else {
+                vec![grapheme]
+            };
+            let piece_width = if grapheme == "\t" {
+                1
+            } else {
+                grapheme_width(grapheme)
+            };
+            for piece in pieces {
+                if !chunk.is_empty() && chunk_width + piece_width > content_width {
+                    let gutter = if first_visual {
+                        first_gutter.clone()
+                    } else {
+                        continuation_gutter.clone()
+                    };
+                    push_plain_visual_line(&mut lines, &mut chunk, gutter, tab_width);
+                    first_visual = false;
+                    chunk_width = 0;
+                }
+                chunk.push(StyledGrapheme {
+                    text: piece.to_owned(),
+                    styles: vec![style.to_owned()],
+                    source: source_range,
+                    destination: None,
+                });
+                chunk_width += piece_width;
+            }
+        }
+        let gutter = if first_visual {
+            first_gutter
+        } else {
+            continuation_gutter
+        };
+        push_plain_visual_line(&mut lines, &mut chunk, gutter, tab_width);
+    }
+    lines
 }
 
 /// Legacy cell-per-line layout for `document.blocks[start..end]`
@@ -1830,14 +2094,13 @@ mod tests {
         let model = lay(source, None, 80);
         let texts: Vec<String> = model.lines.iter().map(|l| l.text()).collect();
         // Unordered markers become bullets and the `[x]`/`[ ]`
-        // marker collapses to a single checkbox grapheme.
+        // marker collapses to a single checkbox grapheme. Consecutive
+        // list items are one tight list: no blank separators.
         assert_eq!(
             texts,
             vec![
                 "• ☑ done".to_owned(),
-                String::new(),
                 "• ☐ todo".to_owned(),
-                String::new(),
                 "• plain".to_owned(),
             ]
         );
@@ -2091,16 +2354,16 @@ mod tests {
 
         let model = layout(&doc, source, None, LayoutOptions::new(10));
         let texts: Vec<String> = model.lines.iter().map(|l| l.text()).collect();
-        // Depth-1 continuation is the marker width (2), depth-2 is the
-        // marker plus one nesting level (4) — exactly the pre-existing
-        // prefix-measured indents for this fixture.
+        // Both items are one tight list (no separator). Depth-1
+        // continuation is the marker width (2), depth-2 is the marker
+        // plus one nesting level (4) — first and continuation lines
+        // align at 2 cells per level.
         assert_eq!(
             texts,
             vec![
                 "• aaaa".to_owned(),
                 "  bbbb".to_owned(),
                 "  cccc".to_owned(),
-                String::new(),
                 "  – dddd".to_owned(),
                 "    eeee".to_owned(),
                 "    ffff".to_owned(),
@@ -3550,5 +3813,402 @@ mod tests {
         // …and the same changed inputs hit again.
         let _ = cached_model(&mut cache, &doc, source, None, &changed_opts, None, 0);
         assert_counters(&cache, 3, 4, 4);
+    }
+
+    fn lay_plain(
+        source: &str,
+        width: usize,
+        configure: impl FnOnce(&mut LayoutOptions),
+    ) -> RenderModel {
+        let doc = parse_doc(source, Revision::INITIAL);
+        let mut opts = LayoutOptions::new(width);
+        opts.plain_text = true;
+        configure(&mut opts);
+        layout_with_syntax(&doc, source, None, opts, None)
+    }
+
+    #[test]
+    fn plain_text_line_numbers_are_right_aligned_and_continuations_blank() {
+        // 10 rows → 2-digit gutter, right aligned (" 9 " vs "10 ").
+        let source = "a\n0123456789abcdefghij\nc\nd\ne\nf\ng\nh\ni\nj\n";
+        let model = lay_plain(source, 20, |_| {});
+        assert_eq!(
+            model_texts(&model),
+            vec![
+                " 1 a".to_owned(),
+                " 2 0123456789abcdefg".to_owned(),
+                "   hij".to_owned(),
+                " 3 c".to_owned(),
+                " 4 d".to_owned(),
+                " 5 e".to_owned(),
+                " 6 f".to_owned(),
+                " 7 g".to_owned(),
+                " 8 h".to_owned(),
+                " 9 i".to_owned(),
+                "10 j".to_owned(),
+            ],
+            "{model:?}"
+        );
+        // The gutter is sourceless; a wrapped continuation keeps a
+        // blank gutter of the same width.
+        let first_gutter = &model.lines[0].spans[0];
+        assert_eq!(first_gutter.text, " 1 ");
+        assert_eq!(first_gutter.style, "line_number");
+        assert!(first_gutter.grapheme_sources.is_empty(), "{first_gutter:?}");
+        let continuation = &model.lines[2].spans[0];
+        assert_eq!(continuation.text, "   ");
+        assert_eq!(continuation.style, "line_number");
+        assert!(continuation.grapheme_sources.is_empty(), "{continuation:?}");
+    }
+
+    #[test]
+    fn plain_text_wraps_hard_and_keeps_exact_sources() {
+        // 1 row → gutter 2 cells, content wraps at 4: hard wrap, so the
+        // 10-grapheme line becomes 4 + 4 + 2.
+        let source = "abcdefghij\n";
+        let model = lay_plain(source, 6, |_| {});
+        assert_eq!(
+            model_texts(&model),
+            vec!["1 abcd".to_owned(), "  efgh".to_owned(), "  ij".to_owned(),],
+            "{model:?}"
+        );
+        let sources: Vec<SourceRange> = model
+            .lines
+            .iter()
+            .flat_map(|line| line.spans.iter().skip(1))
+            .flat_map(|span| span.grapheme_sources.iter().copied())
+            .collect();
+        assert_eq!(sources, byte_ranges(0, "abcdefghij"));
+
+        // No word wrapping: the space stays at the end of the first
+        // chunk instead of moving the whole word down.
+        let model = lay_plain("ab cd", 5, |_| {});
+        assert_eq!(
+            model_texts(&model),
+            vec!["1 ab ".to_owned(), "  cd".to_owned()],
+            "{model:?}"
+        );
+    }
+
+    #[test]
+    fn plain_text_empty_source_and_trailing_newline_convention() {
+        // Empty source still emits one (empty) row.
+        let model = lay_plain("", 10, |_| {});
+        assert_eq!(model_texts(&model), vec!["1 ".to_owned()], "{model:?}");
+
+        // A trailing newline terminates the last line instead of
+        // opening an extra blank row…
+        let model = lay_plain("a\n", 10, |_| {});
+        assert_eq!(model_texts(&model), vec!["1 a".to_owned()], "{model:?}");
+        // …but a blank line before it is a real row.
+        let model = lay_plain("a\n\n", 10, |_| {});
+        assert_eq!(
+            model_texts(&model),
+            vec!["1 a".to_owned(), "2 ".to_owned()],
+            "{model:?}"
+        );
+    }
+
+    #[test]
+    fn plain_text_highlight_styles_apply_and_gutter_stays_unstyled() {
+        let highlighter = tide_syntax_syntect::SyntectHighlighter::new();
+        let source = "fn main() {}\n";
+        let doc = parse_doc(source, Revision::INITIAL);
+        let mut opts = LayoutOptions::new(40);
+        opts.plain_text = true;
+        opts.plain_language = Some("rust".to_owned());
+        let model = layout_with_syntax(&doc, source, None, opts, Some(&highlighter));
+
+        let keywords: Vec<&Span> = spans_with_style(&model, "keyword")
+            .into_iter()
+            .filter(|span| span.text == "fn")
+            .collect();
+        assert_eq!(keywords.len(), 1, "model: {model:?}");
+        assert_eq!(keywords[0].grapheme_sources, byte_ranges(0, "fn"));
+        assert!(
+            spans_with_style(&model, "line_number")
+                .iter()
+                .all(|span| span.grapheme_sources.is_empty()),
+            "gutter must never take a syntax style: {model:?}"
+        );
+    }
+
+    #[test]
+    fn plain_text_search_and_selection_still_apply() {
+        let source = "let value = 1;\n";
+        let value = range(source.find("value").expect("value"), "value".len());
+        let one = range(source.find('1').expect("one"), 1);
+        let doc = parse_doc(source, Revision::INITIAL);
+        let mut opts = LayoutOptions::new(40);
+        opts.plain_text = true;
+        opts.search_matches = vec![value, one];
+        opts.search_current = Some(one);
+        opts.selection = Some(one);
+        let model = layout_with_syntax(&doc, source, None, opts, None);
+
+        let matched = spans_with_style(&model, "search_match");
+        assert_eq!(matched.len(), 1, "model: {model:?}");
+        assert_eq!(matched[0].text, "value");
+        // Selection wins over the current match on the same grapheme.
+        let selected = spans_with_style(&model, "selection");
+        assert_eq!(selected.len(), 1, "model: {model:?}");
+        assert_eq!(selected[0].text, "1");
+        assert!(
+            spans_with_style(&model, "search_current")
+                .iter()
+                .all(|span| span.text != "1"),
+            "selection must override search_current: {model:?}"
+        );
+        // The sourceless gutter is never restyled.
+        let gutter = spans_with_style(&model, "line_number");
+        assert!(!gutter.is_empty(), "{model:?}");
+        assert!(
+            gutter.iter().all(|span| span.grapheme_sources.is_empty()),
+            "{model:?}"
+        );
+    }
+
+    #[test]
+    fn cache_plain_mode_and_padding_option_changes_miss() {
+        let source = "fn main() {}\n";
+        let doc = parse_doc(source, Revision::INITIAL);
+        let mut cache = LayoutCache::new();
+        let base = LayoutOptions::new(40);
+
+        let _ = cached_model(&mut cache, &doc, source, None, &base, None, 0);
+        assert_counters(&cache, 0, 1, 1);
+        let _ = cached_model(&mut cache, &doc, source, None, &base, None, 0);
+        assert_counters(&cache, 1, 1, 1);
+
+        // Table of variants: each new option is a distinct key.
+        let mut variants: Vec<LayoutOptions> = Vec::new();
+        let mut plain = base.clone();
+        plain.plain_text = true;
+        variants.push(plain);
+        let mut language = base.clone();
+        language.plain_language = Some("rs".to_owned());
+        variants.push(language);
+        let mut left = base.clone();
+        left.left_padding = 1;
+        variants.push(left);
+        let mut right = base.clone();
+        right.right_padding = 1;
+        variants.push(right);
+
+        // Capacity 4: the last variant evicts the LRU entry.
+        for (step, opts) in variants.iter().enumerate() {
+            let _ = cached_model(&mut cache, &doc, source, None, opts, None, 0);
+            assert_counters(&cache, 1, 2 + step as u64, (2 + step).min(4));
+        }
+    }
+
+    #[test]
+    fn padding_shrinks_markdown_width_and_prefixes_lines() {
+        // Inner width 12 - 1 - 1 = 10: the paragraph wraps there.
+        let source = "aaaa bbbb cccc dddd";
+        let doc = parse_doc(source, Revision::INITIAL);
+        let mut opts = LayoutOptions::new(12);
+        opts.left_padding = 1;
+        opts.right_padding = 1;
+        let model = layout(&doc, source, None, opts);
+
+        assert_eq!(
+            model_texts(&model),
+            vec![" aaaa bbbb".to_owned(), " cccc dddd".to_owned()],
+            "{model:?}"
+        );
+        let pad = &model.lines[0].spans[0];
+        assert_eq!(pad.text, " ");
+        assert_eq!(pad.style, "text");
+        assert!(pad.grapheme_sources.is_empty(), "{pad:?}");
+    }
+
+    #[test]
+    fn padding_precedes_quote_and_list_prefixes() {
+        let source = "> quoted\n\n- item\n";
+        let doc = parse_doc(source, Revision::INITIAL);
+        let mut opts = LayoutOptions::new(20);
+        opts.left_padding = 2;
+        let model = layout(&doc, source, None, opts);
+
+        assert_eq!(
+            model_texts(&model),
+            vec![
+                "  │ quoted".to_owned(),
+                String::new(),
+                "  • item".to_owned(),
+            ],
+            "{model:?}"
+        );
+        for line in [&model.lines[0], &model.lines[2]] {
+            assert_eq!(line.spans[0].text, "  ");
+            assert_eq!(line.spans[0].style, "text");
+            assert!(line.spans[0].grapheme_sources.is_empty(), "{line:?}");
+        }
+        assert_eq!(model.lines[0].spans[1].style, "quote_bar");
+        assert_eq!(model.lines[2].spans[1].style, "list_marker");
+    }
+
+    #[test]
+    fn padding_table_grid_fits_inside_terminal() {
+        // Inner width 12 - 1 - 1 = 10: the one-column grid still fits.
+        let source = "| A |\n|---|\n| 1 |\n";
+        let doc = parse_doc(source, Revision::INITIAL);
+        let mut opts = LayoutOptions::new(12);
+        opts.left_padding = 1;
+        opts.right_padding = 1;
+        let model = layout(&doc, source, None, opts);
+
+        assert_eq!(
+            model_texts(&model),
+            vec![
+                " ┌───┐".to_owned(),
+                " │ A │".to_owned(),
+                " ├───┤".to_owned(),
+                " │ 1 │".to_owned(),
+                " └───┘".to_owned(),
+            ],
+            "{model:?}"
+        );
+        for line in &model.lines {
+            let line_width: usize = line.text().graphemes(true).map(grapheme_width).sum();
+            assert!(line_width <= 12, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn padding_zero_is_the_default() {
+        let opts = LayoutOptions::new(40);
+        assert_eq!(opts.left_padding, 0);
+        assert_eq!(opts.right_padding, 0);
+        assert!(!opts.plain_text);
+        assert_eq!(opts.plain_language, None);
+    }
+
+    #[test]
+    fn tight_list_items_have_no_separator() {
+        let model = lay("- a\n- b\n- c\n", None, 20);
+        assert_eq!(
+            model_texts(&model),
+            vec!["• a".to_owned(), "• b".to_owned(), "• c".to_owned()],
+            "{model:?}"
+        );
+    }
+
+    #[test]
+    fn list_followed_by_paragraph_keeps_separator() {
+        let model = lay("- a\n\npara\n", None, 20);
+        assert_eq!(
+            model_texts(&model),
+            vec!["• a".to_owned(), String::new(), "para".to_owned()],
+            "{model:?}"
+        );
+    }
+
+    #[test]
+    fn two_lists_separated_by_paragraph_keep_separators() {
+        let model = lay("- a\n\npara\n\n- b\n", None, 20);
+        assert_eq!(
+            model_texts(&model),
+            vec![
+                "• a".to_owned(),
+                String::new(),
+                "para".to_owned(),
+                String::new(),
+                "• b".to_owned(),
+            ],
+            "{model:?}"
+        );
+    }
+
+    #[test]
+    fn nested_list_indents_two_cells_per_level_on_first_and_continuation() {
+        // No wrapping: first-line prefixes.
+        let model = lay("- a\n  - b\n    - c\n", None, 40);
+        assert_eq!(
+            model_texts(&model),
+            vec!["• a".to_owned(), "  – b".to_owned(), "    · c".to_owned()],
+            "{model:?}"
+        );
+
+        // Wrapping: continuation lines align with the first-line text
+        // at both depths (2 and 4 cells).
+        let model = lay("- aaaa bbbb\n  - cccc dddd\n", None, 8);
+        assert_eq!(
+            model_texts(&model),
+            vec![
+                "• aaaa".to_owned(),
+                "  bbbb".to_owned(),
+                "  – cccc".to_owned(),
+                "    dddd".to_owned(),
+            ],
+            "{model:?}"
+        );
+    }
+
+    #[test]
+    fn ordered_nested_list_keeps_numbers_and_two_cell_indent() {
+        let model = lay("1. one\n   1. two\n", None, 40);
+        assert_eq!(
+            model_texts(&model),
+            vec!["1. one".to_owned(), "  1. two".to_owned()],
+            "{model:?}"
+        );
+    }
+
+    #[test]
+    fn blockquote_list_bars_stay_outermost() {
+        // The parser splits a quoted list item into an (empty) ListItem
+        // marker block plus its blockquote paragraph; bars lead both.
+        let model = lay("> - a\n", None, 40);
+        assert_eq!(
+            model_texts(&model),
+            vec!["│ • ".to_owned(), String::new(), "│ a".to_owned()],
+            "{model:?}"
+        );
+        for line in model.lines.iter().filter(|line| !line.is_empty()) {
+            assert_eq!(line.spans[0].style, "quote_bar", "{line:?}");
+        }
+    }
+
+    #[test]
+    fn list_grouping_respects_quote_level() {
+        let source = "a b";
+        let item = |start: usize, text: &str, quote_level: u8| {
+            let mut block = Block::new(
+                BlockKind::ListItem {
+                    prefix: "- ".to_owned(),
+                },
+                SourceRange {
+                    start: ByteOffset(start),
+                    end: ByteOffset(start + 1),
+                },
+            );
+            block.text = text.to_owned();
+            block.grapheme_sources = vec![SourceRange {
+                start: ByteOffset(start),
+                end: ByteOffset(start + 1),
+            }];
+            block.quote_level = quote_level;
+            block
+        };
+        let layout_blocks = |blocks: Vec<Block>| {
+            let doc = Document {
+                revision: Revision::INITIAL,
+                blocks,
+            };
+            model_texts(&layout(&doc, source, None, LayoutOptions::new(40)))
+        };
+
+        // Same quote level: one tight list, no separator.
+        assert_eq!(
+            layout_blocks(vec![item(0, "a", 1), item(2, "b", 1)]),
+            vec!["│ • a".to_owned(), "│ • b".to_owned()]
+        );
+        // Different quote level: the usual separator.
+        assert_eq!(
+            layout_blocks(vec![item(0, "a", 1), item(2, "b", 2)]),
+            vec!["│ • a".to_owned(), String::new(), "│ │ • b".to_owned(),]
+        );
     }
 }
