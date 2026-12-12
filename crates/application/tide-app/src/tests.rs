@@ -1524,9 +1524,9 @@ fn mouse_click_places_cursor_and_clamps_overshoot() {
 #[test]
 fn mouse_drag_extends_selection_from_press_anchor() {
     let mut app = make_app("hello");
-    app.handle_event(mouse_down(1, 0)).expect("press");
-    // One pad cell shifts the content: cell 4 is 'o', so the drag still
-    // spans "ell" (cells 1..=4).
+    // One pad cell shifts the content: 'h' is cell 1, 'e' cell 2.
+    app.handle_event(mouse_down(2, 0)).expect("press");
+    // Dragging to cell 5 ('o') spans "ell" (cells 2..=5).
     app.handle_event(mouse_drag(5, 0)).expect("drag");
     assert_eq!(app.cursor_byte(), 4);
     assert_eq!(app.selected_text(), "ell");
