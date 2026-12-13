@@ -8,11 +8,13 @@ use ratatui::{
     widgets::{Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState},
 };
 use tide_render_model::{
-    DecodedPixels, ImageSlot, OverlayData, RenderModel, Span, sidebar_width_sized,
+    DecodedPixels, EmptyStateData, ImageSlot, NewFilePromptData, OverlayData, RenderModel, Span,
+    sidebar_width_sized,
 };
 use tide_text::GraphemeIndex;
-use tide_theme::{Style, Theme, style_name};
+use tide_theme::{Attributes, Style, Theme, style_name};
 
+use crate::help::draw_help;
 use crate::outline::draw_outline;
 use crate::palette::draw_palette;
 use crate::style::to_ratatui;
@@ -113,12 +115,13 @@ pub fn draw(frame: &mut Frame, model: &RenderModel, theme: &Theme, params: &Fram
     let mut ui_lines: Vec<UiLine> = Vec::with_capacity(body_height as usize);
     // skip/take (not `scroll_line + row` indexing): no overflow or
     // out-of-bounds possibility for any scroll_line, incl. usize::MAX.
-    for line in model
-        .lines
-        .iter()
-        .skip(params.scroll_line)
-        .take(usize::from(body_height))
-    {
+    // `scroll_line` is absolute; a windowed model's slice starts at
+    // `line_offset`, so the skip is relative to it (§2.6). A scroll
+    // above the slice saturates to the slice start (the app's hull
+    // policy keeps the visible window materialized, so this only
+    // affects hand-built models).
+    let skip = params.scroll_line.saturating_sub(model.line_offset);
+    for line in model.lines.iter().skip(skip).take(usize::from(body_height)) {
         let mut spans: Vec<UiSpan> = Vec::new();
         for span in &line.spans {
             if span.text.is_empty() {
@@ -154,7 +157,15 @@ pub fn draw(frame: &mut Frame, model: &RenderModel, theme: &Theme, params: &Fram
     // Scrollbars are drawn after both Paragraphs and the divider so
     // their reserved columns win over the text beneath, and before
     // image slots/palette so those overlays can still cover them.
-    draw_body_scrollbar(frame, theme, body, model.lines.len(), params.scroll_line);
+    // The scrollbar tracks the whole (virtual) document, not the
+    // materialized slice (§2.6/§4.3).
+    draw_body_scrollbar(
+        frame,
+        theme,
+        body,
+        model.virtual_line_count(),
+        params.scroll_line,
+    );
     if sidebar_w > 0 {
         draw_explorer_scrollbar(frame, theme, area, body, body_height, overlay);
     }
@@ -164,6 +175,17 @@ pub fn draw(frame: &mut Frame, model: &RenderModel, theme: &Theme, params: &Fram
     // on top of a slot it covers.
     draw_image_slots(frame, model, theme, params.scroll_line, body);
 
+    // The empty state draws in the (blank) body under any modal;
+    // the application only builds it with no modal open, and the
+    // guard here keeps that true even for hand-built overlays.
+    if let Some(empty) = &overlay.empty_state
+        && overlay.palette.is_none()
+        && overlay.outline.is_none()
+        && overlay.help.is_none()
+    {
+        draw_empty_state(frame, body, theme, empty);
+    }
+
     if let Some(palette) = &overlay.palette {
         draw_palette(frame, area, body_height, theme, palette);
     }
@@ -171,6 +193,9 @@ pub fn draw(frame: &mut Frame, model: &RenderModel, theme: &Theme, params: &Fram
     // outline after the palette keeps the order deterministic anyway.
     if let Some(outline) = &overlay.outline {
         draw_outline(frame, area, body_height, theme, outline);
+    }
+    if let Some(help) = &overlay.help {
+        draw_help(frame, area, body_height, theme, help);
     }
 
     if area.height > 1 {
@@ -180,32 +205,38 @@ pub fn draw(frame: &mut Frame, model: &RenderModel, theme: &Theme, params: &Fram
             ..area
         };
         let status_style = to_ratatui(theme.style(style_name::STATUS_BAR));
-        // The find bar owns the status row while it is open (it
-        // overrides the document status text for that frame). On a
-        // 1-row frame there is no status row, so it is not drawn.
-        let status_line = match &overlay.find {
-            Some(find) => {
-                let mut spans = vec![UiSpan::styled(
-                    format!("/{}", find.query),
-                    to_ratatui(theme.style(style_name::SEARCH_CURRENT)),
-                )];
-                if find.match_count > 0 {
-                    let position = find
-                        .current
-                        .map_or(0, |index| (index.saturating_add(1)).min(find.match_count));
-                    spans.push(UiSpan::styled(
-                        format!("  [{position}/{}]", find.match_count),
-                        to_ratatui(theme.style(style_name::TEXT)),
-                    ));
-                } else {
-                    spans.push(UiSpan::styled(
-                        "  [no matches]".to_owned(),
-                        to_ratatui(theme.style(style_name::TEXT)),
-                    ));
+        // The find bar and the new-file prompt own the status row
+        // while open (each overrides the document status text for
+        // that frame; the prompt wins if both are somehow set — the
+        // application keeps them exclusive). On a 1-row frame there
+        // is no status row, so neither is drawn.
+        let status_line = if let Some(prompt) = &overlay.newfile {
+            newfile_prompt_line(prompt, usize::from(area.width), theme)
+        } else {
+            match &overlay.find {
+                Some(find) => {
+                    let mut spans = vec![UiSpan::styled(
+                        format!("/{}", find.query),
+                        to_ratatui(theme.style(style_name::SEARCH_CURRENT)),
+                    )];
+                    if find.match_count > 0 {
+                        let position = find
+                            .current
+                            .map_or(0, |index| (index.saturating_add(1)).min(find.match_count));
+                        spans.push(UiSpan::styled(
+                            format!("  [{position}/{}]", find.match_count),
+                            to_ratatui(theme.style(style_name::TEXT)),
+                        ));
+                    } else {
+                        spans.push(UiSpan::styled(
+                            "  [no matches]".to_owned(),
+                            to_ratatui(theme.style(style_name::TEXT)),
+                        ));
+                    }
+                    UiLine::from(spans)
                 }
-                UiLine::from(spans)
+                None => UiLine::from(params.status.to_owned()),
             }
-            None => UiLine::from(params.status.to_owned()),
         };
         frame.render_widget(Paragraph::new(status_line).style(status_style), status_area);
     }
@@ -226,6 +257,113 @@ pub fn draw(frame: &mut Frame, model: &RenderModel, theme: &Theme, params: &Fram
         if y < area.y.saturating_add(body_height) && x < area.x.saturating_add(area.width) {
             frame.set_cursor_position(Position { x, y });
         }
+    }
+}
+
+/// Generic one-line fallback when the application supplied no
+/// mode-specific `one_line` (plan §5, Insert-safe chords).
+const EMPTY_STATE_ONE_LINE_FALLBACK: &str = "Tide — Ctrl+N new file · Ctrl+G help · Ctrl+Q quit";
+
+/// Draws the empty-state landing block centred in `body` (plan
+/// §1.2/§5): title, tagline, blank, the `(key, desc)` hints as an
+/// aligned block (keys in `empty_key`, padded to the widest key),
+/// blank, dim footer. Below height 8 or width 36 the block collapses
+/// to its one-line fallback (`data.one_line`, or
+/// [`EMPTY_STATE_ONE_LINE_FALLBACK`] when empty), grapheme-truncated
+/// to the body width and centred in both axes. A block taller than
+/// the body is clipped by the Paragraph (top-anchored via the
+/// saturating centring); degenerate bodies (0 cells, 1×1) draw what
+/// fits and never panic. The terminal cursor (set later by [`draw`]
+/// at the line-1 position in Insert) is never moved by this draw.
+fn draw_empty_state(frame: &mut Frame, body: Rect, theme: &Theme, data: &EmptyStateData) {
+    if body.width == 0 || body.height == 0 {
+        return;
+    }
+    let body_w = usize::from(body.width);
+    let body_h = usize::from(body.height);
+    let title_style = to_ratatui(theme.style(style_name::EMPTY_TITLE));
+    let tagline_style = to_ratatui(theme.style(style_name::EMPTY_TAGLINE));
+    let key_style = to_ratatui(theme.style(style_name::EMPTY_KEY));
+    let hint_style = to_ratatui(theme.style(style_name::EMPTY_HINT));
+
+    if body_h < 8 || body_w < 36 {
+        let text = if data.one_line.is_empty() {
+            EMPTY_STATE_ONE_LINE_FALLBACK.to_owned()
+        } else {
+            data.one_line.clone()
+        };
+        let visible = truncate_to_width(&text, body_w);
+        let w = tide_text::display_width(&visible);
+        let x = body
+            .x
+            .saturating_add(u16::try_from(body_w.saturating_sub(w) / 2).unwrap_or(0));
+        let y = body.y.saturating_add(body.height / 2);
+        let area = Rect {
+            x,
+            y,
+            width: u16::try_from(w).unwrap_or(0).min(body.width),
+            height: 1,
+        };
+        if area.width > 0 {
+            frame.render_widget(
+                Paragraph::new(UiLine::from(UiSpan::styled(visible, hint_style))),
+                area,
+            );
+        }
+        return;
+    }
+
+    // Hint block width: widest key + two cells + widest description.
+    let key_width = data
+        .hints
+        .iter()
+        .map(|(key, _)| tide_text::display_width(key))
+        .max()
+        .unwrap_or(0);
+    let hint_block_width = data
+        .hints
+        .iter()
+        .map(|(key, desc)| tide_text::display_width(key) + 2 + tide_text::display_width(desc))
+        .max()
+        .unwrap_or(0);
+    // Title/tagline/footer are centred on the body width (the hint
+    // block below is centred as a block; both share the body centre).
+    let centre_line = |text: &str, style: ratatui::style::Style| -> UiLine<'static> {
+        let visible = truncate_to_width(text, body_w);
+        let w = tide_text::display_width(&visible);
+        let pad = body_w.saturating_sub(w) / 2;
+        UiLine::from(vec![
+            UiSpan::raw(" ".repeat(pad)),
+            UiSpan::styled(visible, style),
+        ])
+    };
+
+    let mut lines: Vec<UiLine<'static>> = Vec::new();
+    lines.push(centre_line(&data.title, title_style));
+    lines.push(centre_line(&data.tagline, tagline_style));
+    lines.push(UiLine::from(""));
+    let hint_pad = body_w.saturating_sub(hint_block_width.min(body_w)) / 2;
+    for (key, desc) in &data.hints {
+        let pad = key_width.saturating_sub(tide_text::display_width(key));
+        lines.push(UiLine::from(vec![
+            UiSpan::raw(" ".repeat(hint_pad.min(body_w))),
+            UiSpan::styled(key.clone(), key_style),
+            UiSpan::styled(" ".repeat(pad + 2), hint_style),
+            UiSpan::styled(desc.clone(), hint_style),
+        ]));
+    }
+    lines.push(UiLine::from(""));
+    lines.push(centre_line(&data.footer, hint_style));
+
+    let block_h = lines.len();
+    let start_row = body_h.saturating_sub(block_h) / 2;
+    let area = Rect {
+        y: body.y.saturating_add(u16::try_from(start_row).unwrap_or(0)),
+        height: u16::try_from(block_h.min(body_h)).unwrap_or(0),
+        ..body
+    };
+    if area.height > 0 {
+        frame.render_widget(Paragraph::new(lines), area);
     }
 }
 
@@ -262,10 +400,13 @@ pub fn link_runs(model: &RenderModel, scroll_line: usize, body: Rect) -> Vec<Lin
         return runs;
     }
     let body_width = usize::from(body.width);
+    // `scroll_line` is absolute; skip relative to the slice offset
+    // exactly as the body Paragraph does (§2.6).
+    let skip = scroll_line.saturating_sub(model.line_offset);
     for (row, line) in model
         .lines
         .iter()
-        .skip(scroll_line)
+        .skip(skip)
         .take(usize::from(body.height))
         .enumerate()
     {
@@ -321,6 +462,89 @@ fn truncate_to_width(text: &str, max_width: usize) -> String {
     out
 }
 
+/// The status-row line for the new-file / Save-As prompt: the label,
+/// a space, the query tail that fits, and a `█` block cursor at the
+/// end of the query (the application hides the real terminal cursor
+/// while a modal prompt is open, so the block is drawn as text —
+/// the find bar's row, with its `SEARCH_CURRENT` style).
+///
+/// The query is edited only at its end (append / Backspace), so
+/// when it overflows the row the visible window is its *tail*,
+/// prefixed with `…` when anything was dropped; cutting is
+/// grapheme-safe (a grapheme wider than the remaining cells is
+/// dropped whole, as in [`truncate_to_width`]). One cell is always
+/// reserved for the cursor block. Degenerate widths (label alone
+/// filling the row, or a 1-cell row) truncate the label instead and
+/// never panic.
+fn newfile_prompt_line(prompt: &NewFilePromptData, width: usize, theme: &Theme) -> UiLine<'static> {
+    let style = to_ratatui(theme.style(style_name::SEARCH_CURRENT));
+    if width == 0 {
+        return UiLine::from("");
+    }
+    let label = format!("{} ", prompt.label);
+    let label_width = tide_text::display_width(&label);
+    let text = if label_width.saturating_add(1) > width {
+        // No room for even the cursor cell after the label: show as
+        // much label as fits, ending in the cursor block.
+        let budget = width.saturating_sub(1);
+        format!("{}█", truncate_to_width(&label, budget))
+    } else {
+        let query_budget = width - label_width - 1;
+        format!(
+            "{}{}█",
+            label,
+            truncate_query_tail(&prompt.query, query_budget)
+        )
+    };
+    UiLine::from(UiSpan::styled(text, style))
+}
+
+/// `query` fitted to `max_width` cells from the *end* (see
+/// [`newfile_prompt_line`]): unchanged when it fits, otherwise its
+/// last graphemes that fit — prefixed with `…` when there is room
+/// for the ellipsis after reserving its cell — cut only at
+/// grapheme boundaries.
+fn truncate_query_tail(query: &str, max_width: usize) -> String {
+    if max_width == 0 || tide_text::display_width(query) <= max_width {
+        return if max_width == 0 {
+            String::new()
+        } else {
+            query.to_owned()
+        };
+    }
+    let (ellipsis, budget) = if max_width >= 2 {
+        ("…", max_width - 1)
+    } else {
+        ("", max_width)
+    };
+    // Collect grapheme byte ranges, then keep the trailing ones
+    // whose total width fits the budget.
+    let mut graphemes: Vec<(usize, usize)> = Vec::new();
+    for i in 0..tide_text::grapheme_count(query) {
+        let start = tide_text::grapheme_to_byte(query, GraphemeIndex(i)).get();
+        let end = tide_text::grapheme_to_byte(query, GraphemeIndex(i + 1)).get();
+        graphemes.push((start, end));
+    }
+    let mut used = 0_usize;
+    let mut keep_from = graphemes.len();
+    for (index, &(start, end)) in graphemes.iter().enumerate().rev() {
+        let Some(grapheme) = query.get(start..end) else {
+            break;
+        };
+        let grapheme_width = tide_text::grapheme_display_width(grapheme);
+        if used.saturating_add(grapheme_width) > budget {
+            break;
+        }
+        used = used.saturating_add(grapheme_width);
+        keep_from = index;
+    }
+    let tail_start = graphemes
+        .get(keep_from)
+        .map_or(query.len(), |(start, _)| *start);
+    let tail = query.get(tail_start..).unwrap_or_default();
+    format!("{ellipsis}{tail}")
+}
+
 /// Overlays every visible image slot in `model.images` onto the
 /// already-rendered body. Slots scrolled above the viewport or
 /// starting at/below the body's bottom edge draw nothing; all
@@ -354,28 +578,98 @@ fn draw_image_slots(
         }
         let top_y = body.y.saturating_add(row);
         match &slot.pixels {
-            Some(pixels) => {
-                draw_pixel_slot(frame, slot, pixels, x0, top_y, body_right, body_bottom)
-            }
+            Some(pixels) => draw_pixel_slot(frame, theme, slot, pixels, x0, top_y, body),
             None => draw_card_slot(frame, theme, slot, x0, top_y, body_right, body_bottom),
         }
     }
 }
 
-/// Draws one pixel slot as upper-half blocks: cell `(c, r)` shows
-/// pixel row `2r` as the foreground and `2r + 1` as the background.
-/// Alpha is ignored (there is no blending against the cell beneath);
-/// pixels beyond the source size read as opaque black via
-/// [`DecodedPixels::pixel`].
+/// Alpha at or below this is treated as fully transparent: the
+/// half-pixel contributes nothing (≈12% of 255; alpha 30 is the last
+/// invisible value). Faint anti-aliased residue below this is
+/// indistinguishable from the terminal background it sits on.
+const ALPHA_INVISIBLE_MAX: u8 = 30;
+
+/// Alpha at or above this is treated as opaque (≈95% of 255) and is
+/// drawn unblended; alphas between
+/// `ALPHA_INVISIBLE_MAX + 1` and `ALPHA_OPAQUE_MIN - 1` are partial
+/// and blend over the theme `image_backdrop`.
+const ALPHA_OPAQUE_MIN: u8 = 243;
+
+/// The theme `image_backdrop` colour: the style's background,
+/// falling back to its foreground (both are set by the built-in
+/// themes; a `with_style` override may set only one). Falls back to
+/// black for a theme that defines no such token.
+fn image_backdrop(theme: &Theme) -> (u8, u8, u8) {
+    theme
+        .get(style_name::IMAGE_BACKDROP)
+        .and_then(|style| style.background.or(style.foreground))
+        .unwrap_or((0, 0, 0))
+}
+
+/// Source-over blend of one pixel over an opaque backdrop:
+/// `out = fg * a/255 + backdrop * (1 - a/255)` per channel, rounded
+/// to nearest (`+127` before the `/255` division). Alpha 255 returns
+/// the foreground and 0 the backdrop, exactly.
+fn blend_over_backdrop(
+    foreground: (u8, u8, u8),
+    alpha: u8,
+    backdrop: (u8, u8, u8),
+) -> (u8, u8, u8) {
+    let a = u32::from(alpha);
+    let blend = |fg: u8, bg: u8| -> u8 {
+        ((u32::from(fg) * a + u32::from(bg) * (255 - a) + 127) / 255) as u8
+    };
+    (
+        blend(foreground.0, backdrop.0),
+        blend(foreground.1, backdrop.1),
+        blend(foreground.2, backdrop.2),
+    )
+}
+
+/// The colour one half-pixel effectively draws in, or `None` when it
+/// draws nothing: out-of-bounds (`None` from
+/// [`DecodedPixels::pixel_rgba`]) and alpha ≤
+/// [`ALPHA_INVISIBLE_MAX`] are invisible; alpha ≥
+/// [`ALPHA_OPAQUE_MIN`] is the raw pixel; anything between is the
+/// pixel blended over `backdrop`.
+fn effective_colour(pixel: Option<[u8; 4]>, backdrop: (u8, u8, u8)) -> Option<(u8, u8, u8)> {
+    let [r, g, b, a] = pixel?;
+    if a <= ALPHA_INVISIBLE_MAX {
+        None
+    } else if a >= ALPHA_OPAQUE_MIN {
+        Some((r, g, b))
+    } else {
+        Some(blend_over_backdrop((r, g, b), a, backdrop))
+    }
+}
+
+/// Draws one pixel slot as half-blocks: cell `(c, r)` shows pixel
+/// row `2r` (upper) and `2r + 1` (lower), alpha-aware (B21):
+///
+/// - both half-pixels invisible (see [`effective_colour`]; pixels
+///   beyond the source size count as invisible via
+///   [`DecodedPixels::pixel_rgba`] — *not* the opaque black
+///   [`DecodedPixels::pixel`] fallback): the cell is reset only, so
+///   the terminal's default background shows through;
+/// - upper only: `▀` with fg = upper, bg = Reset;
+/// - lower only: `▄` with fg = lower, bg = Reset;
+/// - both visible: `▀` with fg = upper, bg = lower (unchanged).
+///
+/// Partial-alpha pixels are blended over the theme
+/// [`style_name::IMAGE_BACKDROP`] first (see [`effective_colour`]).
 fn draw_pixel_slot(
     frame: &mut Frame,
+    theme: &Theme,
     slot: &ImageSlot,
     pixels: &DecodedPixels,
     x0: u16,
     top_y: u16,
-    body_right: u16,
-    body_bottom: u16,
+    body: Rect,
 ) {
+    let body_right = body.x.saturating_add(body.width);
+    let body_bottom = body.y.saturating_add(body.height);
+    let backdrop = image_backdrop(theme);
     let buffer = frame.buffer_mut();
     for r in 0..slot.rows {
         let y = top_y.saturating_add(r);
@@ -387,18 +681,42 @@ fn draw_pixel_slot(
             if x >= body_right {
                 break;
             }
-            let upper = pixels.pixel(u32::from(c), u32::from(r).saturating_mul(2));
-            let lower = pixels.pixel(
-                u32::from(c),
-                u32::from(r).saturating_mul(2).saturating_add(1),
+            let upper = effective_colour(
+                pixels.pixel_rgba(u32::from(c), u32::from(r).saturating_mul(2)),
+                backdrop,
+            );
+            let lower = effective_colour(
+                pixels.pixel_rgba(
+                    u32::from(c),
+                    u32::from(r).saturating_mul(2).saturating_add(1),
+                ),
+                backdrop,
             );
             let cell = &mut buffer[(x, y)];
             // Reset first so no style/attribute from the placeholder
             // body text (or an earlier slot) leaks into the block.
+            // A both-invisible cell stays exactly this reset cell —
+            // no symbol, terminal-default colours — so the real
+            // terminal background shows through.
             cell.reset();
-            cell.set_symbol("▀");
-            cell.set_fg(Color::Rgb(upper[0], upper[1], upper[2]));
-            cell.set_bg(Color::Rgb(lower[0], lower[1], lower[2]));
+            match (upper, lower) {
+                (None, None) => {}
+                (Some(upper), None) => {
+                    cell.set_symbol("▀");
+                    cell.set_fg(Color::Rgb(upper.0, upper.1, upper.2));
+                    cell.set_bg(Color::Reset);
+                }
+                (None, Some(lower)) => {
+                    cell.set_symbol("▄");
+                    cell.set_fg(Color::Rgb(lower.0, lower.1, lower.2));
+                    cell.set_bg(Color::Reset);
+                }
+                (Some(upper), Some(lower)) => {
+                    cell.set_symbol("▀");
+                    cell.set_fg(Color::Rgb(upper.0, upper.1, upper.2));
+                    cell.set_bg(Color::Rgb(lower.0, lower.1, lower.2));
+                }
+            }
         }
     }
 }
@@ -470,14 +788,37 @@ fn card_label(slot: &ImageSlot) -> String {
 /// foreground/background win when set. Layout currently emits
 /// `styles == ["selection"]` for selected runs, so those fold to
 /// exactly the selection style — the previous look, unchanged.
+///
+/// Explicit per-span colours ([`Span::fg`]/[`Span::bg`]) are then
+/// applied ahead of the folded theme colours, and explicit
+/// [`Span::bold`] unions into the attributes; every other theme
+/// attribute/colour field (italic, underline, …) still comes from
+/// the theme. One exception: a run carrying the `"selection"`
+/// style keeps the selection colours — selection wins over
+/// explicit colours, matching the layout-side overlay precedence.
 fn span_style(theme: &Theme, span: &Span) -> Style {
     let mut styles = span.styles.iter();
-    let Some(first) = styles.next() else {
-        return theme.style(&span.style);
+    let folded = match styles.next() {
+        None => theme.style(&span.style),
+        Some(first) => styles.fold(theme.style(first), |acc, next| {
+            acc.overlay(theme.style(next))
+        }),
     };
-    styles.fold(theme.style(first), |acc, next| {
-        acc.overlay(theme.style(next))
-    })
+    let selected = span.style == style_name::SELECTION
+        || span.styles.iter().any(|s| s == style_name::SELECTION);
+    let mut out = folded;
+    if !selected {
+        if let Some(fg) = span.fg {
+            out = out.with_foreground(fg);
+        }
+        if let Some(bg) = span.bg {
+            out = out.with_background(bg);
+        }
+    }
+    if span.bold {
+        out = out.with_attributes(Attributes::BOLD);
+    }
+    out
 }
 
 /// Draws the vertical divider in the sidebar's last column
@@ -660,8 +1001,8 @@ mod tests {
     use super::*;
     use ratatui::{Terminal, backend::TestBackend};
     use tide_render_model::{
-        DecodedPixels, FindBarData, ImageSlot, Line, OutlineData, OutlineItem, PaletteData,
-        SidebarRow, Span,
+        DecodedPixels, EmptyStateData, EmptyStateVariant, FindBarData, HelpData, ImageSlot, Line,
+        NewFilePromptData, OutlineData, OutlineItem, PaletteData, SidebarRow, Span,
     };
     use tide_theme::Theme;
     use tide_types::{ByteOffset, Revision, SourceRange};
@@ -752,6 +1093,28 @@ mod tests {
                 10, 20, 30, 255,
             ],
         }
+    }
+
+    fn rgba_pixels(width: u32, height: u32, pixels: &[[u8; 4]]) -> DecodedPixels {
+        DecodedPixels {
+            width,
+            height,
+            rgba: pixels.iter().flatten().copied().collect(),
+        }
+    }
+
+    fn buffer_for_pixel_slot(
+        pixels: DecodedPixels,
+        cols: u16,
+        rows: u16,
+        theme: &Theme,
+    ) -> ratatui::buffer::Buffer {
+        let model = model_with_slot(
+            vec![Line::new(); usize::from(rows)],
+            image_slot(cols, rows, Some(pixels), "", "img.png"),
+        );
+        let overlay = OverlayData::default();
+        draw_with(TestBackend::new(20, 4), &model, theme, &params(&overlay))
     }
 
     #[test]
@@ -854,6 +1217,236 @@ mod tests {
     }
 
     #[test]
+    fn newfile_prompt_overrides_status_row_with_label_query_and_cursor_block() {
+        let model = model_with(vec![Line::new()], 40);
+        let overlay = OverlayData {
+            newfile: Some(NewFilePromptData {
+                label: "New file:".to_owned(),
+                query: "./untitled.md".to_owned(),
+            }),
+            ..Default::default()
+        };
+        let mut p = params(&overlay);
+        p.status = "saved";
+        let buffer = draw_with(TestBackend::new(40, 4), &model, &Theme::dark(), &p);
+        let status_row = row_text(&buffer, 3, 40);
+        assert!(
+            status_row.contains("New file: ./untitled.md█"),
+            "{status_row:?}"
+        );
+        assert!(!status_row.contains("saved"), "{status_row:?}");
+    }
+
+    #[test]
+    fn newfile_prompt_hidden_when_none_and_status_row_shows() {
+        let model = model_with(vec![Line::new()], 40);
+        let overlay = OverlayData::default();
+        assert_eq!(overlay.newfile, None);
+        let mut p = params(&overlay);
+        p.status = "saved";
+        let buffer = draw_with(TestBackend::new(40, 4), &model, &Theme::dark(), &p);
+        let status_row = row_text(&buffer, 3, 40);
+        assert!(status_row.contains("saved"), "{status_row:?}");
+        assert!(!status_row.contains("New file:"), "{status_row:?}");
+        assert!(!status_row.contains('█'), "{status_row:?}");
+    }
+
+    #[test]
+    fn newfile_prompt_long_query_shows_tail_with_ellipsis_and_never_panics() {
+        let model = model_with(vec![Line::new()], 20);
+        let overlay = OverlayData {
+            newfile: Some(NewFilePromptData {
+                label: "Save as:".to_owned(),
+                // Multi-byte graphemes plus a long head: the visible
+                // window must be the tail (editing is at the end),
+                // cut on grapheme boundaries, within the row.
+                query: "éééééééééééévery/long/path/end.md".to_owned(),
+            }),
+            ..Default::default()
+        };
+        let buffer = draw_with(
+            TestBackend::new(20, 4),
+            &model,
+            &Theme::dark(),
+            &params(&overlay),
+        );
+        let status_row = row_text(&buffer, 3, 20);
+        assert!(status_row.contains("Save as:"), "{status_row:?}");
+        assert!(
+            status_row.contains('…'),
+            "ellipsis marks the drop: {status_row:?}"
+        );
+        assert!(
+            status_row.contains("end.md█"),
+            "tail + cursor: {status_row:?}"
+        );
+        assert_eq!(
+            status_row.chars().count(),
+            20,
+            "row fills exactly: {status_row:?}"
+        );
+
+        // Degenerate widths: label alone may fill (or exceed) the
+        // row; drawing must simply not panic and stay in bounds.
+        for width in [1_u16, 2, 3, 5, 9, 10] {
+            let buffer = draw_with(
+                TestBackend::new(width, 4),
+                &model,
+                &Theme::dark(),
+                &params(&overlay),
+            );
+            let _ = row_text(&buffer, 3, width);
+        }
+    }
+
+    #[test]
+    fn newfile_prompt_not_drawn_on_single_row_frame() {
+        let model = model_with(vec![Line::with_spans(vec![span("Hello", "text")])], 20);
+        let overlay = OverlayData {
+            newfile: Some(NewFilePromptData {
+                label: "New file:".to_owned(),
+                query: "untitled.md".to_owned(),
+            }),
+            ..Default::default()
+        };
+        let buffer = draw_with(
+            TestBackend::new(20, 1),
+            &model,
+            &Theme::dark(),
+            &params(&overlay),
+        );
+        let row0 = row_text(&buffer, 0, 20);
+        assert!(row0.contains("Hello"), "{row0:?}");
+        assert!(!row0.contains("untitled"), "no status row on a 1-row frame");
+    }
+
+    fn empty_data() -> EmptyStateData {
+        EmptyStateData {
+            variant: EmptyStateVariant::EmptyFolder,
+            root_label: ".".to_owned(),
+            title: "Tide".to_owned(),
+            tagline: "Markdown-first terminal workspace".to_owned(),
+            footer: ". — empty folder".to_owned(),
+            hints: vec![
+                ("Type".to_owned(), "Start writing".to_owned()),
+                ("Ctrl+N".to_owned(), "New file".to_owned()),
+                ("Ctrl+G".to_owned(), "Help".to_owned()),
+                ("Ctrl+Q".to_owned(), "Quit".to_owned()),
+            ],
+            one_line: "Tide — type to write · Ctrl+N new · Ctrl+G help · Ctrl+Q quit".to_owned(),
+        }
+    }
+
+    fn joined_rows(buffer: &ratatui::buffer::Buffer, width: u16, height: u16) -> String {
+        (0..height)
+            .map(|y| row_text(buffer, y, width))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn empty_state_centred_at_80x24() {
+        let model = model_with(vec![Line::new()], 80);
+        let overlay = OverlayData {
+            empty_state: Some(empty_data()),
+            ..Default::default()
+        };
+        let buffer = draw_with(
+            TestBackend::new(80, 24),
+            &model,
+            &Theme::dark(),
+            &params(&overlay),
+        );
+        let all = joined_rows(&buffer, 80, 24);
+        assert!(all.contains("Tide"), "\n{all}");
+        assert!(all.contains("Markdown-first terminal workspace"), "\n{all}");
+        assert!(all.contains("Ctrl+N"), "\n{all}");
+        assert!(all.contains("New file"), "\n{all}");
+        assert!(all.contains("empty folder"), "\n{all}");
+        // Centred block: title is below row 0 and starts mid-row.
+        let row0 = row_text(&buffer, 0, 80);
+        assert!(!row0.contains("Tide"), "block below cursor row: {row0:?}");
+        let title_row = (0..24_u16)
+            .find(|&y| row_text(&buffer, y, 80).contains("Tide"))
+            .expect("title row");
+        let start = row_text(&buffer, title_row, 80)
+            .find("Tide")
+            .expect("title col");
+        assert!((30..=50).contains(&start), "title roughly centred: {start}");
+    }
+
+    #[test]
+    fn empty_state_one_line_fallback_at_30x5() {
+        let model = model_with(vec![Line::new()], 30);
+        let overlay = OverlayData {
+            empty_state: Some(empty_data()),
+            ..Default::default()
+        };
+        let buffer = draw_with(
+            TestBackend::new(30, 5),
+            &model,
+            &Theme::dark(),
+            &params(&overlay),
+        );
+        let all = joined_rows(&buffer, 30, 5);
+        assert!(all.contains("Tide"), "\n{all}");
+        assert!(all.contains("Ctrl+N"), "\n{all}");
+        assert!(
+            !all.contains("Markdown-first"),
+            "full block collapsed: \n{all}"
+        );
+    }
+
+    #[test]
+    fn empty_state_and_help_never_panic_at_degenerate_sizes() {
+        let model = model_with(vec![Line::new()], 1);
+        for (w, h) in [(1_u16, 1_u16), (20, 1), (1, 5), (2, 2)] {
+            let overlay = OverlayData {
+                empty_state: Some(empty_data()),
+                help: Some(HelpData {
+                    rows: vec![("Ctrl+N".to_owned(), "New file".to_owned())],
+                    selected: 0,
+                    scroll_offset: 0,
+                }),
+                ..Default::default()
+            };
+            let buffer = draw_with(
+                TestBackend::new(w, h),
+                &model,
+                &Theme::dark(),
+                &params(&overlay),
+            );
+            let _ = joined_rows(&buffer, w, h);
+        }
+    }
+
+    #[test]
+    fn help_box_draws_title_and_rows() {
+        let model = model_with(vec![Line::new()], 80);
+        let overlay = OverlayData {
+            help: Some(HelpData {
+                rows: vec![
+                    ("Ctrl+N".to_owned(), "New file".to_owned()),
+                    ("Ctrl+Q".to_owned(), "Quit".to_owned()),
+                ],
+                selected: 0,
+                scroll_offset: 0,
+            }),
+            ..Default::default()
+        };
+        let buffer = draw_with(
+            TestBackend::new(80, 24),
+            &model,
+            &Theme::dark(),
+            &params(&overlay),
+        );
+        let all = joined_rows(&buffer, 80, 24);
+        assert!(all.contains("Keys"), "\n{all}");
+        assert!(all.contains("Ctrl+N"), "\n{all}");
+        assert!(all.contains("Quit"), "\n{all}");
+    }
+
+    #[test]
     fn selection_style_maps_to_explicit_background() {
         // Layout turns selected graphemes into "selection" spans; the
         // theme now defines that as fg-on-bg (no REVERSED anywhere).
@@ -939,6 +1532,67 @@ mod tests {
             );
             assert_eq!(cell.fg, Color::Rgb(4, 5, 6));
         }
+    }
+
+    #[test]
+    fn explicit_colours_override_theme_and_bold_unions() {
+        use ratatui::style::{Color, Modifier};
+        use tide_theme::{Attributes, Style};
+
+        // Theme style conflicts on fg/bg and carries ITALIC; the
+        // span's explicit fg/bg must win, bold must union in, and
+        // the theme's italic must survive.
+        let theme = Theme::dark().with_style(
+            style_name::TEXT,
+            Style::new(Some((1, 2, 3)), Some((4, 5, 6)), Attributes::ITALIC),
+        );
+        let mut coloured = span("hi", style_name::TEXT).with_colours(
+            Some((200, 10, 20)),
+            Some((10, 20, 200)),
+            true,
+        );
+        coloured.styles = vec![style_name::TEXT.to_owned()];
+        let model = model_with(vec![Line::with_spans(vec![coloured])], 20);
+        let overlay = OverlayData::default();
+        let buffer = draw_with(TestBackend::new(20, 4), &model, &theme, &params(&overlay));
+        for x in 0..2_u16 {
+            let cell = &buffer[(x, 0)];
+            assert_eq!(cell.fg, Color::Rgb(200, 10, 20), "cell {x} fg");
+            assert_eq!(cell.bg, Color::Rgb(10, 20, 200), "cell {x} bg");
+            assert!(
+                cell.modifier.contains(Modifier::BOLD | Modifier::ITALIC),
+                "cell {x} modifier {:?} must union explicit BOLD with theme ITALIC",
+                cell.modifier
+            );
+        }
+    }
+
+    #[test]
+    fn selection_background_still_overrides_explicit_bg() {
+        use ratatui::style::Color;
+
+        // A selected run keeps the theme selection colours even
+        // though the span carries explicit fg/bg.
+        let theme = Theme::dark();
+        let sel_bg = theme.style(style_name::SELECTION).background;
+        let mut selected = span("hi", style_name::SELECTION).with_colours(
+            Some((200, 10, 20)),
+            Some((10, 20, 200)),
+            true,
+        );
+        selected.styles = vec![style_name::SELECTION.to_owned()];
+        let model = model_with(vec![Line::with_spans(vec![selected])], 20);
+        let overlay = OverlayData::default();
+        let buffer = draw_with(TestBackend::new(20, 4), &model, &theme, &params(&overlay));
+        assert_eq!(
+            buffer[(0, 0)].bg,
+            Color::Rgb(
+                sel_bg.expect("selection bg").0,
+                sel_bg.expect("selection bg").1,
+                sel_bg.expect("selection bg").2
+            ),
+            "selection bg must win over explicit bg"
+        );
     }
 
     #[test]
@@ -1470,6 +2124,8 @@ mod tests {
                 // and highlighting must follow the clamp.
                 selected: 99,
                 scroll_offset: 0,
+                indexing: false,
+                indexed_files: 2,
             }),
             ..Default::default()
         };
@@ -1516,6 +2172,8 @@ mod tests {
                 ],
                 selected: 1,
                 scroll_offset: 0,
+                indexing: false,
+                indexed_files: 3,
             }),
             ..Default::default()
         };
@@ -1532,6 +2190,67 @@ mod tests {
         assert!(row_text(&buffer, 5, 40).contains("gamma.md"));
         assert!(row_text(&buffer, 6, 40).contains('└'));
         assert_eq!(buffer[(8, 3)].symbol(), "│");
+    }
+
+    #[test]
+    fn palette_indexing_suffix_on_prompt_and_empty_body_line() {
+        // Indexing with no matches yet: the prompt suffix appears
+        // and the same text repeats as the first (dimmed) body
+        // line. Geometry is unchanged (80x24 here so the suffix
+        // fits the 60%-width box untruncated).
+        let model = RenderModel::new(Revision::INITIAL, 80);
+        let overlay = OverlayData {
+            palette: Some(PaletteData {
+                query: "x".to_owned(),
+                items: Vec::new(),
+                selected: 0,
+                scroll_offset: 0,
+                indexing: true,
+                indexed_files: 12,
+            }),
+            ..Default::default()
+        };
+        let buffer = draw_with(
+            TestBackend::new(80, 24),
+            &model,
+            &Theme::dark(),
+            &params(&overlay),
+        );
+        let all: String = (0..24u16)
+            .map(|y| row_text(&buffer, y, 80))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            all.matches("indexing… 12 files").count(),
+            2,
+            "prompt suffix + empty-state body line:\n{all}"
+        );
+
+        // Indexing with matches: suffix on the prompt only, items
+        // still drawn, and no duplicated body line.
+        let overlay = OverlayData {
+            palette: Some(PaletteData {
+                query: String::new(),
+                items: vec!["alpha.md".to_owned()],
+                selected: 0,
+                scroll_offset: 0,
+                indexing: true,
+                indexed_files: 3,
+            }),
+            ..Default::default()
+        };
+        let buffer = draw_with(
+            TestBackend::new(80, 24),
+            &model,
+            &Theme::dark(),
+            &params(&overlay),
+        );
+        let all: String = (0..24u16)
+            .map(|y| row_text(&buffer, y, 80))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(all.matches("indexing… 3 files").count(), 1, "\n{all}");
+        assert!(all.contains("alpha.md"), "\n{all}");
     }
 
     fn outline(items: Vec<(&str, u8)>, selected: usize) -> OutlineData {
@@ -1650,6 +2369,8 @@ mod tests {
                         items: (0..5).map(|i| format!("item-{i}.md")).collect(),
                         selected: 4,
                         scroll_offset: 3,
+                        indexing: false,
+                        indexed_files: 5,
                     }),
                     ..Default::default()
                 };
@@ -1713,8 +2434,13 @@ mod tests {
             &Theme::dark(),
             &params(&overlay),
         );
-        // Upper pixel row is the foreground, lower row the background;
-        // the second pixel's alpha (128) is ignored.
+        // Upper pixel row is the foreground, lower row the background.
+        // The second pixel's alpha (128) is partial, so its green is
+        // blended over the dark theme's image_backdrop (30, 30, 46):
+        // (0*128 + 30*127 + 127)/255 = 15,
+        // (255*128 + 30*127 + 127)/255 = 143,
+        // (0*128 + 46*127 + 127)/255 = 23. The opaque lower pixel is
+        // drawn raw.
         let cell = &buffer[(0, 0)];
         assert_eq!(cell.symbol(), "▀");
         assert_eq!(cell.fg, Color::Rgb(255, 0, 0));
@@ -1722,7 +2448,7 @@ mod tests {
         assert!(cell.modifier.is_empty(), "cell style reset: {cell:?}");
         let cell = &buffer[(1, 0)];
         assert_eq!(cell.symbol(), "▀");
-        assert_eq!(cell.fg, Color::Rgb(0, 255, 0));
+        assert_eq!(cell.fg, Color::Rgb(15, 143, 23));
         assert_eq!(cell.bg, Color::Rgb(10, 20, 30));
     }
 
@@ -1742,6 +2468,146 @@ mod tests {
         assert_ne!(buffer[(1, 0)].symbol(), "▀");
         assert_eq!(buffer[(2, 0)].symbol(), "▀");
         assert_eq!(buffer[(3, 0)].symbol(), "▀");
+    }
+
+    #[test]
+    fn pixel_slot_both_transparent_resets_cell() {
+        use ratatui::style::Color;
+
+        // Alpha 0 above, alpha 30 (the last invisible value) below:
+        // neither half draws, so the cell is a plain reset cell and
+        // the terminal background shows through.
+        let pixels = rgba_pixels(1, 2, &[[255, 0, 255, 0], [0, 255, 0, 30]]);
+        let buffer = buffer_for_pixel_slot(pixels, 1, 1, &Theme::dark());
+        let cell = &buffer[(0, 0)];
+        assert_eq!(cell.symbol(), " ");
+        assert_eq!(cell.fg, Color::Reset);
+        assert_eq!(cell.bg, Color::Reset);
+        assert!(cell.modifier.is_empty(), "cell style reset: {cell:?}");
+    }
+
+    #[test]
+    fn pixel_slot_upper_only_and_lower_only_half_blocks() {
+        use ratatui::style::Color;
+
+        // Column 0: opaque upper, transparent lower. Column 1:
+        // near-transparent (12) upper, opaque lower.
+        let pixels = rgba_pixels(
+            2,
+            2,
+            &[
+                [200, 10, 20, 255],
+                [9, 9, 9, 12],
+                [9, 9, 9, 0],
+                [10, 20, 200, 255],
+            ],
+        );
+        let buffer = buffer_for_pixel_slot(pixels, 2, 1, &Theme::dark());
+        let cell = &buffer[(0, 0)];
+        assert_eq!(cell.symbol(), "▀");
+        assert_eq!(cell.fg, Color::Rgb(200, 10, 20));
+        assert_eq!(cell.bg, Color::Reset);
+        let cell = &buffer[(1, 0)];
+        assert_eq!(cell.symbol(), "▄");
+        assert_eq!(cell.fg, Color::Rgb(10, 20, 200));
+        assert_eq!(cell.bg, Color::Reset);
+    }
+
+    #[test]
+    fn pixel_slot_partial_alpha_blends_over_image_backdrop() {
+        use ratatui::style::Color;
+        use tide_theme::Style;
+
+        // Known backdrop (100, 150, 200). Blend per channel:
+        // (fg*128 + backdrop*127 + 127) / 255.
+        // Column 0: (0,255,0) over backdrop = (50, 203, 100), over an
+        // opaque lower pixel drawn raw. Column 1: transparent upper,
+        // (200,100,50) blended = (150, 125, 125) drawn as `▄`.
+        let backdrop = (100, 150, 200);
+        let theme = Theme::dark().with_style(
+            style_name::IMAGE_BACKDROP,
+            Style::new(
+                Some(backdrop),
+                Some(backdrop),
+                tide_theme::Attributes::empty(),
+            ),
+        );
+        let pixels = rgba_pixels(
+            2,
+            2,
+            &[
+                [0, 255, 0, 128],
+                [1, 2, 3, 0],
+                [10, 20, 30, 255],
+                [200, 100, 50, 128],
+            ],
+        );
+        let buffer = buffer_for_pixel_slot(pixels, 2, 1, &theme);
+        let cell = &buffer[(0, 0)];
+        assert_eq!(cell.symbol(), "▀");
+        assert_eq!(cell.fg, Color::Rgb(50, 203, 100));
+        assert_eq!(cell.bg, Color::Rgb(10, 20, 30));
+        let cell = &buffer[(1, 0)];
+        assert_eq!(cell.symbol(), "▄");
+        assert_eq!(cell.fg, Color::Rgb(150, 125, 125));
+        assert_eq!(cell.bg, Color::Reset);
+    }
+
+    #[test]
+    fn transparent_image_draws_nothing_b21_regression() {
+        use ratatui::style::Color;
+
+        // B21: an all-transparent image (garish RGB under alpha 0)
+        // must not paint half-blocks/black — every cell stays reset.
+        let pixels = rgba_pixels(
+            2,
+            2,
+            &[
+                [255, 0, 255, 0],
+                [0, 255, 255, 0],
+                [255, 255, 0, 0],
+                [123, 45, 67, 0],
+            ],
+        );
+        let buffer = buffer_for_pixel_slot(pixels, 2, 1, &Theme::dark());
+        for x in 0..2_u16 {
+            let cell = &buffer[(x, 0)];
+            assert_eq!(cell.symbol(), " ", "cell {x}: {cell:?}");
+            assert_eq!(cell.fg, Color::Reset, "cell {x}");
+            assert_eq!(cell.bg, Color::Reset, "cell {x}");
+            assert!(cell.modifier.is_empty(), "cell {x}: {cell:?}");
+        }
+    }
+
+    #[test]
+    fn effective_colour_thresholds_and_blend_math() {
+        let backdrop = (100, 150, 200);
+        // Out of bounds and alpha <= 30 (≈12%) are invisible.
+        assert_eq!(effective_colour(None, backdrop), None);
+        assert_eq!(effective_colour(Some([255, 255, 255, 0]), backdrop), None);
+        assert_eq!(effective_colour(Some([255, 255, 255, 30]), backdrop), None);
+        // Partial range 31..=242 blends over the backdrop:
+        // white at 31 -> (119, 163, 207); white at 242 -> (247, 250, 252).
+        assert_eq!(
+            effective_colour(Some([255, 255, 255, 31]), backdrop),
+            Some((119, 163, 207))
+        );
+        assert_eq!(
+            effective_colour(Some([255, 255, 255, 242]), backdrop),
+            Some((247, 250, 252))
+        );
+        // Alpha >= 243 (>95%) is drawn raw, unblended.
+        assert_eq!(
+            effective_colour(Some([255, 255, 255, 243]), backdrop),
+            Some((255, 255, 255))
+        );
+        assert_eq!(
+            effective_colour(Some([1, 2, 3, 255]), backdrop),
+            Some((1, 2, 3))
+        );
+        // Blend endpoints are exact.
+        assert_eq!(blend_over_backdrop((1, 2, 3), 255, backdrop), (1, 2, 3));
+        assert_eq!(blend_over_backdrop((1, 2, 3), 0, backdrop), backdrop);
     }
 
     #[test]
@@ -1897,7 +2763,8 @@ mod tests {
         assert!(!status_row.contains('─'), "{status_row:?}");
 
         // Pixel slot extending past the right and bottom edges:
-        // out-of-source pixels read as opaque black, no panic.
+        // out-of-source pixels are invisible (reset cells), no
+        // panic and no opaque-black garbage beyond the image.
         let mut slot = image_slot(100, 5, Some(two_by_two_pixels()), "", "img.png");
         slot.line_start = 2;
         let model = model_with_slot(vec![Line::new(); 3], slot);
@@ -1908,9 +2775,10 @@ mod tests {
             &params(&overlay),
         );
         let cell = &buffer[(19, 2)];
-        assert_eq!(cell.symbol(), "▀");
-        assert_eq!(cell.fg, Color::Rgb(0, 0, 0));
-        assert_eq!(cell.bg, Color::Rgb(0, 0, 0));
+        assert_eq!(cell.symbol(), " ");
+        assert_eq!(cell.fg, Color::Reset);
+        assert_eq!(cell.bg, Color::Reset);
+        assert!(cell.modifier.is_empty(), "cell style reset: {cell:?}");
     }
 
     #[test]
@@ -2023,6 +2891,98 @@ mod tests {
                 y: 3,
                 text: "second".to_owned(),
                 destination: "https://b.test".to_owned(),
+            }]
+        );
+    }
+
+    /// Builds a windowed model the way `tide-layout::layout_window`
+    /// would: `lines` is the slice starting at absolute line
+    /// `offset`, and the virtual total covers the whole document.
+    fn windowed_model(lines: Vec<Line>, offset: usize, virtual_total: usize) -> RenderModel {
+        let mut m = model_with(lines, 20);
+        m.line_offset = offset;
+        m.virtual_line_count = virtual_total;
+        m
+    }
+
+    #[test]
+    fn windowed_draw_skips_relative_to_line_offset() {
+        // Absolute scroll_line 12 into a slice starting at line 10
+        // must draw slice lines 2.. (L12, L13, L14), not skip 12
+        // slice lines past the end.
+        let lines: Vec<Line> = (10..16)
+            .map(|n| Line::with_spans(vec![span(&format!("L{n}"), "text")]))
+            .collect();
+        let model = windowed_model(lines, 10, 30);
+        let overlay = OverlayData::default();
+        let mut p = params(&overlay);
+        p.scroll_line = 12;
+        let buffer = draw_with(TestBackend::new(20, 4), &model, &Theme::dark(), &p);
+        assert!(row_text(&buffer, 0, 20).contains("L12"), "row0");
+        assert!(row_text(&buffer, 1, 20).contains("L13"), "row1");
+        assert!(row_text(&buffer, 2, 20).contains("L14"), "row2");
+    }
+
+    #[test]
+    fn windowed_scrollbar_uses_virtual_line_count() {
+        // The slice (3 lines) fits the 3-row body, so a scrollbar
+        // drawn here can only come from the virtual total (1000).
+        let lines: Vec<Line> = (10..13)
+            .map(|n| Line::with_spans(vec![span(&format!("L{n}"), "text")]))
+            .collect();
+        let model = windowed_model(lines.clone(), 10, 1000);
+        let overlay = OverlayData::default();
+        let mut p = params(&overlay);
+        p.scroll_line = 10;
+        let buffer = draw_with(TestBackend::new(20, 4), &model, &Theme::dark(), &p);
+        let last_col: String = (0..3_u16)
+            .map(|y| buffer[(19, y)].symbol().to_owned())
+            .collect();
+        assert!(
+            last_col.contains('█') || last_col.contains('│'),
+            "scrollbar from virtual count expected, last column: {last_col:?}"
+        );
+        // Contrast: a full model whose whole content fits the body
+        // draws no scrollbar at all.
+        let full = model_with(lines, 20);
+        let mut p = params(&overlay);
+        p.scroll_line = 0;
+        let buffer = draw_with(TestBackend::new(20, 4), &full, &Theme::dark(), &p);
+        let last_col: String = (0..3_u16)
+            .map(|y| buffer[(19, y)].symbol().to_owned())
+            .collect();
+        assert!(
+            !last_col.contains('█'),
+            "no thumb when content fits: {last_col:?}"
+        );
+    }
+
+    #[test]
+    fn windowed_link_runs_skip_relative_to_line_offset() {
+        // Slice lines are absolute 10..13; scroll_line 12 must put
+        // the L12 link at row 0 (not skip past the slice end).
+        let lines: Vec<Line> = (10..13)
+            .map(|n| {
+                Line::with_spans(vec![link_span(
+                    &format!("L{n}"),
+                    &format!("https://{n}.test"),
+                )])
+            })
+            .collect();
+        let model = windowed_model(lines, 10, 30);
+        let body = Rect {
+            x: 0,
+            y: 0,
+            width: 20,
+            height: 3,
+        };
+        assert_eq!(
+            link_runs(&model, 12, body),
+            vec![LinkRun {
+                x: 0,
+                y: 0,
+                text: "L12".to_owned(),
+                destination: "https://12.test".to_owned(),
             }]
         );
     }

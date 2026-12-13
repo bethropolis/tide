@@ -2,16 +2,37 @@
 //! (via `mouse` module dispatch) pointer navigation, and watcher-driven
 //! tree/file-list refresh preserving the user's place.
 
-use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use tide_buffer_api::TextBuffer;
-use tide_explorer::{ExpansionState, ExplorerFlatEntry, ExplorerTree};
+use tide_explorer::{
+    DirListing, ExpansionState, ExplorerEntryKind, ExplorerFlatEntry, ExplorerTree, NodeLoadState,
+};
 use tide_markdown_api::MarkdownParser;
 use tide_terminal_api::{KeyCode, KeyEvent};
 
 use crate::App;
-use crate::types::{Action, AppError, PaneFocus};
+use crate::types::{Action, AppError, DirListingRequest, PaneFocus};
+
+/// What activating the selected explorer entry did, so the mouse
+/// single-click path can decide pane focus: a file that actually
+/// opened focuses the document, while a refused open (and a
+/// directory toggle) leaves focus on the explorer. The keyboard
+/// caller discards this and keeps explorer focus either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExplorerActivation {
+    /// A file was opened (bound, buffer adopted).
+    Opened,
+    /// A file open was refused (dirty buffer / unreadable): nothing
+    /// was adopted and the buffer is untouched.
+    Refused,
+    /// A directory was expanded/collapsed in place.
+    Toggled,
+    /// A synthetic `Loading`/`Error`/`Truncated` row was activated.
+    Synthetic,
+    /// No entry was selected (empty tree).
+    NoEntry,
+}
 
 impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// Attaches the file tree backing the explorer sidebar (builder
@@ -22,8 +43,9 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// direct children visible), selection to the first row, scroll
     /// offset to 0, explicit (dragged) width back to the automatic
     /// width (`None`), hover cleared, and no divider drag in progress.
-    /// In-place refreshes go through `refresh_explorer_and_files`,
-    /// which preserves the user's place (and the dragged width).
+    /// In-place refreshes apply per-directory listings
+    /// (`apply_dir_listing`), which preserve the user's place (and
+    /// the dragged width).
     #[must_use]
     pub fn with_explorer(mut self, explorer: ExplorerTree) -> Self {
         // Default expansion state is fully collapsed: only the startup
@@ -37,6 +59,11 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         self.explorer_width = None;
         self.explorer_hover = None;
         self.divider_dragging = false;
+        // A fresh tree invalidates any queued listings / reveal aimed
+        // at the old one; the id counter stays monotonic so late
+        // results for the old tree cannot collide with new ones.
+        self.dir_listing_outbox.clear();
+        self.pending_reveal = None;
         self
     }
 
@@ -164,85 +191,376 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     }
 
     /// Attaches the file list offered by the fuzzy palette (builder
-    /// style). Recomputes an open palette's matches.
+    /// style). Recomputes an open palette's matches. This is the
+    /// legacy/test seeding API (doc §3.1): it resets the index
+    /// lifecycle to generation 0 with no worker in flight; the CLI
+    /// then begins generation 1 via `begin_files_reindex` after
+    /// seeding the startup root files through here.
     #[must_use]
     pub fn with_files(mut self, files: Vec<PathBuf>) -> Self {
         self.files = files;
+        self.files_generation = 0;
+        self.palette_indexing = false;
+        self.files_truncated = false;
         if self.palette.is_some() {
             self.recompute_palette(true);
         }
         self
     }
 
-    /// Replaces the explorer tree and palette file list in place, for
-    /// refreshing them from disk (e.g. after a filesystem-watcher
-    /// burst) while the app keeps running.
-    ///
-    /// Unlike [`Self::with_explorer`] (the startup builder, which
-    /// resets the view state), this preserves the user's explorer
-    /// state as far as the new tree allows:
-    ///
-    /// - Expansion starts empty (the same collapsed default as
-    ///   startup) and only directories that were expanded before the
-    ///   refresh *and* still exist in the new tree are re-expanded.
-    ///   Newly created directories stay collapsed, so a watcher burst
-    ///   never opens branches the user has not opened.
-    /// - The selected row is preserved by path when that path is
-    ///   still visible in the new tree; otherwise the previous index
-    ///   is clamped into the new visible range.
-    /// - With no previous explorer, everything starts collapsed and
-    ///   the selection resets to the first row.
-    ///
-    /// An open palette's matches are recomputed over the new file
-    /// list, exactly as in [`Self::with_files`].
-    pub fn refresh_explorer_and_files(&mut self, explorer: ExplorerTree, files: Vec<PathBuf>) {
-        let previous_selected_path = self.selected_explorer_entry().map(|entry| entry.path);
-        let previous_selected = self.explorer_selected;
-        let previous_expanded: HashSet<PathBuf> = self
-            .explorer_expansion
-            .expanded_paths()
-            .into_iter()
-            .collect();
-        let had_explorer = self.explorer.is_some();
-        let new_paths: HashSet<PathBuf> = explorer
-            .flatten()
-            .into_iter()
-            .map(|entry| entry.path)
-            .collect();
+    /// Inserts one created file into the palette index (sorted
+    /// insert; a duplicate is a no-op) and recomputes an open
+    /// palette preserving its selection. Watcher-driven (§4.2 of
+    /// the lazy-explorer doc); the CLI stat-filters directories
+    /// out before calling. Assumes `files` stays sorted ascending.
+    pub fn index_file_created(&mut self, path: &Path) {
+        if let Err(index) = self
+            .files
+            .binary_search_by(|entry| entry.as_path().cmp(path))
+        {
+            self.files.insert(index, path.to_path_buf());
+        }
+        self.recompute_palette_preserving_selection();
+    }
 
-        let mut expansion = ExpansionState::new();
-        if had_explorer {
-            // Re-expand only paths the user had expanded that still
-            // exist in the new tree; everything else stays collapsed.
-            for path in &previous_expanded {
-                if new_paths.contains(path) {
-                    expansion.expand(path.clone());
+    /// Removes one deleted file from the palette index (a missing
+    /// path is a no-op) and recomputes an open palette preserving
+    /// its selection. Watcher-driven; see [`Self::index_file_created`].
+    pub fn index_file_removed(&mut self, path: &Path) {
+        if let Ok(index) = self
+            .files
+            .binary_search_by(|entry| entry.as_path().cmp(path))
+        {
+            self.files.remove(index);
+        }
+        self.recompute_palette_preserving_selection();
+    }
+
+    /// Recomputes an open palette's matches without resetting the
+    /// selection: the selected path (if any) is re-selected by
+    /// path after the recompute, falling back to the clamped
+    /// index when it vanished. Index-driven updates only — user
+    /// typing keeps the reset behaviour of `recompute_palette(true)`.
+    pub(crate) fn recompute_palette_preserving_selection(&mut self) {
+        if self.palette.is_none() {
+            return;
+        }
+        let selected_path = self
+            .palette
+            .as_ref()
+            .and_then(|state| state.filtered.get(state.selected).cloned());
+        self.recompute_palette(false);
+        if let Some(path) = selected_path
+            && let Some(state) = &mut self.palette
+            && let Some(index) = state.filtered.iter().position(|entry| entry == &path)
+        {
+            state.selected = index;
+        }
+        self.ensure_palette_selection_visible();
+    }
+
+    // --- Lazy directory listing (outbox / simulated worker) ---
+    //
+    // The app owns request ids, node-state transitions (via
+    // `ExplorerTree`) and the outbox; the CLI owns the worker thread
+    // and pumps `drain_dir_listing_requests` / `apply_dir_listing`.
+    // The app never spawns threads (doc §2.2).
+
+    /// Next request id to mint, without consuming it.
+    fn peek_dir_listing_id(&self) -> u64 {
+        self.next_dir_listing_id
+    }
+
+    /// Consumes the peeked id, wrapping `u64::MAX` back to 1 (0 is
+    /// never a valid id).
+    fn advance_dir_listing_id(&mut self) {
+        self.next_dir_listing_id = if self.next_dir_listing_id == u64::MAX {
+            1
+        } else {
+            self.next_dir_listing_id.saturating_add(1)
+        };
+    }
+
+    /// Requests a listing of `path`, queueing exactly one outbox entry.
+    ///
+    /// If `path` is already `Loading`, returns the in-flight id and
+    /// queues nothing (expand-dedupe). Otherwise mints an id, calls
+    /// `ExplorerTree::begin_loading`, and pushes a
+    /// [`DirListingRequest`]. If the tree refuses (absent / not a
+    /// directory), returns `None` and consumes no id visibly.
+    pub(crate) fn request_listing(&mut self, path: &Path) -> Option<u64> {
+        let tree = self.explorer.as_ref()?;
+        if path == tree.root() {
+            if let Some(id) = tree.root_loading_id() {
+                return Some(id);
+            }
+        } else if let Some(NodeLoadState::Loading { request_id }) = tree.load_state(path) {
+            return Some(*request_id);
+        }
+        let id = self.peek_dir_listing_id();
+        let tree = self.explorer.as_mut()?;
+        if !tree.begin_loading(path, id) {
+            return None;
+        }
+        self.advance_dir_listing_id();
+        self.dir_listing_outbox.push(DirListingRequest {
+            request_id: id,
+            path: path.to_path_buf(),
+        });
+        Some(id)
+    }
+
+    /// Requests a listing of `path` only when it is `Unloaded` or
+    /// `Error` (i.e. not `Loaded` and not already `Loading`). The
+    /// root is never ensured here: its startup listing is synchronous
+    /// and an async root re-list is driven by `invalidate_dir`.
+    pub(crate) fn ensure_dir_listing(&mut self, path: &Path) {
+        let Some(tree) = &self.explorer else {
+            return;
+        };
+        if path == tree.root() {
+            return;
+        }
+        match tree.load_state(path) {
+            Some(NodeLoadState::Unloaded) | Some(NodeLoadState::Error { .. }) => {
+                let _ = self.request_listing(path);
+            }
+            _ => {}
+        }
+    }
+
+    /// Drains queued listing requests for the owner (CLI) pump to
+    /// forward to its worker. Empty when nothing is pending.
+    pub fn drain_dir_listing_requests(&mut self) -> Vec<DirListingRequest> {
+        std::mem::take(&mut self.dir_listing_outbox)
+    }
+
+    /// Applies one completed listing (worker → app), id-checked in
+    /// the tree: a stale id (superseded, removed by a parent splice,
+    /// never requested) returns `false` with no state change, no
+    /// status and no selection churn. On acceptance the selection is
+    /// restored by `(path, kind)`, hover is cleared, scroll is
+    /// clamped (and the selection re-shown only per the Q6 rule:
+    /// its index changed or it fell outside the drawn window), and
+    /// a pending `open_file` reveal is re-driven.
+    pub fn apply_dir_listing(
+        &mut self,
+        path: &Path,
+        result: Result<DirListing, String>,
+        request_id: u64,
+    ) -> bool {
+        let previous_entry = self
+            .selected_explorer_entry()
+            .map(|entry| (entry.path, entry.kind));
+        let previous_index = self.explorer_selected;
+        let is_error = result.is_err();
+        let accepted = match result {
+            Ok(listing) => match &mut self.explorer {
+                Some(tree) => tree.apply_listing(path, request_id, &listing),
+                None => false,
+            },
+            Err(message) => match &mut self.explorer {
+                Some(tree) => tree.fail_listing(path, request_id, message),
+                None => false,
+            },
+        };
+        if !accepted {
+            return false;
+        }
+        // A failed ancestor (or the target itself) can never reveal:
+        // clear the pending reveal before stepping (doc §2.4), so
+        // `step_reveal` does not immediately retry the `Error` dir.
+        if is_error
+            && let Some(target) = self.pending_reveal.clone()
+            && target.starts_with(path)
+        {
+            self.pending_reveal = None;
+        }
+        self.restore_explorer_selection(previous_entry, previous_index);
+        self.explorer_hover = None;
+        self.clamp_explorer_scroll();
+        // Q6 default: only yank the window to the selection when its
+        // index moved or it fell outside the drawn window — a listing
+        // landing while the user wheel-scrolled must not fight them.
+        let new_index = self.explorer_selected;
+        let len = self.visible_explorer_entries().len();
+        let start = self.effective_explorer_scroll(len);
+        let end = (start + self.explorer_rows_visible()).min(len);
+        if new_index != previous_index || (len > 0 && (new_index < start || new_index >= end)) {
+            self.ensure_explorer_visible();
+        }
+        self.step_reveal();
+        true
+    }
+
+    /// Invalidates one directory (watcher mapping calls this in S3):
+    /// a `Loaded`/`Error`/`Loading` directory (or the root) gets a
+    /// fresh request id superseding any in-flight listing; an
+    /// `Unloaded` directory is ignored — its first expand lists
+    /// fresh state, so no request is queued for never-opened dirs.
+    /// Returns whether a request was queued.
+    pub fn invalidate_dir(&mut self, path: &Path) -> bool {
+        let id = self.peek_dir_listing_id();
+        let Some(tree) = self.explorer.as_mut() else {
+            return false;
+        };
+        if !tree.invalidate(path, id) {
+            return false;
+        }
+        self.advance_dir_listing_id();
+        self.dir_listing_outbox.push(DirListingRequest {
+            request_id: id,
+            path: path.to_path_buf(),
+        });
+        true
+    }
+
+    /// Invalidates every listed-or-in-flight directory plus the root
+    /// (rescan, doc §4.3). `Unloaded` directories are untouched.
+    /// Returns how many directories were invalidated.
+    pub fn invalidate_loaded_dirs(&mut self) -> usize {
+        let Some(tree) = &self.explorer else {
+            return 0;
+        };
+        let dirs = tree.loaded_dirs();
+        let mut count = 0;
+        for dir in dirs {
+            if self.invalidate_dir(&dir) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// The single expansion funnel: every expand also ensures the
+    /// directory's listing (`Unloaded`/`Error` → request; `Loaded`/
+    /// `Loading` → instant/no-op). Collapse only collapses — a
+    /// `Loading` dir keeps its request and the result caches under
+    /// the collapsed dir (doc §2.3/§2.4).
+    pub(crate) fn set_explorer_dir_expanded(&mut self, path: &Path, expanded: bool) {
+        if expanded {
+            self.explorer_expansion.expand(path.to_path_buf());
+            self.ensure_dir_listing(path);
+        } else {
+            self.explorer_expansion.collapse(path);
+        }
+    }
+
+    /// Re-derives `explorer_selected` after the visible list changed:
+    /// by `(path, kind)` identity if still visible (with `Error`
+    /// rows matched by path only, ignoring the message), else the
+    /// previous index clamped into range. Used by
+    /// `apply_dir_listing`.
+    pub(crate) fn restore_explorer_selection(
+        &mut self,
+        previous: Option<(PathBuf, ExplorerEntryKind)>,
+        previous_index: usize,
+    ) {
+        let visible = self.visible_explorer_entries();
+        self.explorer_selected = match previous.and_then(|(path, kind)| {
+            visible
+                .iter()
+                .position(|entry| explorer_selection_matches(&path, &kind, entry))
+        }) {
+            Some(index) => index,
+            None if visible.is_empty() => 0,
+            None => previous_index.min(visible.len() - 1),
+        };
+    }
+
+    /// Begins (or replaces) a resumable reveal of `path` in the
+    /// explorer: ancestors below the loaded frontier are listed one
+    /// landing at a time. No selection move (parity with the former
+    /// `expand_to_path` reveal). Paths outside the tree root (or
+    /// with no tree) start nothing.
+    pub(crate) fn begin_reveal(&mut self, path: &Path) {
+        match &self.explorer {
+            Some(tree) if path.strip_prefix(tree.root()).is_ok() => {}
+            _ => {
+                self.pending_reveal = None;
+                return;
+            }
+        }
+        self.pending_reveal = Some(path.to_path_buf());
+        self.step_reveal();
+    }
+
+    /// Advances the pending reveal by one frontier step (see
+    /// `begin_reveal`): walks lexical ancestors shallow→deep,
+    /// expanding each; stops (staying pending) at the first
+    /// `Loading`/newly-requested ancestor, and clears when every
+    /// ancestor is `Loaded` — whether or not the target node exists
+    /// (truncated away / deleted), silently, as before.
+    pub(crate) fn step_reveal(&mut self) {
+        let Some(target) = self.pending_reveal.clone() else {
+            return;
+        };
+        let Some(tree) = &self.explorer else {
+            self.pending_reveal = None;
+            return;
+        };
+        let root = tree.root().to_path_buf();
+        let Ok(rel) = target.strip_prefix(&root) else {
+            self.pending_reveal = None;
+            return;
+        };
+        let mut ancestors: Vec<PathBuf> = Vec::new();
+        let mut prefix = root.clone();
+        let components: Vec<_> = rel.components().collect();
+        for component in components.iter().take(components.len().saturating_sub(1)) {
+            prefix.push(component.as_os_str());
+            ancestors.push(prefix.clone());
+        }
+        for (index, ancestor) in ancestors.iter().enumerate() {
+            let state = {
+                let Some(tree) = &self.explorer else {
+                    self.pending_reveal = None;
+                    return;
+                };
+                match tree.find(ancestor) {
+                    None => {
+                        // Absent: only resumable while its parent's
+                        // listing is still in flight. A `Loaded`
+                        // parent that does not contain it (or the
+                        // root, listed by construction) has answered
+                        // permanently — clear instead of pending
+                        // forever.
+                        let parent_loading = if index == 0 {
+                            tree.root_loading_id().is_some()
+                        } else {
+                            matches!(
+                                tree.load_state(&ancestors[index - 1]),
+                                Some(NodeLoadState::Loading { .. })
+                            )
+                        };
+                        if parent_loading {
+                            return;
+                        }
+                        self.pending_reveal = None;
+                        return;
+                    }
+                    Some(node) if !node.is_dir => {
+                        self.pending_reveal = None;
+                        return;
+                    }
+                    Some(node) => node.load_state.clone(),
+                }
+            };
+            match state {
+                NodeLoadState::Loaded { .. } => {
+                    self.explorer_expansion.expand(ancestor.clone());
+                }
+                NodeLoadState::Loading { .. } => {
+                    self.explorer_expansion.expand(ancestor.clone());
+                    return;
+                }
+                NodeLoadState::Unloaded | NodeLoadState::Error { .. } => {
+                    self.set_explorer_dir_expanded(ancestor, true);
+                    return;
                 }
             }
         }
-        self.explorer_expansion = expansion;
-        self.explorer = Some(explorer);
-
-        let visible = self.visible_explorer_entries();
-        self.explorer_selected = match previous_selected_path
-            .and_then(|path| visible.iter().position(|entry| entry.path == path))
-        {
-            Some(index) => index,
-            None if visible.is_empty() => 0,
-            None => previous_selected.min(visible.len() - 1),
-        };
-        // The restored selection may sit outside the scrolled
-        // window (or the list may have shrunk under the stored
-        // offset): clamp the offset, then bring the selection back
-        // into view. Hover is dropped — its index may now name a
-        // different entry. The explicit dragged width is preserved.
-        self.explorer_hover = None;
-        self.clamp_explorer_scroll();
-        self.ensure_explorer_visible();
-        self.files = files;
-        if self.palette.is_some() {
-            self.recompute_palette(true);
-        }
+        self.pending_reveal = None;
     }
 
     /// The currently selected visible explorer entry, if any.
@@ -263,22 +581,66 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     }
 
     /// Activates the currently selected explorer entry (the shared
-    /// Enter / second-click behaviour): toggles a directory in place,
-    /// or opens a file (the sidebar stays open).
-    pub(crate) fn activate_explorer_selected(&mut self) -> Result<Action, AppError> {
+    /// Enter / single-click behaviour): toggles a directory in place,
+    /// or opens a file (the sidebar stays open). Returns the action
+    /// plus what happened ([`ExplorerActivation`]): only a file that
+    /// actually opened reports `Opened` — a refused open (dirty
+    /// buffer / unreadable target, per `open_file`'s `bool`) reports
+    /// `Refused` so the mouse caller can keep explorer focus.
+    pub(crate) fn activate_explorer_selected(
+        &mut self,
+    ) -> Result<(Action, ExplorerActivation), AppError> {
         match self.selected_explorer_entry() {
+            // Synthetic rows (doc §2.7): selectable in v1, but they
+            // never toggle/open — `Loading` reports, `Error` retries
+            // its parent directory, `Truncated` reports its count.
+            Some(entry) if entry.kind != ExplorerEntryKind::Node => {
+                match &entry.kind {
+                    ExplorerEntryKind::Loading => {
+                        self.status = "Loading…".to_owned();
+                    }
+                    ExplorerEntryKind::Error { .. } => {
+                        let parent = entry.path.clone();
+                        self.request_listing(&parent);
+                        self.status = self.default_status();
+                    }
+                    ExplorerEntryKind::Truncated { omitted } => {
+                        self.status = match omitted {
+                            Some(n) => {
+                                format!("{n} more entries in {} not shown", entry.path.display())
+                            }
+                            None => format!("More entries in {} not shown", entry.path.display()),
+                        };
+                    }
+                    ExplorerEntryKind::Node => unreachable!("guarded by match arm"),
+                }
+                Ok((Action::Redraw, ExplorerActivation::Synthetic))
+            }
             Some(entry) if entry.is_dir => {
-                self.explorer_expansion.toggle(entry.path);
+                let expanded = !self.explorer_expansion.is_expanded(&entry.path);
+                self.set_explorer_dir_expanded(&entry.path, expanded);
                 self.clamp_explorer_selected();
                 self.clamp_explorer_scroll();
                 self.ensure_explorer_visible();
-                Ok(Action::Redraw)
+                Ok((Action::Redraw, ExplorerActivation::Toggled))
             }
             Some(entry) => {
-                self.open_file(entry.path)?;
-                Ok(Action::Redraw)
+                // A refused open (unsaved changes / unreadable file,
+                // B01/B02) sets its own status and leaves the buffer
+                // untouched; the sidebar stays open either way. The
+                // `open_file` bool distinguishes the two so callers
+                // (the mouse single-click path) can react.
+                match self.open_file(entry.path) {
+                    Ok(true) => Ok((Action::Redraw, ExplorerActivation::Opened)),
+                    Ok(false) => Ok((Action::Redraw, ExplorerActivation::Refused)),
+                    Err(AppError::Io(message)) => {
+                        self.status = message;
+                        Ok((Action::Redraw, ExplorerActivation::Refused))
+                    }
+                    Err(error) => Err(error),
+                }
             }
-            None => Ok(Action::Redraw),
+            None => Ok((Action::Redraw, ExplorerActivation::NoEntry)),
         }
     }
 
@@ -297,9 +659,10 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// cursor movement.
     pub(crate) fn explorer_collapse_selected(&mut self) {
         if let Some(entry) = self.selected_explorer_entry()
+            && entry.kind == ExplorerEntryKind::Node
             && entry.is_dir
         {
-            self.explorer_expansion.collapse(&entry.path);
+            self.set_explorer_dir_expanded(&entry.path, false);
             self.clamp_explorer_selected();
             self.clamp_explorer_scroll();
             self.ensure_explorer_visible();
@@ -310,9 +673,10 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// (or with no selection) this is ignored, with no fall-through.
     pub(crate) fn explorer_expand_selected(&mut self) {
         if let Some(entry) = self.selected_explorer_entry()
+            && entry.kind == ExplorerEntryKind::Node
             && entry.is_dir
         {
-            self.explorer_expansion.expand(entry.path);
+            self.set_explorer_dir_expanded(&entry.path, true);
             self.clamp_explorer_selected();
             self.clamp_explorer_scroll();
             self.ensure_explorer_visible();
@@ -355,8 +719,8 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                 self.focus_document();
                 Ok(Action::Redraw)
             }
-            KeyCode::Enter if !ctrl && !alt => Ok(self.activate_explorer_selected()?),
-            KeyCode::Char(' ') if !ctrl && !alt => Ok(self.activate_explorer_selected()?),
+            KeyCode::Enter if !ctrl && !alt => Ok(self.activate_explorer_selected()?.0),
+            KeyCode::Char(' ') if !ctrl && !alt => Ok(self.activate_explorer_selected()?.0),
             KeyCode::Up => {
                 self.explorer_selected = self.explorer_selected.saturating_sub(1);
                 self.ensure_explorer_visible();
@@ -426,4 +790,22 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             _ => Ok(Action::None),
         }
     }
+}
+
+/// Selection identity across a visible-list change: same path and
+/// same kind, except `Error` rows match by path only (the message is
+/// display text, not identity — `Loading`/`Truncated` match exactly).
+fn explorer_selection_matches(
+    path: &Path,
+    kind: &ExplorerEntryKind,
+    entry: &ExplorerFlatEntry,
+) -> bool {
+    entry.path == path
+        && (matches!(
+            (&entry.kind, kind),
+            (
+                ExplorerEntryKind::Error { .. },
+                ExplorerEntryKind::Error { .. }
+            )
+        ) || &entry.kind == kind)
 }

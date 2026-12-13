@@ -20,31 +20,38 @@ use crate::{CellPosition, grapheme_width};
 /// of the line's last mapped grapheme. This is precisely the part
 /// of [`position_of_source`] attributable to a single line, in the
 /// same order (grapheme scan first, end-of-line check second).
+///
+/// `line_index` is a *slice* index into `model.lines`; the returned
+/// [`CellPosition::line`] is absolute (`line_offset + line_index`),
+/// so windowed models report the same absolute lines a full model
+/// would (windowed-layout §3.2).
 pub(crate) fn exact_position_in_line(
     model: &RenderModel,
     line_index: usize,
     byte: usize,
 ) -> Option<CellPosition> {
     let line = model.lines.get(line_index)?;
+    let absolute_line = model.line_offset.saturating_add(line_index);
     let byte = ByteOffset(byte);
     let mut column = 0usize;
     for span in &line.spans {
-        for (i, grapheme) in span.text.graphemes(true).enumerate() {
+        let mut sources = span.grapheme_sources.iter();
+        for grapheme in span.text.graphemes(true) {
             let width = grapheme_width(grapheme);
-            let Some(source) = span.grapheme_sources.get(i).copied() else {
+            let Some(source) = sources.next() else {
                 // Sourceless graphemes still occupy cells.
                 column += width;
                 continue;
             };
             if byte >= source.start && byte < source.end {
                 return Some(CellPosition {
-                    line: line_index,
+                    line: absolute_line,
                     column,
                 });
             }
             if byte == source.end && source.start == source.end {
                 return Some(CellPosition {
-                    line: line_index,
+                    line: absolute_line,
                     column,
                 });
             }
@@ -60,7 +67,7 @@ pub(crate) fn exact_position_in_line(
         .map(|r| r.end);
     if last_end == Some(byte) {
         return Some(CellPosition {
-            line: line_index,
+            line: absolute_line,
             column,
         });
     }
@@ -71,26 +78,29 @@ pub(crate) fn exact_position_in_line(
 /// grapheme whose source starts after `byte`, with the columns of
 /// any preceding (including sourceless) graphemes accounted. This
 /// is precisely the per-line step of the snapping half of
-/// [`position_of_source_snapped`].
+/// [`position_of_source_snapped`]. `line_index` is a slice index;
+/// the returned line is absolute (see [`exact_position_in_line`]).
 pub(crate) fn first_position_after_in_line(
     model: &RenderModel,
     line_index: usize,
     byte: usize,
 ) -> Option<CellPosition> {
     let line = model.lines.get(line_index)?;
+    let absolute_line = model.line_offset.saturating_add(line_index);
     let byte = ByteOffset(byte);
     let mut column = 0usize;
     for span in &line.spans {
-        for (i, grapheme) in span.text.graphemes(true).enumerate() {
+        let mut sources = span.grapheme_sources.iter();
+        for grapheme in span.text.graphemes(true) {
             let width = grapheme_width(grapheme);
-            let Some(source) = span.grapheme_sources.get(i).copied() else {
+            let Some(source) = sources.next() else {
                 // Sourceless graphemes still occupy cells.
                 column += width;
                 continue;
             };
             if source.start > byte {
                 return Some(CellPosition {
-                    line: line_index,
+                    line: absolute_line,
                     column,
                 });
             }
@@ -104,6 +114,9 @@ pub(crate) fn first_position_after_in_line(
 ///
 /// Finds the first grapheme whose source range contains `byte` (end
 /// inclusive, so a cursor at a grapheme boundary sits before that grapheme).
+/// The returned line is absolute in a windowed model (see
+/// [`exact_position_in_line`]); bytes whose graphemes are outside the
+/// materialized slice return `None`.
 #[must_use]
 pub fn position_of_source(model: &RenderModel, byte: usize) -> Option<CellPosition> {
     for line_index in 0..model.lines.len() {
@@ -123,6 +136,14 @@ pub fn position_of_source(model: &RenderModel, byte: usize) -> Option<CellPositi
 /// resting place when it sits on such a byte), or `None` only when no
 /// grapheme follows (past the end of the document / empty model).
 /// Bytes inside a grapheme resolve exactly as in [`position_of_source`].
+///
+/// In a windowed model the scan is over the materialized slice
+/// only: a byte in an unmaterialized unit snaps to the next
+/// materialized grapheme after it (the linear semantics applied to
+/// the slice), which is not its true cursor position. Callers must
+/// materialize the byte's unit first when an exact position is
+/// required (windowed-layout §3.2; the app mandates the cursor
+/// unit before querying).
 #[must_use]
 pub fn position_of_source_snapped(model: &RenderModel, byte: usize) -> Option<CellPosition> {
     if let Some(pos) = position_of_source(model, byte) {

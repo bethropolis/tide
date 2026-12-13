@@ -9,9 +9,20 @@ license.workspace = true
 name = "tide_image"
 path = "src/lib.rs"
 
+[features]
+default = []
+# SVG/SVGZ rasterization via resvg (see docs/plans/svg-support.md §2.1).
+# Off by default in this crate; tide-bootstrap (the composition root)
+# enables it for the shipped editor.
+svg = ["dep:resvg"]
+
 [dependencies]
 image = { workspace = true }
 thiserror = { workspace = true }
+# Optional provider behind the `svg` feature. resvg re-exports
+# `tiny_skia` and `usvg`, so no separate tiny-skia workspace
+# dependency is needed.
+resvg = { workspace = true, optional = true }
 
 [lints]
 workspace = true

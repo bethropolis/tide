@@ -10,10 +10,22 @@
 //!   without the key keep Nerd Font file/folder icons on. It requires a
 //!   Nerd Font as the terminal font (e.g. an OpenMonoNerd bundle); set
 //!   `file_icons = false` on terminals without one to avoid tofu.
+//! - `[editor] copy_on_select` defaults to `true`
+//!   ([`tide_config_model::DEFAULT_COPY_ON_SELECT`]), so finishing a
+//!   mouse selection copies it automatically; set `copy_on_select =
+//!   false` to require an explicit `Ctrl+C`/`y`. Like `file_icons`, any
+//!   `bool` is meaningful and needs no validation.
+//! - `[editor] max_markdown_bytes` defaults to 16 MiB
+//!   ([`tide_config_model::DEFAULT_MAX_MARKDOWN_BYTES`]); larger Markdown
+//!   files open as plain, read-only source. `0` is a validation error.
 //! - `[editor] image_mode` defaults to `"auto"`
 //!   ([`tide_config_model::DEFAULT_IMAGE_MODE`]); recognised values are
 //!   `auto`/`halfblock`/`card`, and unknown values are treated as
-//!   `auto` by consumers. `[terminal]` keys (`kitty_graphics`, `sixel`,
+//!   `auto` by consumers.
+//! - `[editor] svg_background` defaults to `"theme"`
+//!   ([`tide_config_model::DEFAULT_SVG_BACKGROUND`]); accepted values
+//!   are `theme`/`white`/`black` (case-insensitive) or `#rrggbb` —
+//!   anything else is a validation error. `[terminal]` keys (`kitty_graphics`, `sixel`,
 //!   `osc8`, `kitty_keyboard`) are optional `bool` overrides: absent
 //!   (the default) means no override/auto-detect. Old documents without
 //!   either key still load with these defaults. Note the merged-over
@@ -39,9 +51,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use tide_config_model::{
-    Config, ConfigError, ConfigOverlay, DEFAULT_FILE_ICONS, DEFAULT_IMAGE_MODE, DEFAULT_LOG_LEVEL,
-    DEFAULT_SCROLL_OFF, DEFAULT_TAB_WIDTH, DEFAULT_THEME, EditorConfig, EditorConfigOverlay,
-    MAX_TAB_WIDTH, TerminalConfig,
+    BadgesConfig, BadgesConfigOverlay, Config, ConfigError, ConfigOverlay,
+    DEFAULT_BADGES_CACHE_TTL_SECS, DEFAULT_BADGES_ENDPOINT, DEFAULT_BADGES_MODE,
+    DEFAULT_COPY_ON_SELECT, DEFAULT_FILE_ICONS, DEFAULT_IMAGE_MODE, DEFAULT_LOG_LEVEL,
+    DEFAULT_MAX_MARKDOWN_BYTES, DEFAULT_SCROLL_OFF, DEFAULT_SVG_BACKGROUND, DEFAULT_TAB_WIDTH,
+    DEFAULT_THEME, EditorConfig, EditorConfigOverlay, MAX_TAB_WIDTH, TerminalConfig,
 };
 
 /// Errors returned by TOML load/save operations.
@@ -346,7 +360,9 @@ fn copy_permissions(_target: &Path, _temp_path: &Path) -> io::Result<()> {
 /// unknown keys and comments survive a save round-trip.
 ///
 /// Only the known keys (`theme`, `log_level`, `editor.tab_width`,
-/// `editor.scroll_off`, `editor.file_icons`, `editor.image_mode`) are
+/// `editor.scroll_off`, `editor.file_icons`, `editor.copy_on_select`,
+/// `editor.image_mode`, `editor.svg_background`,
+/// `editor.max_markdown_bytes`) are
 /// always written, plus each `[terminal]` key that is `Some` in
 /// `config` (`None` terminal keys are not written, so rendering a
 /// default config adds only the `image_mode` line compared with
@@ -378,13 +394,36 @@ pub fn render(config: &Config, existing: Option<&str>) -> Result<String, ConfigT
             field: "editor.scroll_off",
             value: config.editor.scroll_off,
         })?;
+    let max_markdown_bytes = i64::try_from(config.editor.max_markdown_bytes).map_err(|_| {
+        ConfigTomlError::ValueOutOfRange {
+            field: "editor.max_markdown_bytes",
+            value: config.editor.max_markdown_bytes,
+        }
+    })?;
 
     document["theme"] = toml_edit::value(config.theme.clone());
     document["log_level"] = toml_edit::value(config.log_level.clone());
     document["editor"]["tab_width"] = toml_edit::value(tab_width);
     document["editor"]["scroll_off"] = toml_edit::value(scroll_off);
     document["editor"]["file_icons"] = toml_edit::value(config.editor.file_icons);
+    document["editor"]["copy_on_select"] = toml_edit::value(config.editor.copy_on_select);
     document["editor"]["image_mode"] = toml_edit::value(config.editor.image_mode.clone());
+    document["editor"]["svg_background"] = toml_edit::value(config.editor.svg_background.clone());
+    document["editor"]["max_markdown_bytes"] = toml_edit::value(max_markdown_bytes);
+    let cache_ttl_secs = i64::try_from(config.badges.cache_ttl_secs).map_err(|_| {
+        ConfigTomlError::ValueOutOfRange {
+            field: "badges.cache_ttl_secs",
+            value: usize::try_from(config.badges.cache_ttl_secs).unwrap_or(usize::MAX),
+        }
+    })?;
+    document["badges"]["mode"] = toml_edit::value(config.badges.mode.clone());
+    document["badges"]["endpoint"] = toml_edit::value(config.badges.endpoint.clone());
+    let mut allow_hosts = toml_edit::Array::new();
+    for host in &config.badges.allow_hosts {
+        allow_hosts.push(host.as_str());
+    }
+    document["badges"]["allow_hosts"] = toml_edit::value(toml_edit::Value::Array(allow_hosts));
+    document["badges"]["cache_ttl_secs"] = toml_edit::value(cache_ttl_secs);
 
     if let Some(kitty_graphics) = config.terminal.kitty_graphics {
         document["terminal"]["kitty_graphics"] = toml_edit::value(kitty_graphics);
@@ -436,11 +475,20 @@ mod tests {
 
     fn custom_config() -> Config {
         Config {
+            badges: BadgesConfig {
+                mode: "off".to_owned(),
+                endpoint: "https://badges.example.com".to_owned(),
+                allow_hosts: vec!["badges.example.com".to_owned()],
+                cache_ttl_secs: 7,
+            },
             editor: EditorConfig {
                 tab_width: 2,
                 scroll_off: 5,
                 file_icons: false,
+                copy_on_select: false,
                 image_mode: "card".to_owned(),
+                svg_background: "#102030".to_owned(),
+                max_markdown_bytes: 1_048_576,
             },
             theme: "solarized-dark".to_owned(),
             log_level: "debug".to_owned(),
@@ -509,8 +557,10 @@ mod tests {
         );
         // Through the overlay: unset preserves the base, set overrides.
         let base = Config {
+            badges: BadgesConfig::default(),
             editor: EditorConfig {
                 file_icons: false,
+                copy_on_select: false,
                 ..EditorConfig::default()
             },
             ..Config::default()
@@ -533,6 +583,64 @@ mod tests {
         // instead of reverting to the default (custom_config uses false).
         let text = render(&custom_config(), None).expect("renders");
         assert!(text.contains("file_icons = false"), "{text}");
+        assert_eq!(load_str(&text).expect("round-trips"), custom_config());
+    }
+
+    #[test]
+    fn copy_on_select_defaults_true_without_key_and_false_when_set() {
+        // Documents without the key (including an `[editor]` table that
+        // names other keys) parse as `true` — auto-copy on by default.
+        assert!(load_str("").expect("empty parses").editor.copy_on_select);
+        assert!(
+            load_str("[editor]\n")
+                .expect("bare editor parses")
+                .editor
+                .copy_on_select
+        );
+        assert!(
+            load_str("[editor]\ncopy_on_select = true\n")
+                .expect("true parses")
+                .editor
+                .copy_on_select
+        );
+        assert_eq!(
+            DEFAULT_COPY_ON_SELECT,
+            tide_config_model::DEFAULT_COPY_ON_SELECT
+        );
+        // An explicit `false` opts out.
+        assert!(
+            !load_str("[editor]\ncopy_on_select = false\n")
+                .expect("false parses")
+                .editor
+                .copy_on_select
+        );
+        // Through the overlay: unset preserves the base, set overrides.
+        let base = Config {
+            badges: BadgesConfig::default(),
+            editor: EditorConfig {
+                copy_on_select: false,
+                ..EditorConfig::default()
+            },
+            ..Config::default()
+        };
+        assert!(
+            !load_str_merged_over("[editor]\ntab_width = 2\n", &base)
+                .expect("merged parses")
+                .editor
+                .copy_on_select,
+            "absent copy_on_select keeps the base value"
+        );
+        assert!(
+            load_str_merged_over("[editor]\ncopy_on_select = true\n", &base)
+                .expect("merged parses")
+                .editor
+                .copy_on_select,
+            "set copy_on_select replaces the base value"
+        );
+        // Rendering writes the key, so `false` survives a round-trip
+        // instead of reverting to the default (custom_config uses false).
+        let text = render(&custom_config(), None).expect("renders");
+        assert!(text.contains("copy_on_select = false"), "{text}");
         assert_eq!(load_str(&text).expect("round-trips"), custom_config());
     }
 
@@ -616,6 +724,7 @@ mod tests {
     #[test]
     fn render_refuses_invalid_config() {
         let bad = Config {
+            badges: BadgesConfig::default(),
             editor: EditorConfig {
                 tab_width: 0,
                 ..EditorConfig::default()
@@ -647,6 +756,7 @@ mod tests {
         std::fs::write(&path, format!("{edited}\n[extra]\nflag = true\n"))
             .expect("add unknown key");
         let updated = Config {
+            badges: BadgesConfig::default(),
             theme: "nord".to_owned(),
             ..config.clone()
         };
@@ -704,11 +814,15 @@ mod tests {
     #[test]
     fn merged_over_keeps_base_for_absent_keys() {
         let base = Config {
+            badges: BadgesConfig::default(),
             editor: EditorConfig {
                 tab_width: 8,
                 scroll_off: 7,
                 file_icons: false,
+                copy_on_select: false,
                 image_mode: "halfblock".to_owned(),
+                svg_background: DEFAULT_SVG_BACKGROUND.to_owned(),
+                max_markdown_bytes: DEFAULT_MAX_MARKDOWN_BYTES,
             },
             theme: "base-theme".to_owned(),
             log_level: "warn".to_owned(),
@@ -757,6 +871,61 @@ mod tests {
     }
 
     #[test]
+    fn badges_defaults_merges_round_trips_and_validates() {
+        // Absent [badges] is strict/shields.io/3600.
+        let loaded = load_str("").expect("empty parses");
+        assert_eq!(loaded.badges.mode, "strict");
+        assert_eq!(loaded.badges.endpoint, "https://img.shields.io");
+        assert!(loaded.badges.allow_hosts.is_empty());
+        assert_eq!(loaded.badges.cache_ttl_secs, 3600);
+
+        // Set values parse; custom_config round-trips them.
+        let text = render(&custom_config(), None).expect("renders");
+        assert!(text.contains("mode = \"off\""), "{text}");
+        assert!(
+            text.contains("endpoint = \"https://badges.example.com\""),
+            "{text}"
+        );
+        assert!(text.contains("cache_ttl_secs = 7"), "{text}");
+        assert_eq!(load_str(&text).expect("round-trips"), custom_config());
+
+        // Overlay merging: unset keeps base, set replaces.
+        let base = custom_config();
+        let merged =
+            load_str_merged_over("[badges]\ncache_ttl_secs = 42\n", &base).expect("merged parses");
+        assert_eq!(merged.badges.cache_ttl_secs, 42);
+        assert_eq!(merged.badges.mode, "off", "absent mode keeps base");
+
+        // Invalid mode and http endpoint are validation errors.
+        let err = load_str("[badges]\nmode = \"permissive\"\n").expect_err("must fail");
+        assert!(
+            matches!(
+                err,
+                ConfigTomlError::Invalid(ConfigError::InvalidBadgesMode { .. })
+            ),
+            "{err:?}"
+        );
+        let err =
+            load_str("[badges]\nendpoint = \"http://img.shields.io\"\n").expect_err("must fail");
+        assert!(
+            matches!(
+                err,
+                ConfigTomlError::Invalid(ConfigError::InvalidBadgesEndpoint { .. })
+            ),
+            "{err:?}"
+        );
+        let err = load_str("[badges]\nallow_hosts = [\"https://evil.example\"]\n")
+            .expect_err("must fail");
+        assert!(
+            matches!(
+                err,
+                ConfigTomlError::Invalid(ConfigError::InvalidBadgesAllowHost { .. })
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[test]
     fn defaults_round_trip() {
         let text = render(&Config::default(), None).expect("renders defaults");
         assert_eq!(load_str(&text).expect("parses"), Config::default());
@@ -764,6 +933,9 @@ mod tests {
         // `image_mode` is always written. No `[terminal]` section (or
         // keys) appears while every override is `None`.
         assert!(text.contains("image_mode = \"auto\""), "{text}");
+        assert!(text.contains("svg_background = \"theme\""), "{text}");
+        assert!(text.contains("copy_on_select = true"), "{text}");
+        assert!(text.contains("max_markdown_bytes = 16777216"), "{text}");
         assert!(!text.contains("[terminal]"), "{text}");
         assert!(!text.contains("kitty_graphics"), "{text}");
         assert!(!text.contains("sixel"), "{text}");
@@ -776,11 +948,15 @@ mod tests {
         let dir = unique_temp_dir("merged-present");
         std::fs::create_dir_all(&dir).expect("mkdir");
         let base = Config {
+            badges: BadgesConfig::default(),
             editor: EditorConfig {
                 tab_width: 8,
                 scroll_off: 7,
                 file_icons: false,
+                copy_on_select: false,
                 image_mode: "halfblock".to_owned(),
+                svg_background: DEFAULT_SVG_BACKGROUND.to_owned(),
+                max_markdown_bytes: DEFAULT_MAX_MARKDOWN_BYTES,
             },
             theme: "base-theme".to_owned(),
             log_level: "warn".to_owned(),
@@ -883,6 +1059,7 @@ mod tests {
         std::fs::remove_file(&link).expect("remove absolute link");
         std::os::unix::fs::symlink("real-config.toml", &link).expect("create relative symlink");
         let updated = Config {
+            badges: BadgesConfig::default(),
             theme: "nord".to_owned(),
             ..custom_config()
         };
@@ -1027,6 +1204,7 @@ mod tests {
     #[test]
     fn merged_over_merges_image_mode() {
         let base = Config {
+            badges: BadgesConfig::default(),
             editor: EditorConfig {
                 image_mode: "halfblock".to_owned(),
                 ..EditorConfig::default()
@@ -1050,6 +1228,215 @@ mod tests {
     }
 
     #[test]
+    fn max_markdown_bytes_defaults_merges_and_round_trips() {
+        // Absent key (document-wide and inside `[editor]`) is the 16 MiB default.
+        assert_eq!(
+            load_str("")
+                .expect("empty parses")
+                .editor
+                .max_markdown_bytes,
+            DEFAULT_MAX_MARKDOWN_BYTES
+        );
+        assert_eq!(DEFAULT_MAX_MARKDOWN_BYTES, 16 * 1024 * 1024);
+        assert_eq!(
+            load_str("[editor]\ntab_width = 8\n")
+                .expect("partial editor parses")
+                .editor
+                .max_markdown_bytes,
+            DEFAULT_MAX_MARKDOWN_BYTES
+        );
+        // A set value parses, and rendering writes it back (the
+        // custom_config round-trip tests cover the full equality).
+        assert_eq!(
+            load_str("[editor]\nmax_markdown_bytes = 42\n")
+                .expect("set parses")
+                .editor
+                .max_markdown_bytes,
+            42
+        );
+        let text = render(&custom_config(), None).expect("renders");
+        assert!(text.contains("max_markdown_bytes = 1048576"), "{text}");
+        assert_eq!(load_str(&text).expect("round-trips"), custom_config());
+
+        // Overlay merging: unset keeps the base, set replaces it.
+        let base = Config {
+            badges: BadgesConfig::default(),
+            editor: EditorConfig {
+                max_markdown_bytes: 2048,
+                ..EditorConfig::default()
+            },
+            ..Config::default()
+        };
+        assert_eq!(
+            load_str_merged_over("[editor]\ntab_width = 2\n", &base)
+                .expect("merged parses")
+                .editor
+                .max_markdown_bytes,
+            2048,
+            "absent max_markdown_bytes keeps the base value"
+        );
+        assert_eq!(
+            load_str_merged_over("[editor]\nmax_markdown_bytes = 4096\n", &base)
+                .expect("merged parses")
+                .editor
+                .max_markdown_bytes,
+            4096,
+            "set max_markdown_bytes replaces the base value"
+        );
+
+        // Zero is a validation error everywhere, never silently reset
+        // and never a "no limit" sentinel.
+        let err = load_str("[editor]\nmax_markdown_bytes = 0\n").expect_err("must fail");
+        assert!(
+            matches!(
+                err,
+                ConfigTomlError::Invalid(ConfigError::InvalidMaxMarkdownBytes { value: 0 })
+            ),
+            "{err:?}"
+        );
+        let err = load_str_merged_over("[editor]\nmax_markdown_bytes = 0\n", &base)
+            .expect_err("must fail");
+        assert!(
+            matches!(
+                err,
+                ConfigTomlError::Invalid(ConfigError::InvalidMaxMarkdownBytes { value: 0 })
+            ),
+            "{err:?}"
+        );
+        let bad = Config {
+            badges: BadgesConfig::default(),
+            editor: EditorConfig {
+                max_markdown_bytes: 0,
+                ..EditorConfig::default()
+            },
+            ..Config::default()
+        };
+        let err = render(&bad, None).expect_err("must fail");
+        assert!(
+            matches!(
+                err,
+                ConfigTomlError::Invalid(ConfigError::InvalidMaxMarkdownBytes { value: 0 })
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn svg_background_defaults_merges_and_round_trips() {
+        // Absent key (document-wide and inside `[editor]`) is the
+        // `"theme"` default, including via the re-exported constant.
+        assert_eq!(
+            load_str("").expect("empty parses").editor.svg_background,
+            "theme"
+        );
+        assert_eq!(
+            DEFAULT_SVG_BACKGROUND,
+            tide_config_model::DEFAULT_SVG_BACKGROUND
+        );
+        assert_eq!(
+            load_str("[editor]\ntab_width = 8\n")
+                .expect("partial editor parses")
+                .editor
+                .svg_background,
+            "theme"
+        );
+        // Named and hex values parse as written (validation folds
+        // case/whitespace at consumption time, like `image_mode`).
+        for (text, expected) in [
+            ("[editor]\nsvg_background = \"white\"\n", "white"),
+            ("[editor]\nsvg_background = \"BLACK\"\n", "BLACK"),
+            ("[editor]\nsvg_background = \"#112233\"\n", "#112233"),
+        ] {
+            assert_eq!(
+                load_str(text).expect("value parses").editor.svg_background,
+                expected,
+                "{text:?}"
+            );
+        }
+        // Rendering writes the key, so the hex value in
+        // `custom_config` survives a round-trip.
+        let text = render(&custom_config(), None).expect("renders");
+        assert!(text.contains("svg_background = \"#102030\""), "{text}");
+        assert_eq!(load_str(&text).expect("round-trips"), custom_config());
+
+        // Overlay merging: unset keeps the base, set replaces it.
+        let base = Config {
+            badges: BadgesConfig::default(),
+            editor: EditorConfig {
+                svg_background: "black".to_owned(),
+                ..EditorConfig::default()
+            },
+            ..Config::default()
+        };
+        assert_eq!(
+            load_str_merged_over("[editor]\ntab_width = 2\n", &base)
+                .expect("merged parses")
+                .editor
+                .svg_background,
+            "black",
+            "absent svg_background keeps the base value"
+        );
+        assert_eq!(
+            load_str_merged_over("[editor]\nsvg_background = \"#010203\"\n", &base)
+                .expect("merged parses")
+                .editor
+                .svg_background,
+            "#010203",
+            "set svg_background replaces the base value"
+        );
+
+        // Invalid values (unknown name, malformed hex) are validation
+        // errors — through load, merged load, and render — never a
+        // silent reset to the default.
+        for bad in ["bogus", "#fff", "#1122334", "#gggggg", ""] {
+            let doc = format!("[editor]\nsvg_background = \"{bad}\"\n");
+            let expected = ConfigTomlError::Invalid(ConfigError::InvalidSvgBackground {
+                value: bad.to_owned(),
+            });
+            let err = load_str(&doc).expect_err("must fail");
+            assert!(
+                matches!(
+                    err,
+                    ConfigTomlError::Invalid(ConfigError::InvalidSvgBackground { .. })
+                ),
+                "{bad:?}: {err:?}"
+            );
+            assert_eq!(err.to_string(), expected.to_string(), "{bad:?} error text");
+            let err = load_str_merged_over(&doc, &base).expect_err("must fail");
+            assert!(
+                matches!(
+                    err,
+                    ConfigTomlError::Invalid(ConfigError::InvalidSvgBackground { .. })
+                ),
+                "{bad:?} merged: {err:?}"
+            );
+        }
+        let bad = Config {
+            badges: BadgesConfig::default(),
+            editor: EditorConfig {
+                svg_background: "bogus".to_owned(),
+                ..EditorConfig::default()
+            },
+            ..Config::default()
+        };
+        let err = render(&bad, None).expect_err("must fail");
+        assert!(
+            matches!(
+                err,
+                ConfigTomlError::Invalid(ConfigError::InvalidSvgBackground { .. })
+            ),
+            "{err:?}"
+        );
+        assert_eq!(
+            ConfigError::InvalidSvgBackground {
+                value: "bogus".to_owned()
+            }
+            .field(),
+            "editor.svg_background"
+        );
+    }
+
+    #[test]
     fn invalid_new_key_types_are_parse_errors() {
         let err = load_str("[terminal]\nkitty_graphics = \"yes\"\n").expect_err("must fail");
         assert!(
@@ -1063,6 +1450,11 @@ mod tests {
         );
         let err = load_str_merged_over("[editor]\nimage_mode = 42\n", &Config::default())
             .expect_err("must fail");
+        assert!(
+            matches!(err, ConfigTomlError::Parse { path: None, .. }),
+            "{err:?}"
+        );
+        let err = load_str("[editor]\nsvg_background = 42\n").expect_err("must fail");
         assert!(
             matches!(err, ConfigTomlError::Parse { path: None, .. }),
             "{err:?}"

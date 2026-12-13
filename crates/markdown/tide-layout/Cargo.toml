@@ -15,6 +15,7 @@ tide_syntax_api = { workspace = true }
 tide_document = { workspace = true }
 tide_text = { workspace = true }
 tide_render_model = { workspace = true }
+tide_badge = { workspace = true }
 tide_types = { workspace = true }
 unicode_segmentation = { workspace = true }
 

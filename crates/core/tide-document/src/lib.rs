@@ -19,9 +19,9 @@ pub mod document;
 pub mod line_index;
 
 pub use block::{
-    Block, BlockInvariantError, BlockKind, DetailsPart, InlineKind, InlineSpan, QuoteKind,
-    TableAlign, TableCellInfo, TaskState,
+    Block, BlockAlign, BlockInvariantError, BlockKind, DetailsPart, InlineKind, InlineSpan,
+    QuoteKind, TableAlign, TableCellInfo, TaskState,
 };
 pub use dirty::DirtyTracker;
-pub use document::{Document, DocumentInvariantError};
+pub use document::{Document, DocumentInvariantError, SpliceInfo};
 pub use line_index::LineIndex;

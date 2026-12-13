@@ -4,7 +4,8 @@
 //! `palette`, `explorer`, `session`, `edit`, `view`); this module holds
 //! the struct definition, construction, accessors and wiring builders.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -14,10 +15,10 @@ use tide_clipboard_api::Clipboard;
 use tide_config_model::Config;
 use tide_document::Document;
 use tide_explorer::{ExpansionState, ExplorerTree};
-use tide_history::History;
-use tide_layout::{CacheStats, LayoutCache};
-use tide_markdown_api::{CachingParser, MarkdownParser, ParseCacheStats};
-use tide_render_model::{DecodedPixels, RenderModel};
+use tide_history::{AppliedEdit, History};
+use tide_layout::{CacheStats, ColorScheme, HeightIndex, LayoutCache};
+use tide_markdown_api::{CachingParser, MarkdownParser, ParseCacheStats, WindowedCacheStats};
+use tide_render_model::RenderModel;
 use tide_search_api::FuzzyMatcher;
 use tide_session::Session;
 use tide_syntax_api::SyntaxHighlighter;
@@ -25,30 +26,44 @@ use tide_types::{ByteOffset, Revision};
 use tide_workspace::Workspace;
 
 use crate::types::{
-    AppError, EditorMode, FileKind, FindState, ImageLoader, LinkOpener, OutlineState, PaletteState,
-    PaneFocus,
+    AppError, DirListingRequest, EditorMode, FileKind, FindState, HelpState, ImageLoader,
+    LinkOpener, NewFileState, OutlineState, PaletteState, PaneFocus, PendingRender, RenderRequest,
+    RenderStats,
 };
 
-/// Maximum number of decoded block images retained in the app-level
-/// image cache (see `App::image_cache`); least-recently-used entries
-/// are evicted past this bound.
-pub(crate) const MAX_CACHED_IMAGES: usize = 16;
+/// Which kind of edit an open typing coalescing group (B15) is
+/// collecting. Switching kind — or any non-edit action — commits the
+/// open group as a single undo step; see `App::ensure_edit_group`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EditGroupKind {
+    /// Consecutive single-character inserts at the advancing cursor.
+    Insert,
+    /// Consecutive Backspaces at the retreating cursor.
+    Backspace,
+    /// Consecutive forward Deletes at a stationary cursor.
+    DeleteForward,
+}
 
-/// One cached decoded block image, keyed in `App::image_cache` by its
-/// resolved filesystem path. Validity is the `(modified, len, target)`
-/// triple captured before the load that produced `pixels`.
-pub(crate) struct ImageCacheEntry {
-    /// Modification time from the metadata taken before the load
-    /// (`None` when the platform/filesystem reported none).
-    pub(crate) modified: Option<SystemTime>,
-    /// File length from that same pre-load metadata.
-    pub(crate) len: u64,
-    /// `(max_w, max_h)` bounds the pixels were decoded for.
-    pub(crate) target: (u32, u32),
-    /// Decoded pixels handed to layout (cloned into the image map).
-    pub(crate) pixels: DecodedPixels,
-    /// `image_cache_clock` tick of the last use (hit or insert).
-    pub(crate) last_used: u64,
+/// Layout colour scheme for a configured theme name: the built-in
+/// theme the name resolves to (`tide_theme::Theme::by_name` — the
+/// same trim/case folding and `"light"`/`"dark"`/`"default"`
+/// vocabulary the composition root selects the rendered theme
+/// with), classified light/dark by its editor-background luminance
+/// (`Theme::is_light`); the result is mapped onto layout's
+/// [`ColorScheme`] here, in the layer that depends on both crates
+/// (the theme crate must not depend on layout).
+///
+/// An unknown name yields [`ColorScheme::Dark`]. That is also the
+/// scheme the renderer itself ends up with for such a name: the
+/// composition root resolves every non-built-in name to the dark
+/// theme, and no custom theme-file loading exists today — so a
+/// future custom theme name would need its resolved `Theme`
+/// plumbed to this layer before its scheme could be derived here.
+fn color_scheme_for_theme_name(name: &str) -> ColorScheme {
+    match tide_theme::Theme::by_name(name) {
+        Some(theme) if theme.is_light() => ColorScheme::Light,
+        _ => ColorScheme::Dark,
+    }
 }
 
 /// The Tide application: owns the buffer, derived document/layout, cursor,
@@ -57,15 +72,54 @@ pub struct App<B: TextBuffer, P: MarkdownParser> {
     pub(crate) buffer: B,
     pub(crate) parser: CachingParser<P>,
     pub(crate) history: History,
+    /// Cumulative hull of the edits applied through `history` since
+    /// the last [`take_pending_edit`](Self::take_pending_edit), in
+    /// current-buffer coordinates (incremental-reparse plumbing,
+    /// `docs/architecture/incremental-reparse.md` §3.1, slice 1).
+    ///
+    /// `refresh` folds `History::take_last_applied` into this field;
+    /// the synchronous path immediately takes it via
+    /// `take_pending_edit` in the same call, before parsing
+    /// (slice 4): the span describes the change from
+    /// `self.document`'s revision, which advances on every
+    /// successful sync refresh, so it must not be carried across
+    /// one. The offload path is the exception: it submits and
+    /// returns without adopting a document, leaving the folded
+    /// span stashed here (still relative to the applied old
+    /// document) until a sync refresh takes it or an applied
+    /// render outcome clears it. Between refreshes this is
+    /// therefore normally `None`, or `Some` while a render is in
+    /// flight.
+    /// `None` at parse time is the whole-buffer case (fresh app,
+    /// after a wholesale open/reload reset, cursor-only refresh).
+    pub(crate) pending_edit: Option<AppliedEdit>,
     pub(crate) path: Option<PathBuf>,
     /// How the bound path is rendered (Markdown or plain code), derived
     /// from its extension by [`FileKind::from_path`] in `new` and
     /// re-derived by `open_file`.
     pub(crate) file_kind: FileKind,
-    /// Whether edits are refused because the bound file is a code file
-    /// (`file_kind == FileKind::Code`). Always false for Markdown and
-    /// unnamed buffers; `open_file` re-derives it with the path.
+    /// Whether edits are refused because the bound file is a
+    /// non-empty code file (`FileKind::is_read_only`). Always false
+    /// for Markdown, unnamed buffers, and empty/new code files
+    /// (B09); `open_file` re-derives it with the path.
     pub(crate) read_only: bool,
+    /// Whether the bound Markdown file exceeded
+    /// `editor.max_markdown_bytes` when it was loaded (or the config
+    /// was last applied) and therefore opened as plain, read-only
+    /// `Code` instead of Markdown. Drives the persistent status hint
+    /// in `default_status`; intentionally not re-derived on every
+    /// refresh, so typing a Markdown buffer past the limit does not
+    /// flip it mid-session.
+    pub(crate) over_markdown_limit: bool,
+    /// Whether an opened image file (`FileKind::Image`) is showing
+    /// its rendered Preview (synthetic one-line image document)
+    /// rather than the plain source view of the buffer. Defaults to
+    /// `true` when an image file is bound (`App::new`, `open_file`);
+    /// toggled by `p` in Normal mode (see `input`). Session-volatile:
+    /// never persisted. Meaningless for non-image kinds (stays
+    /// `false`); the Preview branch in `refresh` additionally
+    /// requires `file_kind == FileKind::Image`.
+    pub(crate) image_preview: bool,
     pub(crate) cursor: usize,
     /// Byte offset where the current selection started, if any. The
     /// selection is the range between this anchor and `cursor`.
@@ -81,12 +135,55 @@ pub struct App<B: TextBuffer, P: MarkdownParser> {
     pub(crate) document: Document,
     pub(crate) model: RenderModel,
     pub(crate) scroll_line: usize,
-    pub(crate) saved_revision: Revision,
+    /// `(mtime, len)` of the bound file as last seen by this app
+    /// (at construction, `open_file`, a successful save, or an
+    /// external reload); `None` when the file did not exist or its
+    /// metadata was unavailable then. Compared against the live
+    /// fingerprint to (a) refuse a first save over an externally
+    /// changed file (B13) and (b) recognise our own save's watcher
+    /// echo (B19). An external rewrite that preserves both length
+    /// and mtime slips past both checks — a documented limitation.
+    pub(crate) saved_disk_state: Option<(SystemTime, u64)>,
+    /// First Ctrl+Q with unsaved changes arms this instead of
+    /// quitting (B12); a second consecutive Ctrl+Q quits. Cleared by
+    /// any other event (see `handle_event`).
+    pub(crate) pending_quit: bool,
+    /// First Ctrl+S that detected an external change arms this
+    /// instead of overwriting (B13); a second consecutive Ctrl+S
+    /// overwrites. Cleared by any other event.
+    pub(crate) save_overwrite_armed: bool,
+    /// Open typing-coalescing group kind (B15), if any. While set,
+    /// `history` has an open transaction collecting consecutive
+    /// inserts/backspaces/deletes into one undo step.
+    pub(crate) edit_group: Option<EditGroupKind>,
+    /// Cursor byte offset immediately after the last edit collected
+    /// into the open group. A groupable edit only joins the group
+    /// when the cursor is exactly here (contiguous typing);
+    /// anything that moved the cursor elsewhere starts a new group.
+    pub(crate) edit_group_end: usize,
+    /// The buffer's dominant line ending (B16): `"\r\n"` when CRLF
+    /// line endings strictly outnumber lone LFs in the text last
+    /// loaded into the buffer, else `"\n"`. Computed in `App::new`
+    /// from the initial buffer and recomputed only in
+    /// `replace_buffer_contents` (open / external reload — the
+    /// wholesale-replacement paths); in-session edits do not
+    /// recompute it, so a dominance flip mid-session takes effect
+    /// only on reopen (acceptable v1). Typed Enter/`o`/`O` insert
+    /// this string, and paste is normalised toward it (see
+    /// `insert_text` in `edit`).
+    pub(crate) line_ending: &'static str,
     pub(crate) status: String,
     /// Typed configuration (tab width reaches layout; see `refresh`;
     /// `editor.scroll_off` reaches cursor visibility; see
     /// `ensure_cursor_visible`).
     pub(crate) config: Config,
+    /// Colour scheme handed to layout for `<picture>` source
+    /// selection, derived from `config.theme` whenever a config is
+    /// applied: seeded from the default config in `App::new` and
+    /// re-derived in `with_config` (the only config-apply path), so
+    /// the synchronous re-layout there already uses the new scheme.
+    /// See `color_scheme_for_theme_name`.
+    pub(crate) color_scheme: ColorScheme,
     /// Optional syntax highlighter wired by the composition root; used
     /// by every subsequent layout pass when present.
     pub(crate) syntax: Option<Arc<dyn SyntaxHighlighter>>,
@@ -105,6 +202,38 @@ pub struct App<B: TextBuffer, P: MarkdownParser> {
     /// `None` before the first successful layout; cursor mapping
     /// then uses the linear lookup in `tide-hit-test`.
     pub(crate) source_index: Option<tide_hit_test::SourceIndex>,
+    /// Per-unit height index for windowed layout
+    /// (`docs/architecture/windowed-layout.md` §2.2/§2.4), present
+    /// only while windowed mode is active for the current document
+    /// (estimated total > 512 lines and > 8× body rows; below the
+    /// threshold `refresh` takes the full-layout path and this is
+    /// `None`). Rebuilt/reused per `HeightIndex::matches` (same
+    /// revision and height key); refined in place for materialized
+    /// units whose estimate can differ (inexact image units, the
+    /// reveal-affected cursor unit and its predecessor).
+    pub(crate) height_index: Option<HeightIndex>,
+    /// Unit range materialized into the current `model` slice while
+    /// windowed (`model.line_offset` is the slice's first absolute
+    /// line); empty (`0..0`) on the full-layout path.
+    pub(crate) materialized_units: Range<usize>,
+    /// Unit the next windowed `refresh` must mandate even at the
+    /// expense of the visible window (slice 3 targeted movement:
+    /// `move_visual`/page moves materialize their destination unit
+    /// before stepping onto it). Consumed by `refresh`.
+    pub(crate) pending_mandate: Option<usize>,
+    /// Whether the in-flight refresh should treat the cursor unit
+    /// as forced (priority over the visible window when the hull
+    /// cap binds) and scroll the cursor into view afterwards. Set
+    /// by cursor-move and edit paths (`after_cursor_move`,
+    /// `insert_text`, …) before their `refresh`; never set by the
+    /// mouse wheel, where the cursor may legitimately scroll away.
+    /// Consumed by `refresh`; meaningless below the threshold.
+    pub(crate) cursor_priority: bool,
+    /// Cursor unit of the previous windowed refresh, so its
+    /// revealed-form height refinement can be re-refined to the
+    /// rendered form once the cursor moves away (slice 2/3
+    /// refining policy in `view::refresh`).
+    pub(crate) prev_cursor_unit: Option<usize>,
     /// Snapshot of the buffer text at `cached_source_revision`,
     /// shared behind `Arc` so a `refresh` whose revision is
     /// unchanged reuses it instead of cloning the whole buffer
@@ -165,7 +294,7 @@ pub struct App<B: TextBuffer, P: MarkdownParser> {
     /// Explorer entry index under the pointer (hover), if any.
     /// Rendering only: hover moves never change focus, selection or
     /// the document cursor. Cleared when the pointer leaves the
-    /// entries and on `refresh_explorer_and_files` (the index may
+    /// entries and on `apply_dir_listing` (the index may
     /// point at a different entry after a refresh).
     pub(crate) explorer_hover: Option<usize>,
     /// Whether the sidebar divider is being dragged with the left
@@ -180,7 +309,24 @@ pub struct App<B: TextBuffer, P: MarkdownParser> {
     /// document body (a drag extends the selection from its anchor).
     pub(crate) mouse_dragging: bool,
     /// Files offered by the fuzzy palette (and explorer opening).
+    /// Sorted ascending by path whenever the generation-tagged
+    /// palette index maintains it (batches and watcher patches
+    /// insert/remove by binary search; `begin_files_reindex`
+    /// normalizes a kept seed). The legacy `with_files` seed keeps
+    /// its given order until a reindex begins.
     pub(crate) files: Vec<PathBuf>,
+    /// Accepted palette-index generation (lazy-explorer doc §3.1):
+    /// batches/finishes stamped with any other generation are
+    /// stale and dropped. `0` = legacy seeding via `with_files`
+    /// (no index worker ever begun).
+    pub(crate) files_generation: u64,
+    /// Whether a palette-index worker generation is in flight
+    /// (begun but not yet finished); surfaced to the renderer as
+    /// `PaletteData::indexing` while the palette is open.
+    pub(crate) palette_indexing: bool,
+    /// Whether the finished index hit the walker's entry cap (the
+    /// 50k bound in bootstrap) and may be missing files past it.
+    pub(crate) files_truncated: bool,
     /// Fuzzy palette state while it is open.
     pub(crate) palette: Option<PaletteState>,
     /// Current editing mode (Normal/Insert), orthogonal to `focus`.
@@ -192,24 +338,81 @@ pub struct App<B: TextBuffer, P: MarkdownParser> {
     /// link; wired by the composition root so no shell interpolation
     /// is involved. `None` reports an error status instead.
     pub(crate) link_opener: Option<LinkOpener>,
-    /// Optional block-image loader wired by the composition root;
-    /// `None` slots every block image as a card. Invoked synchronously
-    /// from `refresh` (see `resolve_images` in `view`) on cache misses
-    /// only, so an unchanged file decodes at most once per target size.
-    pub(crate) image_loader: Option<ImageLoader>,
-    /// Decoded-image cache keyed by resolved filesystem path, bounded
-    /// to [`MAX_CACHED_IMAGES`] entries by LRU eviction.
-    pub(crate) image_cache: HashMap<PathBuf, ImageCacheEntry>,
-    /// Monotonic tick stamped into `ImageCacheEntry::last_used`.
-    pub(crate) image_cache_clock: u64,
+    /// Optional shared block-image resolver wired by the
+    /// composition root (off-thread doc §3.5 slice 3); `None` slots
+    /// every block image as a card. The same `Arc` instance is
+    /// cloned onto each off-thread render request, so the app
+    /// thread's synchronous refreshes and the render worker share
+    /// one loader + bounded decode cache (`images` module). Sync
+    /// refreshes resolve through it on cache misses only, so an
+    /// unchanged file decodes at most once per target size.
+    pub(crate) image_resolver: Option<Arc<crate::images::ImageResolver>>,
+    /// App-owned badge resolver state (endpoint host, resolved
+    /// spec map, badge epoch; see the `badges` module). `refresh`
+    /// snapshots it into `LayoutOptions::badge_resolver` with the
+    /// live `editor.file_icons` config, exactly like block-image
+    /// pixel resolution.
+    pub(crate) badges: crate::badges::BadgeState,
+    /// Persisted-workspace path wired by the composition root
+    /// (`workspace.toml`); the badges-mode toggle writes through it
+    /// when set. `None` in tests / unwired embeddings (toggle stays
+    /// session-volatile).
+    pub(crate) workspace_path: Option<PathBuf>,
     /// Outline picker state while open (Ctrl+O, modal like the
     /// palette).
     pub(crate) outline: Option<OutlineState>,
     /// Find-bar state while open (`/` in Normal or Ctrl+F anywhere in
     /// the document).
     pub(crate) find: Option<FindState>,
+    /// New-file / Save-As prompt state while open (`Ctrl+N`, or
+    /// `Ctrl+S` on an unnamed buffer); modal and mutually exclusive
+    /// with the palette, outline and find bar.
+    pub(crate) newfile: Option<NewFileState>,
+    /// Help-overlay state while open (`Ctrl+G` / `F1` / `?` in
+    /// Normal); modal and mutually exclusive with the palette,
+    /// outline, find bar and new-file prompt (see `help` module).
+    pub(crate) help: Option<HelpState>,
     /// Last accepted find query, repeated by Normal-mode `n`/`N`.
     pub(crate) last_find_query: Option<String>,
+    /// Queued directory-listing requests awaiting the owner (CLI)
+    /// worker pump; drained via `drain_dir_listing_requests`. The app
+    /// never spawns threads: ids are minted here, listing happens in
+    /// the worker, results return via `apply_dir_listing`.
+    pub(crate) dir_listing_outbox: Vec<DirListingRequest>,
+    /// Next directory-listing request id to mint (starts at 1; 0 is
+    /// never valid). Kept monotonic across wholesale tree replacement
+    /// (wholesale tree replacement) so a late result for an old tree
+    /// cannot collide with a new `Loading` node.
+    pub(crate) next_dir_listing_id: u64,
+    /// Target path of an in-progress explorer reveal (from
+    /// `open_file`): ancestors below the loaded frontier are listed
+    /// one landing at a time until the chain reaches the target.
+    /// `None` when idle.
+    pub(crate) pending_reveal: Option<PathBuf>,
+    /// Queued off-thread render request awaiting the owner (CLI)
+    /// pump; depth 1 (a newer submit replaces an unsent one —
+    /// losing a superseded request is the point, doc §3.4).
+    /// Drained via `drain_render_request`. The app never spawns
+    /// threads: ids are minted here, parse/layout happen in the
+    /// worker, results return via `apply_render_result`. Production
+    /// `refresh` queues here only on the eligible offload path
+    /// (doc §3.2; threshold 512 KiB); a synchronous adoption drops
+    /// any unsent entry.
+    pub(crate) render_outbox: Option<RenderRequest>,
+    /// The render currently in flight (submitted, awaiting its
+    /// result), if any (see [`PendingRender`]).
+    pub(crate) pending_render: Option<PendingRender>,
+    /// Next render request id to mint (starts at 1; 0 is never
+    /// valid, mirroring `next_dir_listing_id`).
+    pub(crate) next_render_id: u64,
+    /// Whether eligible `refresh`es may offload parse/layout to
+    /// the worker instead of running synchronously (default off;
+    /// doc §2.2). The ≥512 KiB threshold and the rest of the §3.2
+    /// predicate still gate every submission when this is on.
+    pub(crate) render_offload_enabled: bool,
+    /// Cumulative off-thread render counters (see
+    /// [`App::render_stats`]).
+    pub(crate) render_stats: RenderStats,
 }
 
 impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
@@ -221,7 +424,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         width: u16,
         height: u16,
     ) -> Result<Self, AppError> {
-        let saved_revision = buffer.revision();
+        let initial_len = buffer.byte_len();
         let initial_revision = buffer.revision();
         let mut session = Session::new();
         if let Some(path) = &path {
@@ -234,15 +437,37 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         } else {
             EditorMode::Insert
         };
-        let file_kind = FileKind::from_path(path.as_deref());
-        let read_only = file_kind == FileKind::Code;
+        // `App::new` runs before any `with_config` builder, so the
+        // initial classification uses the default limit; `with_config`
+        // re-derives it under the configured limit (see there).
+        let config = Config::default();
+        // Scheme for the default config's theme ("default" -> dark);
+        // `with_config` re-derives it under the configured theme.
+        let color_scheme = color_scheme_for_theme_name(&config.theme);
+        let max_markdown_bytes = config.editor.max_markdown_bytes;
+        let over_markdown_limit =
+            FileKind::exceeds_markdown_limit(path.as_deref(), initial_len, max_markdown_bytes);
+        let file_kind =
+            FileKind::from_path_and_len(path.as_deref(), initial_len, max_markdown_bytes);
+        let read_only = file_kind.is_read_only(initial_len);
+        // An opened image file defaults to Preview (session-volatile;
+        // the `p` toggle flips it — see `input`).
+        let image_preview = file_kind == FileKind::Image;
+        let saved_disk_state = path.as_deref().and_then(crate::edit::disk_fingerprint_of);
+        // B16: the initial buffer's dominant line ending (empty
+        // buffer -> "\n"); `replace_buffer_contents` recomputes it
+        // on wholesale replacement from here on.
+        let line_ending = crate::edit::dominant_line_ending(&buffer.text());
         let mut app = Self {
             buffer,
             parser: CachingParser::new(parser),
             history: History::new(),
+            pending_edit: None,
             path,
             file_kind,
             read_only,
+            image_preview,
+            over_markdown_limit,
             cursor: 0,
             selection_anchor: None,
             clipboard: None,
@@ -252,13 +477,24 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             document: Document::new(initial_revision),
             model: RenderModel::new(initial_revision, usize::from(width.max(1))),
             scroll_line: 0,
-            saved_revision,
+            saved_disk_state,
+            pending_quit: false,
+            save_overwrite_armed: false,
+            edit_group: None,
+            edit_group_end: 0,
+            line_ending,
             status: String::new(),
-            config: Config::default(),
+            config,
+            color_scheme,
             syntax: None,
             layout_cache: LayoutCache::new(),
             syntax_epoch: 0,
             source_index: None,
+            height_index: None,
+            materialized_units: 0..0,
+            pending_mandate: None,
+            cursor_priority: false,
+            prev_cursor_unit: None,
             cached_source: Arc::from(""),
             cached_source_revision: None,
             source_cache_hits: 0,
@@ -277,18 +513,33 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             explorer_expansion: ExpansionState::new(),
             mouse_dragging: false,
             files: Vec::new(),
+            files_generation: 0,
+            palette_indexing: false,
+            files_truncated: false,
             palette: None,
             mode: start_mode,
             focus: PaneFocus::Document,
             link_opener: None,
-            image_loader: None,
-            image_cache: HashMap::new(),
-            image_cache_clock: 0,
+            image_resolver: None,
+            badges: crate::badges::BadgeState::default(),
+            workspace_path: None,
             outline: None,
             find: None,
+            newfile: None,
+            help: None,
             last_find_query: None,
+            dir_listing_outbox: Vec::new(),
+            next_dir_listing_id: 1,
+            pending_reveal: None,
+            render_outbox: None,
+            pending_render: None,
+            next_render_id: 1,
+            render_offload_enabled: false,
+            render_stats: RenderStats::default(),
         };
-        app.refresh()?;
+        // Construction-time force-sync (doc §3.2): the first frame
+        // is never stale, and builders must leave a consistent model.
+        app.refresh_force_sync()?;
         app.capture_current_view_state();
         app.status = app.default_status();
         Ok(app)
@@ -357,23 +608,46 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// cached under a previous loader are dropped: they were produced
     /// by different decoding behaviour and must not be reused. The
     /// composition root owns the actual decode (see `ImageLoader`);
-    /// this layer only resolves destinations to local paths, caches
-    /// results, and hands pixels to layout. With no loader wired,
-    /// block images slot as cards.
+    /// this layer only resolves destinations to an `ImageSource`
+    /// (local path or raw `data:` URI — decoding stays in the
+    /// composition root), caches results, and hands pixels to
+    /// layout. With no loader wired, block images slot as cards.
     #[must_use]
     pub fn with_image_loader(mut self, loader: ImageLoader) -> Self {
-        self.image_loader = Some(loader);
-        self.image_cache.clear();
-        let _ = self.refresh();
+        // A fresh resolver instance: pixels cached under a previous
+        // loader are dropped with the old instance, exactly as the
+        // old cache clear behaved.
+        self.image_resolver = Some(Arc::new(crate::images::ImageResolver::new(loader)));
+        // Construction-time force-sync (doc §3.2 table).
+        let _ = self.refresh_force_sync();
         self
     }
 
-    /// Number of entries currently retained in the decoded-image
-    /// cache (for tests/diagnostics; never exceeds
-    /// [`MAX_CACHED_IMAGES`] after a `refresh`).
+    /// Wires a shared block-image resolver (builder style;
+    /// off-thread doc §3.5 slice 3) and re-lays out so sole block
+    /// images pick up decoded pixels immediately. The composition
+    /// root constructs ONE `Arc<ImageResolver>` and clones it into
+    /// the app and onto every off-thread render request, so the
+    /// worker resolves through the same loader + cache instance
+    /// (no duplicate caches). Replacing the resolver replaces the
+    /// cache: pixels decoded by a previous instance are dropped.
+    #[must_use]
+    pub fn with_image_resolver(mut self, resolver: Arc<crate::images::ImageResolver>) -> Self {
+        self.image_resolver = Some(resolver);
+        // Construction-time force-sync (doc §3.2 table).
+        let _ = self.refresh_force_sync();
+        self
+    }
+
+    /// Number of entries currently retained in the shared
+    /// decoded-image cache (for tests/diagnostics; never exceeds
+    /// the resolver's bound after a `refresh`). Zero when no
+    /// resolver is wired.
     #[must_use]
     pub fn cached_image_count(&self) -> usize {
-        self.image_cache.len()
+        self.image_resolver
+            .as_ref()
+            .map_or(0, |resolver| resolver.cached_count())
     }
 
     /// Current editing mode.
@@ -388,20 +662,41 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         self.focus
     }
 
-    /// Whether the bound file is read-only because it opened as plain
-    /// code (see `FileKind`). Editing keys are refused while this is
-    /// true; navigation, find, outline, palette, explorer, details
-    /// folding and link activation stay available.
+    /// Whether the bound file is read-only because it opened as a
+    /// non-empty plain code file (see `FileKind::is_read_only`), or
+    /// as an over-limit Markdown file in plain mode, or because it
+    /// is an image file (always read-only, in Preview and Source
+    /// alike — the kind check covers any stale `read_only` flag,
+    /// e.g. a brand-new file bound through the new-file prompt).
+    /// Editing keys are refused while this is true; navigation,
+    /// find, palette and explorer stay available (outline and
+    /// Markdown-only commands find no document semantics — B08).
     #[must_use]
     pub fn is_read_only(&self) -> bool {
-        self.read_only
+        self.read_only || self.file_kind == FileKind::Image
+    }
+
+    /// Whether the bound path is an opened image file currently
+    /// showing its rendered Preview (see `image_preview`).
+    #[must_use]
+    pub fn is_image_preview(&self) -> bool {
+        self.file_kind == FileKind::Image && self.image_preview
     }
 
     /// Whether the bound path renders as Markdown (the unnamed buffer
-    /// counts as Markdown too).
+    /// counts as Markdown too). An over-limit Markdown file renders
+    /// plain and reports `false` here (see `over_markdown_limit`).
     #[must_use]
     pub fn is_markdown(&self) -> bool {
         self.file_kind == FileKind::Markdown
+    }
+
+    /// Whether the bound Markdown file exceeded
+    /// `editor.max_markdown_bytes` when it was loaded/configured and
+    /// therefore opened as plain, read-only source.
+    #[must_use]
+    pub fn over_markdown_limit(&self) -> bool {
+        self.over_markdown_limit
     }
 
     /// Gives keyboard focus to the explorer pane. No-op when the
@@ -426,7 +721,8 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         // The cache cannot identify an opaque `&dyn` highlighter, so a
         // new one must invalidate layouts computed under the old one.
         self.syntax_epoch = self.syntax_epoch.saturating_add(1);
-        let _ = self.refresh();
+        // Construction-time force-sync (doc §3.2 table).
+        let _ = self.refresh_force_sync();
         self
     }
 
@@ -451,6 +747,16 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         self.parser.stats()
     }
 
+    /// Cumulative windowed-reparse evidence (for tests/diagnostics;
+    /// design §3.2/Q7: kept separate from [`App::parse_cache_stats`]
+    /// so whole-parse literals stay exhaustive). `misses` counts
+    /// delegated windowed attempts, `fallbacks` those the inner
+    /// parser declined (`Ok(None)`, whole-parsed by `refresh`).
+    #[must_use]
+    pub fn windowed_parse_stats(&self) -> WindowedCacheStats {
+        self.parser.windowed_stats()
+    }
+
     /// Cumulative source-cache hit/miss evidence as
     /// `(hits, misses)` over `refresh` consultations (for
     /// tests/diagnostics; read-through uses outside `refresh`, e.g.
@@ -461,16 +767,92 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         (self.source_cache_hits, self.source_cache_misses)
     }
 
+    /// Takes the pending edit hull stashed by `refresh` (see the
+    /// `pending_edit` field), clearing it. This is the consumption
+    /// point for slice 4 of the incremental-reparse design: the
+    /// windowed-parse attempt in the synchronous path of `refresh`
+    /// takes the span in the same refresh that folds it (before
+    /// parsing), because `len_delta` is relative to the buffer at
+    /// the previous consumption, while `self.document`'s revision
+    /// advances on every adopted refresh. The offload path folds
+    /// without taking, leaving the span for the next sync refresh
+    /// (or clearing it when the submitted render applies).
+    pub(crate) fn take_pending_edit(&mut self) -> Option<AppliedEdit> {
+        self.pending_edit.take()
+    }
+
+    /// Enables or disables off-thread parse/layout (builder style;
+    /// off-thread doc §2.2, default off — the production composition
+    /// root opts in). When enabled, a later eligible `refresh`
+    /// (doc §3.2: ≥512 KiB, Markdown, revision changed, image and
+    /// lag gates clear) queues a [`RenderRequest`] for the CLI pump
+    /// instead of parsing/laying out synchronously, leaving the
+    /// previous frame drawn until the result applies; below the
+    /// threshold `refresh` stays synchronous either way. Disabling
+    /// drops any in-flight pending render and unsent outbox entry:
+    /// a result landing afterwards finds no pending render and is
+    /// dropped as stale.
+    #[must_use]
+    pub fn with_render_offload(mut self, enabled: bool) -> Self {
+        self.render_offload_enabled = enabled;
+        if !enabled {
+            self.pending_render = None;
+            self.render_outbox = None;
+        }
+        self
+    }
+
+    /// Cumulative off-thread render counters (for tests/diagnostics).
+    #[must_use]
+    pub fn render_stats(&self) -> RenderStats {
+        self.render_stats
+    }
+
     /// Attaches typed configuration (builder style) and re-lays out so
     /// settings such as `editor.tab_width` take effect immediately.
+    /// `config.theme` likewise re-derives the layout colour scheme
+    /// (see the `color_scheme` field) here, so the synchronous
+    /// re-layout below already selects `<picture>` sources for the
+    /// configured theme.
     /// `editor.scroll_off` takes effect on the next cursor-visibility
     /// adjustment (`ensure_cursor_visible`, run after cursor moves,
     /// external reloads, and session restore) — `refresh` alone does not
     /// move `scroll_line`.
+    ///
+    /// `editor.max_markdown_bytes` is also re-derived here against the
+    /// current buffer: `App::new` necessarily classified the initial
+    /// file under the default limit (the configured limit only arrives
+    /// with this builder), so lowering the limit can flip an open
+    /// Markdown file to plain read-only (forcing Normal mode) and
+    /// raising it can restore Markdown rendering for one that opened
+    /// plain. Beyond this builder, the limit is applied when a file is
+    /// opened/reloaded, not retroactively while typing grows a buffer.
     #[must_use]
     pub fn with_config(mut self, config: Config) -> Self {
         self.config = config;
-        let _ = self.refresh();
+        self.color_scheme = color_scheme_for_theme_name(&self.config.theme);
+        // Keep the badges policy snapshot in step with the config
+        // (a workspace override, when set, still wins for the mode).
+        self.badges.apply_config(&self.config.badges);
+        let byte_len = self.buffer.byte_len();
+        let max_markdown_bytes = self.config.editor.max_markdown_bytes;
+        self.over_markdown_limit =
+            FileKind::exceeds_markdown_limit(self.path.as_deref(), byte_len, max_markdown_bytes);
+        self.file_kind =
+            FileKind::from_path_and_len(self.path.as_deref(), byte_len, max_markdown_bytes);
+        self.read_only = self.file_kind.is_read_only(byte_len);
+        if self.file_kind == FileKind::Image {
+            // Binding an image kind (re)defaults to Preview; the
+            // limit never applies to images (see `from_path_and_len`).
+            self.image_preview = true;
+        }
+        if self.read_only {
+            self.mode = EditorMode::Normal;
+        }
+        // Construction-time force-sync (doc §3.2 table): a config
+        // change re-derives `file_kind` above and must leave a
+        // consistent, current model.
+        let _ = self.refresh_force_sync();
         self
     }
 
@@ -478,6 +860,50 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     #[must_use]
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// Wires the badges subsystem (builder style, mirroring
+    /// [`Self::with_render_offload`]): the `[badges]` config snapshot,
+    /// the per-workspace mode override (`workspace_mode`, from the
+    /// restored workspace — wins over the config default), the disk
+    /// cache path for write-through persistence, any cache entries
+    /// seeded at startup (they render stale-while-revalidate), and
+    /// the workspace path the help-overlay `b` toggle persists
+    /// through. The composition root calls this last, after every
+    /// construction-time builder has force-synced its model; the
+    /// status line is recomputed so the once-per-open hint shows on
+    /// the first frame.
+    #[must_use]
+    pub fn with_badges(
+        mut self,
+        badges: &tide_config_model::BadgesConfig,
+        workspace_mode: Option<&str>,
+        cache_path: Option<PathBuf>,
+        seed: Vec<crate::badges::BadgeCacheEntry>,
+        workspace_path: Option<PathBuf>,
+    ) -> Self {
+        self.workspace_path = workspace_path;
+        self.badges.apply_config(badges);
+        if let Some(mode) = workspace_mode.and_then(crate::badges::BadgesMode::parse) {
+            self.badges.workspace_override = Some(mode);
+            self.badges.mode = mode;
+        }
+        self.badges.cache_path = cache_path;
+        if !seed.is_empty() {
+            let endpoint = self.badges.endpoint_host.clone();
+            for entry in seed {
+                if let Some(spec) = crate::badges::seeded_spec_for(&entry, &endpoint) {
+                    self.badges.specs.insert(entry.key.clone(), spec);
+                }
+                self.badges.cache_entries.insert(entry.key.clone(), entry);
+            }
+            self.badges.epoch = self.badges.epoch.saturating_add(1);
+        }
+        // First-frame semantics restart here (see `queue_visible_badges`).
+        self.badges.hint_pending = true;
+        self.badges.seen_refresh = false;
+        self.status = self.default_status();
+        self
     }
 
     /// Whether the explorer sidebar is currently shown.
@@ -517,6 +943,26 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         self.palette.is_some()
     }
 
+    /// Accepted palette-index generation (`0` = legacy `with_files`
+    /// seeding; see `files_generation`).
+    #[must_use]
+    pub fn files_generation(&self) -> u64 {
+        self.files_generation
+    }
+
+    /// Whether a palette-index worker generation is in flight.
+    #[must_use]
+    pub fn palette_indexing(&self) -> bool {
+        self.palette_indexing
+    }
+
+    /// Whether the finished palette index was truncated by the
+    /// walker's entry cap.
+    #[must_use]
+    pub fn files_truncated(&self) -> bool {
+        self.files_truncated
+    }
+
     /// Whether the outline picker is currently open.
     #[must_use]
     pub fn is_outline_open(&self) -> bool {
@@ -530,10 +976,15 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         &self.yank
     }
 
-    /// Whether the buffer has unsaved changes.
+    /// Whether the buffer has unsaved changes: whether the history
+    /// tip is exactly the save point marked by `History::mark_saved`
+    /// (construction, `open_file`, external reload, and each
+    /// successful save mark it), so undo/redo back to the saved text
+    /// reports clean again (B14) even though the buffer revision
+    /// moved on.
     #[must_use]
     pub fn is_modified(&self) -> bool {
-        self.buffer.revision() != self.saved_revision
+        !self.history.is_at_saved_point()
     }
 
     /// The path this buffer is bound to, if any.

@@ -24,6 +24,14 @@
 //! the cursor, or a width too narrow for a slot, keeps the usual
 //! source/alt-text path.
 //!
+//! A `Badge` inline renders as one unbreakable coloured pill: the
+//! resolver (or the offline URL parse with no resolver wired)
+//! supplies its spec, `tide-badge` renders segments at the content
+//! width (shrinking over-wide badges), and every pill grapheme maps
+//! to the badge's whole source range as synthetic content — so
+//! wrapping, hit-testing, and Insert-mode source reveal behave as
+//! for other synthetic content. See the `badge` module.
+//!
 //! `<details>` blocks are the one HTML exception in rendered mode:
 //! Open/Close emit nothing (an Open without a Summary sibling emits
 //! a synthetic `▾ Details`/`▸ Details` label), a Summary renders its
@@ -32,7 +40,9 @@
 //! no lines at all. Revealing the block under the cursor always
 //! shows its verbatim source instead.
 
+mod badge;
 mod cache;
+mod height;
 mod inline_style;
 mod rendered;
 mod search;
@@ -40,8 +50,15 @@ mod selection;
 mod source_lines;
 mod spans;
 mod tables;
+mod units;
 
-pub use cache::{CacheStats, DEFAULT_LAYOUT_CACHE_CAPACITY, LayoutCache};
+pub use badge::BadgeResolver;
+pub use cache::{
+    CacheStats, DEFAULT_LAYOUT_CACHE_BYTE_BUDGET, DEFAULT_LAYOUT_CACHE_CAPACITY, LayoutCache,
+};
+pub use height::{HeightIndex, HeightKey, UnitHeight};
+
+use height::AlignmentVerdict;
 
 use tide_document::{Block, BlockKind, DetailsPart, Document, InlineKind};
 use tide_render_model::{DecodedPixels, ImageSlot, Line, RenderModel, Span};
@@ -54,7 +71,8 @@ use search::apply_search;
 use selection::apply_selection;
 use source_lines::{code_card_lines, code_lines, revealed_code_lines, source_lines};
 use spans::{StyledGrapheme, grapheme_width, point_span, spans_from_styled, style_name};
-use tables::{is_table_cell, table_column_widths, table_grid_lines};
+use tables::{table_column_widths, table_grid_lines};
+use units::{LayoutUnit, UnitKind, effective_units, layout_units, plain_row_units};
 
 /// How block-level images are slotted by layout.
 ///
@@ -75,8 +93,31 @@ pub enum LayoutImageMode {
     Card,
 }
 
+/// Active colour scheme for `<picture>` source selection (Phase
+/// A2): a `<source media="(prefers-color-scheme: dark|light)">`
+/// candidate is preferred when its scheme matches this value,
+/// otherwise the media-less `<source>` candidate, otherwise the
+/// fallback `<img>`. The parser is theme-free and records all
+/// candidates on the `Picture` inline span; layout chooses here.
+/// `Dark` is the default (and what the app currently always
+/// passes — see `tide-app`'s view wiring).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ColorScheme {
+    /// Dark terminal theme.
+    #[default]
+    Dark,
+    /// Light terminal theme.
+    Light,
+}
+
 /// Options controlling layout.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Equality is manual (see the `PartialEq` impl below): the badge
+/// resolver is an opaque `Arc<dyn BadgeResolver>` that compares by
+/// identity, so two option sets carrying different resolver
+/// instances never compare equal — the conservative direction for
+/// the cache-keyed consumers of this type.
+#[derive(Debug, Clone)]
 pub struct LayoutOptions {
     /// Available terminal width in cells.
     ///
@@ -149,7 +190,54 @@ pub struct LayoutOptions {
     /// Blank cells reserved after content. Nothing is drawn for
     /// them: they only shrink the content width. `0` by default.
     pub right_padding: usize,
+    /// App-owned badge state lookup for `Badge` inlines (see
+    /// [`BadgeResolver`]), or `None` (the default) to resolve
+    /// badge URLs offline inside layout (static spec / dynamic
+    /// placeholder). Wrapped in `Arc` so the off-thread render
+    /// path can clone the options freely.
+    pub badge_resolver: Option<std::sync::Arc<dyn BadgeResolver>>,
+    /// Badge-state epoch, part of the layout-cache identity
+    /// (mirrors the syntax epoch guarding the opaque
+    /// highlighter): callers MUST bump it whenever the resolver's
+    /// effective specs or `file_icons` answer could change output
+    /// for otherwise identical inputs. `0` by default; Phase B's
+    /// fetch/cache layer bumps it as dynamic badge data arrives.
+    pub badge_epoch: u64,
+    /// Active colour scheme for `<picture>` source selection
+    /// (see [`ColorScheme`]). [`ColorScheme::Dark`] by default.
+    /// Part of the layout-cache and height-index identity: the
+    /// chosen candidate can change pill widths and image-slot
+    /// geometry.
+    pub color_scheme: ColorScheme,
 }
+
+impl PartialEq for LayoutOptions {
+    fn eq(&self, other: &Self) -> bool {
+        let same_resolver = match (&self.badge_resolver, &other.badge_resolver) {
+            (None, None) => true,
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        same_resolver
+            && self.width == other.width
+            && self.tab_width == other.tab_width
+            && self.selection == other.selection
+            && self.reveal_active_block == other.reveal_active_block
+            && self.collapsed_details == other.collapsed_details
+            && self.images == other.images
+            && self.image_mode == other.image_mode
+            && self.search_matches == other.search_matches
+            && self.search_current == other.search_current
+            && self.plain_text == other.plain_text
+            && self.plain_language == other.plain_language
+            && self.left_padding == other.left_padding
+            && self.right_padding == other.right_padding
+            && self.badge_epoch == other.badge_epoch
+            && self.color_scheme == other.color_scheme
+    }
+}
+
+impl Eq for LayoutOptions {}
 
 impl LayoutOptions {
     /// Options for a terminal of the given width (tab width 4, no
@@ -170,6 +258,9 @@ impl LayoutOptions {
             plain_language: None,
             left_padding: 0,
             right_padding: 0,
+            badge_resolver: None,
+            badge_epoch: 0,
+            color_scheme: ColorScheme::Dark,
         }
     }
 }
@@ -189,6 +280,88 @@ pub fn layout(
     opts: LayoutOptions,
 ) -> RenderModel {
     layout_with_syntax(document, source, cursor, opts, None)
+}
+
+/// Whether `range` lies within `source` on char boundaries.
+fn range_aligned(source: &str, range: &SourceRange) -> bool {
+    range.start.get() <= range.end.get()
+        && range.end.get() <= source.len()
+        && source.is_char_boundary(range.start.get())
+        && source.is_char_boundary(range.end.get())
+}
+
+/// `range` clamped into `source` on char boundaries: start floored,
+/// end ceiled (the same defensive clamp [`source_lines`] applies to
+/// block ranges). Identity for an aligned range.
+fn snapped_range(source: &str, range: SourceRange) -> SourceRange {
+    let mut start = range.start.get().min(source.len());
+    while start > 0 && !source.is_char_boundary(start) {
+        start -= 1;
+    }
+    let mut end = range.end.get().min(source.len());
+    while end < source.len() && !source.is_char_boundary(end) {
+        end += 1;
+    }
+    SourceRange {
+        start: ByteOffset(start),
+        end: ByteOffset(end.max(start)),
+    }
+}
+
+/// A clone of `document` with every block/grapheme/inline source
+/// range snapped onto `source` char boundaries, or `None` when the
+/// document is already aligned (the common case: no clone).
+///
+/// Layout's contract is that `source` is the text the document was
+/// parsed from and ranges are clamped defensively when it is not
+/// (see [`layout`]). A provider that emits a grapheme source
+/// landing mid-character — e.g. offsets computed in a
+/// CRLF-normalized copy of an HTML leaf, off by one byte per
+/// stripped `\r` — must never propagate into a render model: a
+/// mid-char grapheme source breaks hit-testing slices and the
+/// app's char-boundary invariants. Snapping restores alignment by
+/// construction at materialization time (exactness of the snapped
+/// range still depends on the provider; only alignment is
+/// guaranteed here, mirroring the `source_lines` clamp). Applied
+/// at every materialization entry point so full layout, windowed
+/// layout, and height estimation all see the same ranges.
+///
+/// Cost shape: this scan is O(blocks + grapheme sources + inlines)
+/// with no clone when aligned, so it is paid once per
+/// `layout_with_syntax` call and once per `HeightIndex::build`.
+/// The windowed path previously paid it again in every
+/// `layout_window` call (hull plus per-unit refine windows);
+/// `HeightIndex` now memoizes the build-time verdict keyed on
+/// the exact block allocation scanned (see
+/// `HeightIndex::alignment_verdict`), and `layout_window` reuses
+/// it only for that allocation. The scan itself is never skipped
+/// on trust in how ranges originated (parser emission, a
+/// `splice_window` suffix shift, or a hand-built document): any
+/// document the memo does not identify is scanned here, and
+/// misaligned ranges are still snapped exactly as before.
+pub(crate) fn sanitized_document(document: &Document, source: &str) -> Option<Document> {
+    let misaligned = document.blocks.iter().any(|block| {
+        !range_aligned(source, &block.source)
+            || block
+                .grapheme_sources
+                .iter()
+                .chain(block.inlines.iter().map(|span| &span.source))
+                .any(|range| !range_aligned(source, range))
+    });
+    if !misaligned {
+        return None;
+    }
+    let mut clean = document.clone();
+    for block in &mut clean.blocks {
+        block.source = snapped_range(source, block.source);
+        for range in &mut block.grapheme_sources {
+            *range = snapped_range(source, *range);
+        }
+        for span in &mut block.inlines {
+            span.source = snapped_range(source, span.source);
+        }
+    }
+    Some(clean)
 }
 
 /// Lays out `document` like [`layout`], additionally syntax-highlighting
@@ -225,6 +398,9 @@ pub fn layout_with_syntax(
         let mut lines = plain_text_lines(source, &opts, highlighter);
         finish_unit_lines(&mut lines, &opts);
         model.lines = lines;
+        // Full layout: the stored virtual total is the slice
+        // length (windowed-layout §2.3); `line_offset` stays 0.
+        model.virtual_line_count = model.lines.len();
         return model;
     }
     // Content padding in Markdown mode: the inner width drives every
@@ -235,216 +411,55 @@ pub fn layout_with_syntax(
     opts.width = width
         .saturating_sub(opts.left_padding.saturating_add(opts.right_padding))
         .max(1);
+    // Defensive alignment (see `sanitized_document`): never emit a
+    // grapheme source that is not on a char boundary of `source`.
+    let sanitized;
+    let document = match sanitized_document(document, source) {
+        Some(clean) => {
+            sanitized = clean;
+            &sanitized
+        }
+        None => document,
+    };
     let table_widths = table_column_widths(document, opts.tab_width);
-    // `<details>` projection: hidden block indexes (collapsed bodies,
-    // including anything nested inside a collapsed ancestor) and the
-    // set of details ids that have a Summary sibling anywhere (an
-    // Open without one renders a synthetic label instead of nothing).
-    let hidden_details = hidden_details_blocks(
+    // Slice 0 (windowed-layout.md §2.1/§6): decompose the document into
+    // explicit layout units — table grids/fallback runs, details
+    // hidden/structural units, ordinary blocks \u2014 with emission and
+    // separator facts precomputed by `layout_units`, then materialize
+    // each emitting unit through the shared `layout_unit`. This is a
+    // behaviour-preserving refactor of the former inline loop; the
+    // characterization tests in this module pin the output (lines,
+    // spans, sources, image slots) across the refactor.
+    let units = layout_units(
         document,
         &opts.collapsed_details,
         cursor,
         opts.reveal_active_block,
     );
-    let details_summary_ids = document
-        .blocks
-        .iter()
-        .filter(|block| block.details_part == Some(DetailsPart::Summary))
-        .filter_map(|block| block.details_id)
-        .collect::<std::collections::HashSet<u64>>();
-    // Lay out block by block, consuming each consecutive table-cell
-    // run as bordered grids (one per `table_id` segment) instead of
-    // one block per cell. The blank separator precedes every layout
-    // unit except the first — inside a grid there are no blanks, and
-    // a table is followed by exactly the usual separator before the
-    // next block. Runs whose cells lack `TableCellInfo`, and grids
-    // that do not fit even at minimum column width, degrade to the
-    // legacy cell-per-line rendering for their segment.
-    let mut index = 0;
-    let mut first_unit = true;
-    // Previous *emitted* unit, for tight-list grouping: its quote
-    // level when it was a list item, `None` otherwise (or before the
-    // first unit). Units that emit nothing (hidden details,
-    // structural tags) leave this untouched, exactly like
-    // `first_unit`.
-    let mut previous_list_item: Option<u8> = None;
-    while index < document.blocks.len() {
-        // Block-image slot for this unit, if any (see
-        // `pending_image_slot`): computed before the unit branch so
-        // its placeholder lines can ride the normal per-block
-        // separator/selection handling below, and stamped with
-        // `line_start` only after the separator is pushed. Table
-        // runs never slot (their cells are `TableCell` blocks, so
-        // the detector declines them too); hidden units are
-        // excluded here and would also `continue` past the stamp.
-        let pending_slot = if hidden_details[index] {
-            None
-        } else {
-            let block = &document.blocks[index];
-            let revealed = opts.reveal_active_block
-                && cursor.is_some_and(|position| block.source.contains(position));
-            pending_image_slot(block, &opts, revealed)
-        };
-        let slot_lines: Vec<Line> = pending_slot
-            .as_ref()
-            .map_or_else(Vec::new, |slot| vec![Line::new(); usize::from(slot.rows)]);
-        // `emit_unit == false` covers hidden (collapsed-projection)
-        // units and rendered-mode details Open/Close units that
-        // produce nothing: neither lines nor a blank separator, and
-        // `first_unit` stays set so the next emitted unit is not
-        // preceded by a separator either.
-        let (mut lines, next_index, emit_unit) = if is_table_cell(&document.blocks[index]) {
-            let mut run_end = index + 1;
-            while run_end < document.blocks.len() && is_table_cell(&document.blocks[run_end]) {
-                run_end += 1;
-            }
-            if document.blocks[index..run_end]
-                .iter()
-                .any(|block| block.table_cell.is_none())
-            {
-                // A table run whose first cell is hidden is skipped
-                // as a unit (hidden is evaluated by block index).
-                if hidden_details[index] {
-                    (Vec::new(), run_end, false)
-                } else {
-                    (
-                        fallback_cell_lines(
-                            document,
-                            index,
-                            run_end,
-                            source,
-                            cursor,
-                            &opts,
-                            highlighter,
-                            &table_widths,
-                        ),
-                        run_end,
-                        true,
-                    )
-                }
-            } else {
-                let table_id = document.blocks[index]
-                    .table_cell
-                    .expect("checked above")
-                    .table_id;
-                let mut segment_end = index + 1;
-                while segment_end < run_end
-                    && document.blocks[segment_end]
-                        .table_cell
-                        .is_some_and(|info| info.table_id == table_id)
-                {
-                    segment_end += 1;
-                }
-                if hidden_details[index] {
-                    (Vec::new(), segment_end, false)
-                } else {
-                    let segment: Vec<&Block> = document.blocks[index..segment_end].iter().collect();
-                    match table_grid_lines(&segment, source, cursor, &opts) {
-                        Some(lines) => (lines, segment_end, true),
-                        None => (
-                            fallback_cell_lines(
-                                document,
-                                index,
-                                segment_end,
-                                source,
-                                cursor,
-                                &opts,
-                                highlighter,
-                                &table_widths,
-                            ),
-                            segment_end,
-                            true,
-                        ),
-                    }
-                }
-            }
-        } else if hidden_details[index] {
-            (Vec::new(), index + 1, false)
-        } else {
-            let block = &document.blocks[index];
-            let revealed = opts.reveal_active_block
-                && cursor.is_some_and(|position| block.source.contains(position));
-            let (lines, emit_unit) = match block.details_part {
-                // Rendered-mode structural tags emit nothing; in
-                // reveal mode (cursor inside, reveal on) they keep
-                // today's verbatim source lines via `block_lines`.
-                Some(DetailsPart::Close) if !revealed => (Vec::new(), false),
-                Some(DetailsPart::Open) if !revealed => {
-                    let has_summary_sibling = block
-                        .details_id
-                        .is_some_and(|id| details_summary_ids.contains(&id));
-                    if has_summary_sibling {
-                        (Vec::new(), false)
-                    } else {
-                        (
-                            vec![synthetic_details_line(block, &opts.collapsed_details)],
-                            true,
-                        )
-                    }
-                }
-                Some(DetailsPart::Summary) if !revealed => {
-                    match summary_lines(block, &opts) {
-                        Some(lines) => (lines, true),
-                        // Stripping failed to parse: fall back to the
-                        // block's current (verbatim-source) path.
-                        None => (
-                            block_lines(
-                                block,
-                                source,
-                                cursor,
-                                &opts,
-                                highlighter,
-                                table_widths[index],
-                            ),
-                            true,
-                        ),
-                    }
-                }
-                // Block image: reserve the slot's placeholder
-                // lines (empty spans; selection splitting below
-                // tolerates them) and stamp the slot after the
-                // separator handling.
-                _ if pending_slot.is_some() => (slot_lines, true),
-                _ => (
-                    block_lines(
-                        block,
-                        source,
-                        cursor,
-                        &opts,
-                        highlighter,
-                        table_widths[index],
-                    ),
-                    true,
-                ),
-            };
-            (lines, index + 1, emit_unit)
-        };
-        if !emit_unit {
-            index = next_index;
+    let context = UnitLayoutContext {
+        document,
+        source,
+        cursor,
+        opts: &opts,
+        highlighter,
+        table_widths: &table_widths,
+    };
+    for unit in &units {
+        if !unit.emits {
             continue;
         }
-        // Consecutive list items at the same quote level are one tight
-        // list: no blank separator between them. Anything else (a
-        // paragraph, a table run, a different quote level) keeps the
-        // usual separator.
-        let current_list_item = match document.blocks[index].kind {
-            BlockKind::ListItem { .. } => Some(document.blocks[index].quote_level),
-            _ => None,
-        };
-        let same_tight_list =
-            !first_unit && current_list_item.is_some() && previous_list_item == current_list_item;
-        if !first_unit && !same_tight_list {
+        let output = layout_unit(unit, &context);
+        let mut lines = output.lines;
+        if unit.separator {
             model.lines.push(Line::new());
         }
-        first_unit = false;
-        previous_list_item = current_list_item;
         // Content padding, find-bar highlighting, then the selection:
         // every emitted unit flows through here (table grids and
         // fallback cell lines included); image-slot placeholder
         // lines have no spans, so only the padding step is skipped
         // for them (slots own their geometry).
         finish_unit_lines(&mut lines, &opts);
-        if let Some(slot) = pending_slot {
+        if let Some(slot) = output.pending_slot {
             model.images.push(ImageSlot {
                 source: slot.source,
                 destination: slot.destination,
@@ -457,9 +472,309 @@ pub fn layout_with_syntax(
             });
         }
         model.lines.extend(lines);
-        index = next_index;
+    }
+    // Full layout: stored virtual total equals the slice length,
+    // `line_offset` stays 0 (windowed-layout §2.3).
+    model.virtual_line_count = model.lines.len();
+    model
+}
+
+/// Lays out only the units in `units` (indexes into
+/// `index`'s base decomposition) and returns them as a windowed
+/// [`RenderModel`]: `lines` holds just those units' lines,
+/// `line_offset` is the absolute line of `lines[0]`, image slots
+/// carry absolute `line_start`s, and the stored
+/// `virtual_line_count` is a snapshot of `index.total_lines()` at
+/// call time (the caller refines the index per materialized unit
+/// and re-reads the total from it; see
+/// [`HeightIndex::refine`]).
+///
+/// This runs the same per-unit code path as
+/// [`layout_with_syntax`] — [`layout_unit`] plus
+/// `finish_unit_lines` with the caller's full selection/search
+/// options — so a window over `[0, all)` equals the full layout,
+/// and a middle window equals the corresponding slice of it
+/// (pinned by the slice-1 oracle tests in `height.rs`). Two
+/// whole-document facts are *not* re-derived from window-local
+/// state: separators come from the whole-document decomposition
+/// transformed for this cursor by `effective_units` (which equals
+/// the index's base separators for every unit except
+/// reveal-affected ones — a base-hidden unit the cursor unhides,
+/// or a revealed details tag, must take its full-model separator,
+/// so the effective whole-document separator is used rather than
+/// the base index separator for those units), and the offset
+/// comes from the index prefix sums.
+///
+/// Plain-text mode (slice 4, §3.9) windows by source row: units
+/// are `plain_row_units(source)` rows (no separators, gutter
+/// digits from the total row count), materialized through
+/// `plain_text_lines_range` plus the same `finish_unit_lines`
+/// finishing the full plain path applies.
+///
+/// Defensive fallbacks (never panics, never a silently wrong
+/// slice): an index that does not match this document/`opts`
+/// (stale revision/key, a markdown decomposition that does not
+/// partition this document's blocks, or a plain index whose row
+/// count differs from this source's) cannot be trusted for
+/// prefix sums — it falls back to the full [`layout_with_syntax`]
+/// result and ignores `units`. Ranges are clamped to the unit
+/// count.
+#[must_use]
+pub fn layout_window(
+    document: &Document,
+    source: &str,
+    cursor: Option<usize>,
+    opts: LayoutOptions,
+    highlighter: Option<&dyn SyntaxHighlighter>,
+    index: &HeightIndex,
+    units: std::ops::Range<usize>,
+) -> RenderModel {
+    if opts.plain_text {
+        // Slice 4 (§3.9): plain units are source rows. The index is
+        // trusted only when it matches this revision/options *and*
+        // was built over exactly this source's rows (row count is
+        // the shape check the block partition gives markdown);
+        // anything else falls back to the full plain layout.
+        if !index.key().plain_text || !index.matches(document.revision, &opts) {
+            return layout_with_syntax(document, source, cursor, opts, highlighter);
+        }
+        if index.unit_count() != plain_row_units(source).len() {
+            return layout_with_syntax(document, source, cursor, opts, highlighter);
+        }
+        let width = opts.width.max(1);
+        let count = index.unit_count();
+        let start = units.start.min(count);
+        let end = units.end.min(count).max(start);
+        let line_offset = index
+            .start_line_of_unit(start)
+            .unwrap_or_else(|| index.total_lines());
+        let mut model = RenderModel::new(document.revision, width);
+        model.line_offset = line_offset;
+        model.virtual_line_count = index.total_lines();
+        let mut lines = plain_text_lines_range(source, &opts, highlighter, start..end);
+        finish_unit_lines(&mut lines, &opts);
+        model.lines = lines;
+        return model;
+    }
+    let shape_ok = match index.base_units().last() {
+        Some(last) => last.block_end == document.blocks.len(),
+        None => document.blocks.is_empty(),
+    };
+    if !shape_ok || !index.matches(document.revision, &opts) {
+        return layout_with_syntax(document, source, cursor, opts, highlighter);
+    }
+    // Same defensive alignment as the full driver (see
+    // `sanitized_document`) so windowed materialization cannot
+    // emit a mid-char grapheme source the full layout would snap.
+    // In the windowed flow the index was just built over this
+    // exact document allocation, so its memoized verdict
+    // (`HeightIndex::alignment_verdict`) applies and the
+    // whole-document scan runs once per keystroke (in `build`)
+    // rather than once per window — the hull window plus each
+    // per-unit refine window previously rescanned every grapheme
+    // range to materialize a handful of units. Documents the
+    // memo does not identify (hand-built, cloned, spliced, or an
+    // index built from another allocation) fall back to the scan
+    // here, unchanged.
+    let sanitized;
+    let document = match index.alignment_verdict(document, source) {
+        AlignmentVerdict::Aligned => document,
+        AlignmentVerdict::Sanitized(clean) => clean,
+        AlignmentVerdict::Unchecked => match sanitized_document(document, source) {
+            Some(clean) => {
+                sanitized = clean;
+                &sanitized
+            }
+            None => document,
+        },
+    };
+    let cursor = cursor.map(ByteOffset);
+    let width = opts.width.max(1);
+    let mut opts = opts;
+    opts.width = width
+        .saturating_sub(opts.left_padding.saturating_add(opts.right_padding))
+        .max(1);
+    let table_widths = table_column_widths(document, opts.tab_width);
+    let effective = effective_units(
+        index.base_units(),
+        document,
+        cursor,
+        opts.reveal_active_block,
+    );
+    let count = effective.len();
+    let start = units.start.min(count);
+    let end = units.end.min(count);
+    let end = end.max(start);
+
+    // Absolute line of the first emitted line in the window: the
+    // index prefix of the first emitting unit (its separator line
+    // when it has one). A window with no emitting unit has no
+    // lines; its offset is the prefix of its clamped start.
+    let first_emitting = (start..end).find(|&unit| effective[unit].emits);
+    let line_offset = match first_emitting {
+        Some(unit) => index.start_line_of_unit(unit).unwrap_or(0),
+        None => index
+            .start_line_of_unit(start)
+            .unwrap_or_else(|| index.total_lines()),
+    };
+
+    let context = UnitLayoutContext {
+        document,
+        source,
+        cursor,
+        opts: &opts,
+        highlighter,
+        table_widths: &table_widths,
+    };
+    let mut model = RenderModel::new(document.revision, width);
+    model.line_offset = line_offset;
+    model.virtual_line_count = index.total_lines();
+    for unit in &effective[start..end] {
+        if !unit.emits {
+            continue;
+        }
+        let output = layout_unit(unit, &context);
+        let mut lines = output.lines;
+        if unit.separator {
+            model.lines.push(Line::new());
+        }
+        finish_unit_lines(&mut lines, &opts);
+        if let Some(slot) = output.pending_slot {
+            model.images.push(ImageSlot {
+                source: slot.source,
+                destination: slot.destination,
+                alt: slot.alt,
+                // Absolute line: the offset plus the placeholder
+                // lines' slice position (the separator above has
+                // already been pushed, matching the full driver).
+                line_start: line_offset.saturating_add(model.lines.len()),
+                col_offset: slot.col_offset,
+                cols: slot.cols,
+                rows: slot.rows,
+                pixels: slot.pixels,
+            });
+        }
+        model.lines.extend(lines);
     }
     model
+}
+
+/// Everything [`layout_unit`] needs besides the unit itself: the
+/// document and its source text, the cursor, the (width-normalized)
+/// options, the optional syntax highlighter, and the whole-document
+/// per-block table column widths.
+struct UnitLayoutContext<'a> {
+    document: &'a Document,
+    source: &'a str,
+    cursor: Option<ByteOffset>,
+    opts: &'a LayoutOptions,
+    highlighter: Option<&'a dyn SyntaxHighlighter>,
+    table_widths: &'a [Option<usize>],
+}
+
+/// Materialized output of one emitting unit: its lines (before the
+/// separator, padding/search/selection finishing, and slot stamping
+/// the driver applies) plus its block-image slot, if any.
+struct LaidOutUnit {
+    lines: Vec<Line>,
+    pending_slot: Option<PendingImageSlot>,
+}
+
+/// Materializes one layout unit: the shared per-unit code path the
+/// full layout driver runs for every emitting unit (windowed-layout
+/// design §2.3: later slices call this for a window of units).
+///
+/// Precondition: `unit` comes from [`layout_units`] called with the
+/// same cursor/reveal inputs as `context`, and `unit.emits` is true
+/// (non-emitting units — hidden blocks, structural details tags —
+/// are skipped by the driver and produce no lines and no slot).
+///
+/// The block-image slot is computed before the kind branch, exactly
+/// as the former inline loop computed it for the unit's first block:
+/// only a plain [`UnitKind::Block`] turns it into placeholder lines,
+/// but a slot detected on any other kind is still returned for the
+/// driver to stamp (genuine table cells and details tags never
+/// detect one — `pending_image_slot` declines their kinds).
+fn layout_unit(unit: &LayoutUnit, context: &UnitLayoutContext<'_>) -> LaidOutUnit {
+    debug_assert!(unit.emits, "non-emitting units are skipped by the driver");
+    let document = context.document;
+    let opts = context.opts;
+    let start = unit.block_start;
+    let block = &document.blocks[start];
+    let pending_slot = if unit.hidden {
+        None
+    } else {
+        let revealed = opts.reveal_active_block
+            && context
+                .cursor
+                .is_some_and(|position| block.source.contains(position));
+        pending_image_slot(block, opts, revealed)
+    };
+    let lines = match unit.kind {
+        UnitKind::TableGrid => {
+            let segment: Vec<&Block> = document.blocks[unit.block_start..unit.block_end]
+                .iter()
+                .collect();
+            match table_grid_lines(&segment, context.source, context.cursor, opts) {
+                Some(lines) => lines,
+                None => fallback_cell_lines(
+                    document,
+                    start,
+                    unit.block_end,
+                    context.source,
+                    context.cursor,
+                    opts,
+                    context.highlighter,
+                    context.table_widths,
+                ),
+            }
+        }
+        UnitKind::TableFallback => fallback_cell_lines(
+            document,
+            start,
+            unit.block_end,
+            context.source,
+            context.cursor,
+            opts,
+            context.highlighter,
+            context.table_widths,
+        ),
+        UnitKind::DetailsSynthetic => {
+            vec![synthetic_details_line(block, &opts.collapsed_details)]
+        }
+        UnitKind::DetailsSummary => match summary_lines(block, opts) {
+            Some(lines) => lines,
+            // Stripping failed to parse: fall back to the block's
+            // current (verbatim-source) path.
+            None => block_lines(
+                block,
+                context.source,
+                context.cursor,
+                opts,
+                context.highlighter,
+                context.table_widths[start],
+            ),
+        },
+        UnitKind::DetailsStructural => Vec::new(),
+        UnitKind::Block => {
+            if let Some(slot) = &pending_slot {
+                vec![Line::new(); usize::from(slot.rows)]
+            } else {
+                block_lines(
+                    block,
+                    context.source,
+                    context.cursor,
+                    opts,
+                    context.highlighter,
+                    context.table_widths[start],
+                )
+            }
+        }
+    };
+    LaidOutUnit {
+        lines,
+        pending_slot,
+    }
 }
 
 /// Shared post-processing for one emitted layout unit: the left
@@ -494,26 +809,6 @@ fn finish_unit_lines(lines: &mut [Line], opts: &LayoutOptions) {
             apply_selection(line, selection);
         }
     }
-}
-
-/// One plain-mode source row: the absolute byte offset of its first
-/// grapheme and its display text. A trailing `\r` of a CRLF pair is
-/// dropped from the text (as in every other source-lines path); the
-/// offset still counts the raw bytes.
-fn plain_source_rows(source: &str) -> Vec<(usize, &str)> {
-    let mut rows: Vec<(usize, &str)> = Vec::new();
-    let mut offset = 0usize;
-    for line in source.split('\n') {
-        rows.push((offset, line.strip_suffix('\r').unwrap_or(line)));
-        offset = offset.saturating_add(line.len()).saturating_add(1);
-    }
-    // A trailing newline terminates the last line instead of opening
-    // an extra blank row (editors show the final newline without an
-    // additional empty line); an all-empty source still yields one row.
-    if source.ends_with('\n') && rows.len() > 1 {
-        rows.pop();
-    }
-    rows
 }
 
 /// Byte-offset syntax-style lookup over one highlight pass.
@@ -586,8 +881,33 @@ fn plain_text_lines(
     opts: &LayoutOptions,
     highlighter: Option<&dyn SyntaxHighlighter>,
 ) -> Vec<Line> {
-    let rows = plain_source_rows(source);
-    let digits = rows.len().to_string().len().max(1);
+    plain_text_lines_range(source, opts, highlighter, 0..usize::MAX)
+}
+
+/// Plain layout restricted to source rows `rows` (slice 4): the
+/// same code path as [`plain_text_lines`] with the emission loop
+/// bounded to the clamped row range — gutter digits and row
+/// numbers stay absolute (derived from the whole source), and the
+/// range only limits which rows emit lines. The whole source is
+/// still highlighted once, because a row's styles depend on the
+/// highlight state accumulated from the start of the source
+/// (highlighting a mid-file slice in a stateful grammar would
+/// style it wrong); [`StyleLookup`] skips spans before the first
+/// emitted grapheme by advancing its span cursor, so off-window
+/// rows cost span scans, not line construction.
+fn plain_text_lines_range(
+    source: &str,
+    opts: &LayoutOptions,
+    highlighter: Option<&dyn SyntaxHighlighter>,
+    rows: std::ops::Range<usize>,
+) -> Vec<Line> {
+    let all_rows = plain_row_units(source);
+    let row_start = rows.start.min(all_rows.len());
+    let row_end = rows.end.min(all_rows.len()).max(row_start);
+    let rows = &all_rows[row_start..row_end];
+    // Gutter digits derive from the *total* row count, never the
+    // emitted range (slice-4 windowed rows keep absolute numbers).
+    let digits = all_rows.len().to_string().len().max(1);
     let gutter_width = digits + 1;
     let content_width = opts
         .width
@@ -612,15 +932,15 @@ fn plain_text_lines(
     let mut lookup = StyleLookup::new(&highlighted);
     let tab_width = opts.tab_width.max(1);
     let mut lines: Vec<Line> = Vec::new();
-    for (index, (start, text)) in rows.iter().enumerate() {
-        let number = index + 1;
+    for row in rows {
+        let number = row.index + 1;
         let first_gutter = Span::new(format!("{number:>digits$} "), "line_number", Vec::new());
         let continuation_gutter = Span::new(" ".repeat(gutter_width), "line_number", Vec::new());
         let mut first_visual = true;
         let mut chunk: Vec<StyledGrapheme> = Vec::new();
         let mut chunk_width = 0usize;
-        let mut offset = *start;
-        for grapheme in text.graphemes(true) {
+        let mut offset = row.start;
+        for grapheme in row.text.graphemes(true) {
             let grapheme_start = offset;
             let grapheme_end = offset.saturating_add(grapheme.len());
             offset = grapheme_end;
@@ -655,6 +975,9 @@ fn plain_text_lines(
                     styles: vec![style.to_owned()],
                     source: source_range,
                     destination: None,
+                    fg: None,
+                    bg: None,
+                    bold: false,
                 });
                 chunk_width += piece_width;
             }
@@ -811,6 +1134,9 @@ fn pending_image_slot(
     {
         return None;
     }
+    // A sole `<picture>` slots by its scheme-resolved candidate.
+    let resolved = crate::badge::resolve_pictures(block, opts.color_scheme);
+    let block = resolved.as_ref();
     let span = block.inlines.first()?;
     if block.inlines.len() != 1 || span.kind != InlineKind::Image || block.text != span.text {
         return None;
@@ -869,11 +1195,19 @@ fn pending_image_slot(
             (cells_to_u16(cols), 3, None)
         }
     };
+    // Block alignment (HTML `align` on the sole-image block):
+    // centre/right the slot within the width left after the quote
+    // offset. `cols` never exceeds `available` by construction.
+    let align_pad = match block.align {
+        tide_document::BlockAlign::Center => available.saturating_sub(usize::from(cols)) / 2,
+        tide_document::BlockAlign::Right => available.saturating_sub(usize::from(cols)),
+        tide_document::BlockAlign::Left => 0,
+    };
     Some(PendingImageSlot {
         source: span.source,
         destination,
         alt: span.text.clone(),
-        col_offset: cells_to_u16(col_offset),
+        col_offset: cells_to_u16(col_offset + align_pad),
         cols,
         rows,
         pixels,
@@ -883,9 +1217,16 @@ fn pending_image_slot(
 /// Nearest-neighbour resample of `source` to exactly
 /// `width` x `height` pixels: destination pixel `(x, y)` copies
 /// source pixel `(x * source_w / width, y * source_h / height)`
-/// (floor mapping). A same-size source is cloned untouched;
-/// out-of-range samples (zero-sized source, short buffer) read
-/// as opaque black through [`DecodedPixels::pixel`].
+/// (floor mapping). A same-size source is cloned untouched, and
+/// every in-bounds sample copies its full RGBA quad verbatim —
+/// transparent pixels keep their stored RGB and alpha (alpha is
+/// never premultiplied, unpremultiplied, or forced opaque).
+/// Out-of-range samples (coordinates outside the source, a
+/// zero-sized source, or a short `rgba` buffer) are fully
+/// transparent `[0, 0, 0, 0]`, not opaque black:
+/// [`DecodedPixels::pixel`] returns opaque black for those
+/// cases, so the bounds and buffer length are checked here
+/// and the stored bytes are copied directly instead.
 pub(crate) fn downscale_nearest(source: &DecodedPixels, width: u32, height: u32) -> DecodedPixels {
     if source.width == width && source.height == height {
         return source.clone();
@@ -917,7 +1258,19 @@ pub(crate) fn downscale_nearest(source: &DecodedPixels, width: u32, height: u32)
                     .unwrap_or(u32::MAX)
                     .min(source.width - 1)
             };
-            rgba.extend_from_slice(&source.pixel(source_x, source_y));
+            let sampled: [u8; 4] = if source_x >= source.width || source_y >= source.height {
+                [0, 0, 0, 0]
+            } else {
+                let index = (source_y as usize)
+                    .checked_mul(source.width as usize)
+                    .and_then(|row| row.checked_add(source_x as usize))
+                    .and_then(|pixel| pixel.checked_mul(4));
+                match index.and_then(|at| source.rgba.get(at..at + 4)) {
+                    Some(bytes) => [bytes[0], bytes[1], bytes[2], bytes[3]],
+                    None => [0, 0, 0, 0],
+                }
+            };
+            rgba.extend_from_slice(&sampled);
         }
     }
     DecodedPixels {
@@ -1540,7 +1893,10 @@ mod tests {
         let texts: Vec<String> = model.lines.iter().map(|l| l.text()).collect();
         assert_eq!(texts, vec!["Hello **brave**", "second line"], "{texts:?}");
         let second_start = source.find("second").expect("second offset");
-        let first_source = model.lines[1].spans[0].grapheme_sources[0];
+        let first_source = model.lines[1].spans[0]
+            .grapheme_sources
+            .first()
+            .expect("second line first source");
         assert_eq!(
             first_source,
             SourceRange {
@@ -1564,6 +1920,136 @@ mod tests {
             "{texts:?}"
         );
         assert!(texts.iter().all(|t| !t.contains('\r')), "{texts:?}");
+    }
+
+    #[test]
+    fn layout_snaps_mid_char_grapheme_sources() {
+        // A provider that computes grapheme sources in a
+        // CRLF-normalized copy of the text (one stripped `\r` per
+        // CRLF) emits ranges landing mid-character: `é` really
+        // sits at 7..9 in `source`, the provider said 6..8 (end
+        // inside `é`). Layout must never emit such a grapheme
+        // source — ranges are snapped to char boundaries at
+        // materialization (Phase D fuzz regression:
+        // `fuzz_mixed_html_crlf_unicode`).
+        let source = "<div>\r\n\u{e9}\u{4e16}\r\n</div>\r\n";
+        let mut block = Block::new(
+            BlockKind::Paragraph,
+            SourceRange {
+                start: ByteOffset(0),
+                end: ByteOffset(18),
+            },
+        );
+        block.text = "\u{e9}\u{4e16}".to_owned();
+        block.grapheme_sources = vec![
+            SourceRange {
+                start: ByteOffset(6),
+                end: ByteOffset(8),
+            },
+            SourceRange {
+                start: ByteOffset(8),
+                end: ByteOffset(11),
+            },
+        ];
+        let document = Document {
+            revision: Revision::INITIAL,
+            blocks: vec![block],
+        };
+        let model = layout(&document, source, None, LayoutOptions::new(40));
+        let mut seen = Vec::new();
+        for line in &model.lines {
+            for span in &line.spans {
+                for range in span.grapheme_sources.iter() {
+                    assert!(
+                        source.is_char_boundary(range.start.get())
+                            && source.is_char_boundary(range.end.get()),
+                        "layout grapheme source {range:?} not on char boundaries"
+                    );
+                    seen.push(range);
+                }
+            }
+        }
+        assert_eq!(
+            seen,
+            vec![
+                SourceRange {
+                    start: ByteOffset(6),
+                    end: ByteOffset(9),
+                },
+                SourceRange {
+                    start: ByteOffset(7),
+                    end: ByteOffset(12),
+                },
+            ],
+            "misaligned provider ranges snap floor-start/ceil-end"
+        );
+    }
+
+    #[test]
+    fn sanitized_document_none_for_aligned_some_for_misaligned() {
+        // Aligned (the parser-emitted common case): no clone, so
+        // callers keep laying out the caller's document as-is.
+        let source = "Hello **brave** \u{e9}\u{4e16} world";
+        let document = parse_doc(source, Revision::INITIAL);
+        assert!(
+            sanitized_document(&document, source).is_none(),
+            "aligned document must not be cloned/snapped"
+        );
+
+        // Misaligned hand-built document (same shape as the bug-2
+        // regression above): the guard still produces the snapped
+        // clone with floor-start/ceil-end ranges.
+        let source = "<div>\r\n\u{e9}\u{4e16}\r\n</div>\r\n";
+        let mut block = Block::new(
+            BlockKind::Paragraph,
+            SourceRange {
+                start: ByteOffset(0),
+                end: ByteOffset(18),
+            },
+        );
+        block.text = "\u{e9}\u{4e16}".to_owned();
+        block.grapheme_sources = vec![
+            SourceRange {
+                start: ByteOffset(6),
+                end: ByteOffset(8),
+            },
+            SourceRange {
+                start: ByteOffset(8),
+                end: ByteOffset(11),
+            },
+        ];
+        let document = Document {
+            revision: Revision::INITIAL,
+            blocks: vec![block],
+        };
+        let clean = sanitized_document(&document, source).expect("misaligned doc is snapped");
+        assert_eq!(
+            clean.blocks[0].grapheme_sources,
+            vec![
+                SourceRange {
+                    start: ByteOffset(6),
+                    end: ByteOffset(9),
+                },
+                SourceRange {
+                    start: ByteOffset(7),
+                    end: ByteOffset(12),
+                },
+            ],
+            "snap is floor-start/ceil-end, as in layout_snaps_mid_char_grapheme_sources"
+        );
+        // And the public entry still snaps through the full driver.
+        let model = layout(&document, source, None, LayoutOptions::new(40));
+        for line in &model.lines {
+            for span in &line.spans {
+                for range in span.grapheme_sources.iter() {
+                    assert!(
+                        source.is_char_boundary(range.start.get())
+                            && source.is_char_boundary(range.end.get()),
+                        "layout grapheme source {range:?} not on char boundaries"
+                    );
+                }
+            }
+        }
     }
 
     fn parse_doc(source: &str, revision: Revision) -> tide_document::Document {
@@ -2112,10 +2598,17 @@ mod tests {
         // One source per rendered grapheme: the glyph points at the
         // `[` byte, the space keeps its own (point) source.
         assert_eq!(checked[0].grapheme_sources.len(), 2);
-        let bracket_range = checked[0].grapheme_sources[0];
+        let bracket_range = checked[0].grapheme_sources.first().expect("bracket source");
         assert_eq!(&source[bracket_range.to_std_range()], "[");
         let space_at = source.find("] ").expect("marker end") + 1;
-        assert_eq!(checked[0].grapheme_sources[1].start, ByteOffset(space_at));
+        assert_eq!(
+            checked[0]
+                .grapheme_sources
+                .get(1)
+                .expect("space source")
+                .start,
+            ByteOffset(space_at)
+        );
 
         let unchecked = spans_with_style(&model, "task_unchecked");
         assert_eq!(unchecked.len(), 1, "model: {model:?}");
@@ -2175,7 +2668,7 @@ mod tests {
             assert!(
                 span.grapheme_sources
                     .iter()
-                    .all(|range| *range == SourceRange::point(first_start)),
+                    .all(|range| range == SourceRange::point(first_start)),
                 "border span {span:?}"
             );
         }
@@ -2401,19 +2894,19 @@ mod tests {
                 vec!["code_bg".to_owned(), "code".to_owned()],
                 "tab_width {tab_width}: {line:?}"
             );
-            for source_range in &code_span.grapheme_sources[..tab_width] {
+            for source_range in code_span.grapheme_sources.iter().take(tab_width) {
                 assert_eq!(
-                    *source_range, tab_range,
+                    source_range, tab_range,
                     "expanded spaces keep the tab source"
                 );
             }
             let let_at = source.find("let").expect("let offset");
             assert_eq!(
-                code_span.grapheme_sources[tab_width],
-                SourceRange {
+                code_span.grapheme_sources.get(tab_width),
+                Some(SourceRange {
                     start: ByteOffset(let_at),
                     end: ByteOffset(let_at + 1)
-                }
+                })
             );
         }
 
@@ -2428,9 +2921,11 @@ mod tests {
             .find(|l| l.text() == "        let x;")
             .expect("revealed tab line");
         assert!(
-            line.spans[0].grapheme_sources[..8]
+            line.spans[0]
+                .grapheme_sources
                 .iter()
-                .all(|r| *r == tab_range),
+                .take(8)
+                .all(|r| r == tab_range),
             "revealed expansion duplicates the tab source: {line:?}"
         );
     }
@@ -2480,7 +2975,6 @@ mod tests {
                 .spans
                 .iter()
                 .flat_map(|s| s.grapheme_sources.iter())
-                .copied()
                 .collect::<Vec<_>>(),
             byte_ranges(two_start, "two **b**"),
             "revealed sources must not drift at the block boundary"
@@ -2535,7 +3029,7 @@ mod tests {
         assert_eq!(selected_text, "fn main");
         let selected_sources: Vec<SourceRange> = spans_with_style(&model, "selection")
             .iter()
-            .flat_map(|s| s.grapheme_sources.iter().copied())
+            .flat_map(|s| s.grapheme_sources.iter())
             .collect();
         assert_eq!(selected_sources, byte_ranges(start, "fn main"));
     }
@@ -2728,11 +3222,11 @@ mod tests {
             .find(|l| l.text() == "let x = 1;")
             .expect("code line");
         assert_eq!(
-            code_line.spans[0].grapheme_sources[0],
-            SourceRange {
+            code_line.spans[0].grapheme_sources.first(),
+            Some(SourceRange {
                 start: ByteOffset(let_start),
                 end: ByteOffset(let_start + 1)
-            },
+            }),
             "code offsets must not drift by the CR byte in revealed mode"
         );
         assert_eq!(
@@ -2744,11 +3238,11 @@ mod tests {
         let fence_line = model.lines.last().expect("closing fence line");
         assert_eq!(fence_line.text(), "```");
         assert_eq!(
-            fence_line.spans[0].grapheme_sources[0],
-            SourceRange {
+            fence_line.spans[0].grapheme_sources.first(),
+            Some(SourceRange {
                 start: ByteOffset(closing),
                 end: ByteOffset(closing + 1)
-            }
+            })
         );
     }
 
@@ -2945,7 +3439,7 @@ mod tests {
             body.spans[2]
                 .grapheme_sources
                 .iter()
-                .all(|range| *range == SourceRange::point(ByteOffset(line_end))),
+                .all(|range| range == SourceRange::point(ByteOffset(line_end))),
             "padding points at the source line end: {body:?}"
         );
 
@@ -3041,7 +3535,7 @@ mod tests {
         let sources: Vec<SourceRange> = revealed.lines[0]
             .spans
             .iter()
-            .flat_map(|s| s.grapheme_sources.iter().copied())
+            .flat_map(|s| s.grapheme_sources.iter())
             .collect();
         assert_eq!(sources, byte_ranges(0, source));
 
@@ -3054,7 +3548,7 @@ mod tests {
         let sources: Vec<SourceRange> = rendered.lines[0]
             .spans
             .iter()
-            .flat_map(|s| s.grapheme_sources.iter().copied())
+            .flat_map(|s| s.grapheme_sources.iter())
             .collect();
         for icon in ["\u{F07B}", "\u{E73E}"] {
             let start = source.find(icon).expect("icon offset");
@@ -3422,6 +3916,172 @@ mod tests {
         assert_eq!(down.pixel(1, 1), [10, 10, 10, 255]);
         // Already at target size: cloned untouched.
         assert_eq!(downscale_nearest(&source, 4, 4), source);
+    }
+
+    #[test]
+    fn downscale_nearest_preserves_transparent_pixels_verbatim() {
+        // 4x4 source whose 2x-downscale samples (0,0), (2,0),
+        // (0,2), (2,2) are a transparent quad with nonzero RGB,
+        // an opaque quad, a semi-transparent quad, and a second
+        // transparent quad. All other pixels are opaque filler
+        // that must not leak into the result.
+        let transparent_a = [200, 100, 50, 0];
+        let opaque = [10, 20, 30, 255];
+        let semi = [1, 2, 3, 128];
+        let transparent_b = [9, 8, 7, 0];
+        let filler = [0, 0, 0, 255];
+        let sampled = [
+            (0_usize, 0_usize, transparent_a),
+            (2, 0, opaque),
+            (0, 2, semi),
+            (2, 2, transparent_b),
+        ];
+        let mut rgba = Vec::new();
+        for y in 0..4_usize {
+            for x in 0..4_usize {
+                let quad = sampled
+                    .iter()
+                    .find(|(sx, sy, _)| *sx == x && *sy == y)
+                    .map_or(filler, |(_, _, quad)| *quad);
+                rgba.extend_from_slice(&quad);
+            }
+        }
+        let source = DecodedPixels {
+            width: 4,
+            height: 4,
+            rgba,
+        };
+        // Same size: cloned untouched, alpha included.
+        assert_eq!(downscale_nearest(&source, 4, 4), source);
+        // 2x downscale: each destination pixel carries its
+        // sample's full quad verbatim (alpha never dropped or
+        // forced opaque, transparent RGB never painted black).
+        let down = downscale_nearest(&source, 2, 2);
+        let mut expected = Vec::new();
+        for quad in [transparent_a, opaque, semi, transparent_b] {
+            expected.extend_from_slice(&quad);
+        }
+        assert_eq!(down.rgba, expected);
+    }
+
+    #[test]
+    fn downscale_nearest_out_of_range_samples_are_transparent_not_black() {
+        // Target larger than source: nearest-neighbour repeats
+        // the mapped source quads (existing semantics), carrying
+        // alpha verbatim rather than inventing opaque pixels.
+        let source = DecodedPixels {
+            width: 2,
+            height: 2,
+            rgba: vec![
+                255, 0, 0, 0, // (0,0) transparent, nonzero RGB
+                0, 255, 0, 255, // (1,0) opaque
+                0, 0, 255, 64, // (0,1) semi-transparent
+                9, 9, 9, 0, // (1,1) transparent
+            ],
+        };
+        let up = downscale_nearest(&source, 4, 4);
+        // Floor mapping x*2/4 -> 0,0,1,1 repeats each quad 2x2.
+        let mut expected = Vec::new();
+        for row in [
+            [
+                source.rgba[0..4].to_vec(),
+                source.rgba[0..4].to_vec(),
+                source.rgba[4..8].to_vec(),
+                source.rgba[4..8].to_vec(),
+            ],
+            [
+                source.rgba[0..4].to_vec(),
+                source.rgba[0..4].to_vec(),
+                source.rgba[4..8].to_vec(),
+                source.rgba[4..8].to_vec(),
+            ],
+            [
+                source.rgba[8..12].to_vec(),
+                source.rgba[8..12].to_vec(),
+                source.rgba[12..16].to_vec(),
+                source.rgba[12..16].to_vec(),
+            ],
+            [
+                source.rgba[8..12].to_vec(),
+                source.rgba[8..12].to_vec(),
+                source.rgba[12..16].to_vec(),
+                source.rgba[12..16].to_vec(),
+            ],
+        ] {
+            for quad in row {
+                expected.extend_from_slice(&quad);
+            }
+        }
+        assert_eq!(up.rgba, expected);
+
+        // Zero-sized source: every sample is out of range, so the
+        // whole target is transparent (previously opaque black
+        // via `pixel()` at (0, 0)).
+        let empty = DecodedPixels {
+            width: 0,
+            height: 0,
+            rgba: Vec::new(),
+        };
+        let padded = downscale_nearest(&empty, 2, 2);
+        assert_eq!(padded.rgba, vec![0_u8; 16]);
+
+        // Short buffer: coordinates in range but bytes missing.
+        // Only (0, 0) has stored bytes; the rest upscaled samples
+        // read transparent, never opaque black.
+        let short = DecodedPixels {
+            width: 2,
+            height: 2,
+            rgba: vec![10, 20, 30, 40],
+        };
+        let grown = downscale_nearest(&short, 4, 4);
+        let mut expected = vec![0_u8; 4 * 4 * 4];
+        for index in [0_usize, 1, 4, 5] {
+            expected[index * 4..index * 4 + 4].copy_from_slice(&[10, 20, 30, 40]);
+        }
+        assert_eq!(grown.rgba, expected);
+    }
+
+    #[test]
+    fn block_image_slot_preserves_transparency_and_repeats_odd_row() {
+        // 2x1 fully transparent image: cols = min(40, 2) = 2,
+        // rows = ceil(1*2/(2*2)) = 1, so the slot targets 2x2
+        // pixels (rows * 2) — one more pixel row than the source
+        // has. The extra row repeats source row 0 by nearest
+        // sampling and must stay transparent, not opaque black.
+        let transparent = [200, 100, 50, 0];
+        let mut rgba = Vec::new();
+        rgba.extend_from_slice(&transparent);
+        rgba.extend_from_slice(&transparent);
+        let source = "![alt](img.png)\n";
+        let doc = parse_doc(source, Revision::INITIAL);
+        let model = layout(
+            &doc,
+            source,
+            None,
+            image_opts(
+                40,
+                single_image_map(
+                    "img.png",
+                    DecodedPixels {
+                        width: 2,
+                        height: 1,
+                        rgba,
+                    },
+                ),
+                LayoutImageMode::Auto,
+            ),
+        );
+        assert_eq!(model.images.len(), 1, "model: {model:?}");
+        let pixels = model.images[0]
+            .pixels
+            .as_ref()
+            .expect("pixel slot carries pixels");
+        assert_eq!((pixels.width, pixels.height), (2, 2));
+        let mut expected = Vec::new();
+        for _ in 0..4 {
+            expected.extend_from_slice(&transparent);
+        }
+        assert_eq!(pixels.rgba, expected);
     }
 
     #[test]
@@ -3876,7 +4536,7 @@ mod tests {
             .lines
             .iter()
             .flat_map(|line| line.spans.iter().skip(1))
-            .flat_map(|span| span.grapheme_sources.iter().copied())
+            .flat_map(|span| span.grapheme_sources.iter())
             .collect();
         assert_eq!(sources, byte_ranges(0, "abcdefghij"));
 
@@ -4085,6 +4745,50 @@ mod tests {
         assert_eq!(opts.plain_language, None);
     }
 
+    // -- Phase A2 block alignment -----------------------------------
+
+    #[test]
+    fn centered_and_right_aligned_lines_pad_exactly() {
+        // Even slack (18): centre splits 9/9.
+        let model = lay("<p align=\"center\">Hi</p>\n", None, 20);
+        assert_eq!(model_texts(&model), vec![format!("{}Hi", " ".repeat(9))]);
+        // Odd slack (17): smaller half on the left (8), matching the
+        // table-cell centre convention.
+        let model = lay("<p align=\"center\">Hey</p>\n", None, 20);
+        assert_eq!(model_texts(&model), vec![format!("{}Hey", " ".repeat(8))]);
+        // Right: whole slack on the left.
+        let model = lay("<p align=\"right\">Hi</p>\n", None, 20);
+        assert_eq!(model_texts(&model), vec![format!("{}Hi", " ".repeat(18))]);
+        // Heading alignment applies too.
+        let model = lay("<h2 align=\"center\">Head</h2>\n", None, 20);
+        assert_eq!(model_texts(&model), vec![format!("{}Head", " ".repeat(8))]);
+        // Left (the Markdown default) never pads.
+        let model = lay("plain\n", None, 20);
+        assert_eq!(model_texts(&model), vec!["plain".to_owned()]);
+        // The pad span is sourceless (2c left-pad precedent), so
+        // source mapping of the real graphemes is untouched.
+        let model = lay("<p align=\"center\">Hi</p>\n", None, 20);
+        let pad = &model.lines[0].spans[0];
+        assert_eq!(pad.text, " ".repeat(9));
+        assert!(
+            pad.grapheme_sources.is_empty(),
+            "sourceless pad span: {pad:?}"
+        );
+    }
+
+    #[test]
+    fn centered_sole_html_img_slots_centered() {
+        let source = "<p align=\"center\"><img src=\"logo.png\" alt=\"Logo\"></p>\n";
+        let model = lay(source, None, 40);
+        assert_eq!(model.images.len(), 1, "{model:?}");
+        let slot = &model.images[0];
+        assert_eq!(slot.destination, "logo.png");
+        // Card cols = clamp(8 + 4 + 6, 12, 40) = 18; centred offset
+        // = (40 - 18) / 2 = 11.
+        assert_eq!(slot.cols, 18, "{slot:?}");
+        assert_eq!(slot.col_offset, 11, "{slot:?}");
+    }
+
     #[test]
     fn tight_list_items_have_no_separator() {
         let model = lay("- a\n- b\n- c\n", None, 20);
@@ -4206,5 +4910,439 @@ mod tests {
             layout_blocks(vec![item(0, "a", 1), item(2, "b", 2)]),
             vec!["│ • a".to_owned(), String::new(), "│ │ • b".to_owned(),]
         );
+    }
+
+    // ---- Slice 0 characterization (docs/architecture/windowed-layout.md
+    // §2.1/§6): golden pins for the unit boundaries the layout loop
+    // walks implicitly — tight/loose list grouping, details hidden and
+    // non-emitting units, table grids/fallback runs, sole-image slots,
+    // and plain-text rows. These assert semantic projections (line
+    // texts, span texts/styles/destinations, per-grapheme sources,
+    // image slots), not debug formatting, and must hold identically
+    // before and after the layout-units refactor.
+
+    type SemanticSpan = (String, Vec<String>, Option<String>, Vec<SourceRange>);
+
+    fn semantic_spans(line: &Line) -> Vec<SemanticSpan> {
+        line.spans
+            .iter()
+            .map(|span| {
+                (
+                    span.text.clone(),
+                    span.styles.clone(),
+                    span.destination.clone(),
+                    span.grapheme_sources.to_vec(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn characterization_loose_list_items_stay_tight_by_emitted_adjacency() {
+        // Loose vs tight is a source-level distinction the loop does
+        // not consult: consecutive emitted list items at the same
+        // quote level get no separator even when blank lines separate
+        // them in the source. The paragraph after the list does.
+        let model = lay("- a\n\n- b\n\npara\n", None, 20);
+        assert_eq!(
+            model_texts(&model),
+            vec![
+                "• a".to_owned(),
+                "• b".to_owned(),
+                String::new(),
+                "para".to_owned(),
+            ],
+            "{model:?}"
+        );
+        assert!(model.images.is_empty(), "{model:?}");
+    }
+
+    #[test]
+    fn characterization_quoted_list_groups_across_source_blank_line() {
+        let source = "> - a\n> - b\n\n> - c\n\npara\n";
+        let model = lay(source, None, 40);
+        assert_eq!(
+            model_texts(&model),
+            vec![
+                "│ • a".to_owned(),
+                "│ • b".to_owned(),
+                "│ • c".to_owned(),
+                String::new(),
+                "para".to_owned(),
+            ],
+            "{model:?}"
+        );
+        // Outermost span is the quote bar: point sources at the block
+        // start, then the list marker, then the exact body source.
+        let a_at = source.find("a").expect("item offset");
+        let spans = semantic_spans(&model.lines[0]);
+        assert_eq!(spans[0].1, vec!["quote_bar".to_owned()], "{spans:?}");
+        assert!(
+            spans[0].3.iter().all(|r| r.is_empty()),
+            "quote bar sources are points: {spans:?}"
+        );
+        assert_eq!(spans[1].1, vec!["list_marker".to_owned()], "{spans:?}");
+        assert_eq!(spans[2].0, "a");
+        assert_eq!(spans[2].3, byte_ranges(a_at, "a"), "{spans:?}");
+    }
+
+    #[test]
+    fn characterization_tight_list_interrupted_by_collapsed_details() {
+        // The summary is an emitting unit between the two list runs:
+        // it takes the usual separator before it and resets the
+        // tight-list state, so the run after the details starts
+        // fresh. The hidden body emits nothing and no separator.
+        let source = "- a\n- b\n\n<details>\n<summary>T</summary>\n\n\
+                      Hidden body.\n\n</details>\n\n- c\n- d\n";
+        let doc = parse_doc(source, Revision::INITIAL);
+        let summary_start = doc
+            .blocks
+            .iter()
+            .find(|block| block.details_part == Some(DetailsPart::Summary))
+            .expect("summary block")
+            .source
+            .start;
+        let mut opts = LayoutOptions::new(80);
+        opts.collapsed_details = [1].into_iter().collect();
+        let collapsed = layout(&doc, source, None, opts.clone());
+        assert_eq!(
+            model_texts(&collapsed),
+            vec![
+                "• a".to_owned(),
+                "• b".to_owned(),
+                String::new(),
+                "▸ T".to_owned(),
+                String::new(),
+                "• c".to_owned(),
+                "• d".to_owned(),
+            ],
+            "{collapsed:?}"
+        );
+        let title_at = source.find('T').expect("title offset");
+        assert_eq!(
+            semantic_spans(&collapsed.lines[3]),
+            vec![
+                (
+                    "▸ ".to_owned(),
+                    vec!["details_summary".to_owned()],
+                    None,
+                    vec![SourceRange::point(summary_start); 2],
+                ),
+                (
+                    "T".to_owned(),
+                    vec!["text".to_owned(), "details_summary".to_owned()],
+                    None,
+                    byte_ranges(title_at, "T"),
+                ),
+            ],
+            "{collapsed:?}"
+        );
+
+        let expanded = layout(&doc, source, None, LayoutOptions::new(80));
+        assert_eq!(
+            model_texts(&expanded),
+            vec![
+                "• a".to_owned(),
+                "• b".to_owned(),
+                String::new(),
+                "▾ T".to_owned(),
+                String::new(),
+                "Hidden body.".to_owned(),
+                String::new(),
+                "• c".to_owned(),
+                "• d".to_owned(),
+            ],
+            "{expanded:?}"
+        );
+    }
+
+    #[test]
+    fn characterization_details_synthetic_label_is_first_unit_at_offset_zero() {
+        // An Open with no Summary sibling emits its synthetic label;
+        // as the first emitted unit it carries no leading separator,
+        // in both collapsed and expanded states.
+        let source = "<details>\n</details>\n\nAfter.\n";
+        let doc = parse_doc(source, Revision::INITIAL);
+        let open_start = doc
+            .blocks
+            .iter()
+            .find(|block| block.details_part == Some(DetailsPart::Open))
+            .expect("open block")
+            .source
+            .start;
+        for (collapsed_ids, label) in [(&[][..], "▾ Details"), (&[1][..], "▸ Details")] {
+            let mut opts = LayoutOptions::new(80);
+            opts.collapsed_details = collapsed_ids.iter().copied().collect();
+            let model = layout(&doc, source, None, opts);
+            assert_eq!(
+                model_texts(&model),
+                vec![label.to_owned(), String::new(), "After.".to_owned()],
+                "{model:?}"
+            );
+            assert_eq!(
+                semantic_spans(&model.lines[0]),
+                vec![(
+                    label.to_owned(),
+                    vec!["details_summary".to_owned()],
+                    None,
+                    vec![SourceRange::point(open_start); label.graphemes(true).count()],
+                )],
+                "{model:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn characterization_adjacent_tables_are_two_grid_units() {
+        // Consecutive cell blocks with different `table_id`s are two
+        // grid units: exactly one blank separator between the grids,
+        // and each grid's border graphemes point at its own first
+        // cell's source start.
+        let source = "| A |\n|---|\n| 1 |\n\n| BB |\n|---|\n| 22 |\n";
+        let doc = parse_doc(source, Revision::INITIAL);
+        let model = layout(&doc, source, None, LayoutOptions::new(40));
+        assert_eq!(
+            model_texts(&model),
+            vec![
+                format!("┌{}┐", "─".repeat(3)),
+                "│ A │".to_owned(),
+                format!("├{}┤", "─".repeat(3)),
+                "│ 1 │".to_owned(),
+                format!("└{}┘", "─".repeat(3)),
+                String::new(),
+                format!("┌{}┐", "─".repeat(4)),
+                "│ BB │".to_owned(),
+                format!("├{}┤", "─".repeat(4)),
+                "│ 22 │".to_owned(),
+                format!("└{}┘", "─".repeat(4)),
+            ],
+            "{model:?}"
+        );
+        let first_start = doc.blocks[0].source.start;
+        let second_start = doc.blocks[2].source.start;
+        assert_ne!(first_start, second_start, "fixtures must differ: {doc:?}");
+        for (line_index, expected) in [(0usize, first_start), (6, second_start)] {
+            let line = &model.lines[line_index];
+            for span in &line.spans {
+                assert!(
+                    span.grapheme_sources
+                        .iter()
+                        .all(|r| r == SourceRange::point(expected)),
+                    "line {line_index} border sources point at {expected:?}: {line:?}"
+                );
+            }
+        }
+        assert!(model.images.is_empty(), "{model:?}");
+    }
+
+    #[test]
+    fn characterization_spanning_grid_wraps_between_paragraphs() {
+        // A shrink-to-fit grid is one unit: its wrapped multi-line
+        // row stays inside the grid, with the usual single blank
+        // separator on each side.
+        let source = "Intro\n\n| A | B |\n|---|---|\n| longcelltext | x |\n| y | z |\n\nOutro\n";
+        let model = lay(source, None, 14);
+        assert_eq!(
+            model_texts(&model),
+            vec![
+                "Intro".to_owned(),
+                String::new(),
+                format!("┌{}┬{}┐", "─".repeat(8), "─".repeat(3)),
+                format!("│ {:<6} │ {:<1} │", "A", "B"),
+                format!("├{}┼{}┤", "─".repeat(8), "─".repeat(3)),
+                format!("│ {:<6} │ {:<1} │", "longce", "x"),
+                format!("│ {:<6} │ {:<1} │", "lltext", ""),
+                format!("│ {:<6} │ {:<1} │", "y", "z"),
+                format!("└{}┴{}┘", "─".repeat(8), "─".repeat(3)),
+                String::new(),
+                "Outro".to_owned(),
+            ],
+            "{model:?}"
+        );
+        // The wrapped chunk keeps exact source bytes.
+        let cell_at = source.find("longcelltext").expect("cell offset");
+        let chunk = model.lines[6]
+            .spans
+            .iter()
+            .find(|span| span.text == "lltext")
+            .expect("wrapped chunk");
+        assert_eq!(chunk.grapheme_sources, byte_ranges(cell_at + 6, "lltext"));
+    }
+
+    #[test]
+    fn characterization_one_missing_cell_info_falls_back_the_whole_run() {
+        // Hand-built run: the first cell carries `TableCellInfo`, the
+        // second does not. One cell lacking info puts the *whole
+        // run* on the cell-per-line fallback (blank between cells),
+        // after which the following paragraph takes the usual
+        // separator.
+        use tide_document::{TableAlign, TableCellInfo};
+        let source = "A B after";
+        let make_cell = |start: usize, text: &str, info: Option<TableCellInfo>| {
+            let mut block = Block::new(
+                BlockKind::TableCell,
+                SourceRange {
+                    start: ByteOffset(start),
+                    end: ByteOffset(start + text.len()),
+                },
+            );
+            block.text = text.to_owned();
+            block.grapheme_sources = byte_ranges(start, text);
+            block.table_cell = info;
+            block
+        };
+        let info = TableCellInfo {
+            header: false,
+            align: TableAlign::None,
+            column: 0,
+            table_id: 0,
+            row: 0,
+        };
+        let mut para = Block::new(
+            BlockKind::Paragraph,
+            SourceRange {
+                start: ByteOffset(4),
+                end: ByteOffset(9),
+            },
+        );
+        para.text = "after".to_owned();
+        para.grapheme_sources = byte_ranges(4, "after");
+        let doc = Document {
+            revision: Revision::INITIAL,
+            blocks: vec![make_cell(0, "A", Some(info)), make_cell(2, "B", None), para],
+        };
+        let model = layout(&doc, source, None, LayoutOptions::new(40));
+        assert_eq!(
+            model_texts(&model),
+            vec![
+                "A".to_owned(),
+                String::new(),
+                "B".to_owned(),
+                String::new(),
+                "after".to_owned(),
+            ],
+            "{model:?}"
+        );
+        assert_eq!(
+            semantic_spans(&model.lines[0]),
+            vec![(
+                "A".to_owned(),
+                vec!["table".to_owned()],
+                None,
+                byte_ranges(0, "A"),
+            )],
+            "{model:?}"
+        );
+        assert_eq!(
+            semantic_spans(&model.lines[4]),
+            vec![(
+                "after".to_owned(),
+                vec!["text".to_owned()],
+                None,
+                byte_ranges(4, "after"),
+            )],
+            "{model:?}"
+        );
+    }
+
+    #[test]
+    fn characterization_sole_image_slot_between_list_items() {
+        // The image is an emitting non-list unit: separator before
+        // its placeholder rows, card slot stamped after that
+        // separator, separator again before the next list item (the
+        // tight-list state was reset by the image unit).
+        let source = "- a\n- b\n\n![alt](img.png)\n\n- c\n";
+        let doc = parse_doc(source, Revision::INITIAL);
+        let span_source = doc.blocks[2].inlines[0].source;
+        let model = layout(&doc, source, None, LayoutOptions::new(40));
+        assert_eq!(
+            model_texts(&model),
+            vec![
+                "• a".to_owned(),
+                "• b".to_owned(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                "• c".to_owned(),
+            ],
+            "{model:?}"
+        );
+        for line in &model.lines[3..6] {
+            assert!(line.spans.is_empty(), "placeholder rows: {line:?}");
+        }
+        assert_eq!(model.images.len(), 1, "{model:?}");
+        let slot = &model.images[0];
+        assert_eq!(slot.source, span_source);
+        assert_eq!(slot.destination, "img.png");
+        assert_eq!(slot.alt, "alt");
+        assert_eq!(slot.line_start, 3);
+        assert_eq!(slot.col_offset, 0);
+        assert_eq!((slot.cols, slot.rows), (16, 3));
+        assert!(slot.pixels.is_none(), "{slot:?}");
+    }
+
+    #[test]
+    fn characterization_plain_mode_crlf_rows_keep_raw_byte_offsets() {
+        // Plain rows drop the CR from display text but offsets still
+        // count the raw bytes, so row 2 starts at byte 3, not 2.
+        let model = lay_plain("a\r\nbb\r\nccc", 8, |_| {});
+        assert_eq!(
+            model_texts(&model),
+            vec!["1 a".to_owned(), "2 bb".to_owned(), "3 ccc".to_owned()],
+            "{model:?}"
+        );
+        let second: Vec<SourceRange> = model.lines[1]
+            .spans
+            .iter()
+            .skip(1)
+            .flat_map(|span| span.grapheme_sources.iter())
+            .collect();
+        assert_eq!(second, byte_ranges(3, "bb"), "{model:?}");
+        let third: Vec<SourceRange> = model.lines[2]
+            .spans
+            .iter()
+            .skip(1)
+            .flat_map(|span| span.grapheme_sources.iter())
+            .collect();
+        assert_eq!(third, byte_ranges(7, "ccc"), "{model:?}");
+    }
+
+    // MIGRATED PIN (Phase A2): this previously asserted the raw
+    // `<div>x</div>` HtmlBlock passthrough. Supported HTML now
+    // renders structurally, so the div becomes a paragraph holding
+    // just `x`; the thematic-break half of the characterization is
+    // unchanged.
+    #[test]
+    fn characterization_thematic_break_and_structured_html_are_single_units() {
+        let source = "Before\n\n---\n\n<div>x</div>\n\nAfter\n";
+        let doc = parse_doc(source, Revision::INITIAL);
+        let model = layout(&doc, source, None, LayoutOptions::new(20));
+        assert_eq!(
+            model_texts(&model),
+            vec![
+                "Before".to_owned(),
+                String::new(),
+                "─".repeat(20),
+                String::new(),
+                "x".to_owned(),
+                String::new(),
+                "After".to_owned(),
+            ],
+            "{model:?}"
+        );
+        let rule_start = source.find("---").expect("rule offset");
+        let rule = &model.lines[2].spans[0];
+        assert_eq!(rule.style, "rule");
+        assert_eq!(
+            rule.grapheme_sources,
+            vec![SourceRange::point(ByteOffset(rule_start)); 20],
+            "{rule:?}"
+        );
+        let html_at = source.find('x').expect("html text offset");
+        let html = &model.lines[4].spans[0];
+        assert_eq!(html.style, "text", "structured div renders as text");
+        assert_eq!(html.grapheme_sources, byte_ranges(html_at, "x"));
     }
 }

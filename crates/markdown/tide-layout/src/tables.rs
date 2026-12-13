@@ -50,7 +50,7 @@ pub(crate) fn is_table_cell(block: &Block) -> bool {
 /// Display width of a cell's text: the sum of per-grapheme widths
 /// over `block.text`, tabs counting `tab_width` (see module docs for
 /// why this raw sum, not the whitespace-collapsed rendered width).
-fn cell_text_width(block: &Block, tab_width: usize) -> usize {
+pub(crate) fn cell_text_width(block: &Block, tab_width: usize) -> usize {
     block
         .text
         .graphemes(true)
@@ -231,17 +231,21 @@ fn wrap_source_lines(
         }
         let mut flat: Vec<StyledGrapheme> = Vec::new();
         for span in line.spans {
-            for (i, grapheme) in span.text.graphemes(true).enumerate() {
-                let source = span
-                    .grapheme_sources
-                    .get(i)
-                    .copied()
+            let mut sources = span.grapheme_sources.iter();
+            for grapheme in span.text.graphemes(true) {
+                let source = sources
+                    .next()
                     .unwrap_or(SourceRange::point(block.source.start));
                 flat.push(StyledGrapheme {
                     text: grapheme.to_owned(),
                     styles: span.styles.clone(),
                     source,
                     destination: span.destination.clone(),
+                    // Wrap/split rebuild: explicit colours copy over
+                    // so every fragment keeps them.
+                    fg: span.fg,
+                    bg: span.bg,
+                    bold: span.bold,
                 });
             }
         }
@@ -306,7 +310,7 @@ fn cell_physical_lines(
 
 /// Total width of a grid line: the leading `│`, per column
 /// `space + w_i + space + │`, plus the quote bars.
-fn grid_total_width(widths: &[usize], bars_width: usize) -> usize {
+pub(crate) fn grid_total_width(widths: &[usize], bars_width: usize) -> usize {
     widths.iter().fold(bars_width.saturating_add(1), |acc, w| {
         acc.saturating_add(w.saturating_add(3))
     })
@@ -625,7 +629,10 @@ mod tests {
             .iter()
             .find(|span| span.text.contains("**bo"))
             .expect("revealed chunk");
-        assert_eq!(first.grapheme_sources[0].start, ByteOffset(bold_at));
+        assert_eq!(
+            first.grapheme_sources.first().expect("first source").start,
+            ByteOffset(bold_at)
+        );
     }
 
     #[test]

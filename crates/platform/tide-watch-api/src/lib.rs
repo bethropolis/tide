@@ -83,6 +83,13 @@ pub struct WatchFilter {
     allowed_kinds: Option<Vec<WatchKind>>,
     under: Option<PathBuf>,
     excluded: Vec<PathBuf>,
+    /// Directory/file names excluded at *any* depth (B20): a path is
+    /// dropped when any of its components equals one of these names,
+    /// unlike `excluded` prefixes which only cover one location.
+    /// Note this also drops a *file* carrying the name, not only a
+    /// directory of that name — watchers trade that rarity for
+    /// silencing nested `node_modules`/`target` trees in monorepos.
+    excluded_names: Vec<String>,
 }
 
 impl WatchFilter {
@@ -99,6 +106,7 @@ impl WatchFilter {
             allowed_kinds: Some(kinds.into_iter().collect()),
             under: None,
             excluded: Vec::new(),
+            excluded_names: Vec::new(),
         }
     }
 
@@ -116,11 +124,23 @@ impl WatchFilter {
         self
     }
 
+    /// Drop paths having a component equal to `name`, at any depth
+    /// (chainable builder; B20). Matching is exact and case-sensitive
+    /// on the component's lossy string form.
+    #[must_use]
+    pub fn excluding_name(mut self, name: impl Into<String>) -> Self {
+        self.excluded_names.push(name.into());
+        self
+    }
+
     /// Whether this filter accepts everything (no kind, path, or
     /// exclusion restriction).
     #[must_use]
     pub fn is_accept_all(&self) -> bool {
-        self.allowed_kinds.is_none() && self.under.is_none() && self.excluded.is_empty()
+        self.allowed_kinds.is_none()
+            && self.under.is_none()
+            && self.excluded.is_empty()
+            && self.excluded_names.is_empty()
     }
 
     /// Kinds this filter accepts, or `None` for all kinds.
@@ -141,11 +161,26 @@ impl WatchFilter {
         &self.excluded
     }
 
+    /// Excluded component names (any depth), in insertion order.
+    #[must_use]
+    pub fn excluded_names(&self) -> &[String] {
+        &self.excluded_names
+    }
+
     fn path_passes(&self, path: &Path) -> bool {
         if self
             .excluded
             .iter()
             .any(|excluded| path == excluded || path.starts_with(excluded))
+        {
+            return false;
+        }
+        if !self.excluded_names.is_empty()
+            && path.components().any(|component| {
+                self.excluded_names
+                    .iter()
+                    .any(|name| component.as_os_str().to_string_lossy() == *name)
+            })
         {
             return false;
         }
@@ -595,6 +630,40 @@ mod tests {
         let exclude_all = WatchFilter::new().excluding("root");
         assert!(exclude_all.accepts(&event(WatchKind::Other, &[])));
         assert!(!exclude_all.accepts(&event(WatchKind::Other, &["root/a.md"])));
+    }
+
+    #[test]
+    fn filter_excluding_name_drops_component_at_any_depth() {
+        let event =
+            |kind, paths: &[&str]| WatchEvent::new(kind, paths.iter().map(PathBuf::from).collect());
+        let filter = WatchFilter::new()
+            .excluding_name("node_modules")
+            .excluding_name("target");
+        assert_eq!(
+            filter.excluded_names(),
+            ["node_modules", "target"].as_slice()
+        );
+        assert!(!filter.is_accept_all());
+
+        // Nested occurrences (monorepo layouts, B20) are dropped.
+        for noisy in [
+            "node_modules",
+            "node_modules/pkg/index.js",
+            "crates/app/node_modules/pkg/index.js",
+            "a/b/target/debug/tide",
+            "target",
+        ] {
+            assert!(
+                !filter.accepts(&event(WatchKind::Changed, &[noisy])),
+                "{noisy:?} must be filtered out"
+            );
+        }
+        // Component-exact: names merely containing the excluded name pass.
+        assert!(filter.accepts(&event(WatchKind::Changed, &["crates/app/src/a.md"])));
+        assert!(filter.accepts(&event(WatchKind::Changed, &["a/target-notes.md"])));
+        assert!(filter.accepts(&event(WatchKind::Changed, &["a/mytarget/x"])));
+        // Path-less events still pass.
+        assert!(filter.accepts(&event(WatchKind::Other, &[])));
     }
 
     #[test]

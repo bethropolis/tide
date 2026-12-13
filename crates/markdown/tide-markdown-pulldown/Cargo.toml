@@ -12,6 +12,9 @@ path = "src/lib.rs"
 [dependencies]
 tide_markdown_api = { workspace = true }
 tide_document = { workspace = true }
+# Pure badge-URL recognition (no I/O): decides whether an image
+# destination is a shields-style badge at parse time.
+tide_badge = { workspace = true }
 unicode_segmentation = { workspace = true }
 # Parser-only use: the root manifest disables pulldown-cmark's
 # default features (`getopts` CLI + `html` writers); this adapter

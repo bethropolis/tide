@@ -27,6 +27,11 @@ use crate::inline;
 pub(crate) struct DetailsState {
     pub(crate) open: Vec<u64>,
     pub(crate) next_id: u64,
+    /// Next `table_id` to assign, shared by Markdown tables
+    /// (`events`) and rectangular HTML tables (`html`) so ids stay
+    /// unique and sequential in document order; seeded for
+    /// windowed parses exactly like the former events-local counter.
+    pub(crate) next_table_id: u32,
 }
 
 impl Default for DetailsState {
@@ -34,6 +39,7 @@ impl Default for DetailsState {
         Self {
             open: Vec::new(),
             next_id: 1,
+            next_table_id: 0,
         }
     }
 }
@@ -399,6 +405,7 @@ fn standalone_image_block(
     end_byte: ByteOffset,
     tag: &inline::HtmlTag,
     details: &DetailsState,
+    badge_endpoint_host: &str,
 ) -> Block {
     let alt = tag.attr("alt").unwrap_or("");
     let mut block = Block::new(
@@ -414,13 +421,27 @@ fn standalone_image_block(
         end: end_byte,
     };
     block.grapheme_sources = alt.graphemes(true).map(|_| whole).collect();
+    // Badge recognition mirrors `inline::finish_inline`: a badge
+    // URL moves from `destination` into `label` (the resolver key),
+    // unlinked here because a sole `<img>` leaf has no enclosing
+    // `<a>` (a linked standalone badge goes through the structured
+    // HTML path instead).
+    let src = tag.attr("src").and_then(inline::non_empty);
+    let (kind, destination, label) = if src
+        .as_deref()
+        .is_some_and(|url| tide_badge::parse_badge_url(url, badge_endpoint_host).is_some())
+    {
+        (InlineKind::Badge, None, src)
+    } else {
+        (InlineKind::Image, src, None)
+    };
     block.inlines = vec![InlineSpan {
-        kind: InlineKind::Image,
+        kind,
         source: whole,
         text: alt.to_owned(),
-        destination: tag.attr("src").and_then(inline::non_empty),
+        destination,
         title: tag.attr("title").and_then(inline::non_empty),
-        label: None,
+        label,
     }];
     let (quote_level, quote_kind) = frame_quote_context(frame);
     let _ = block.set_quote_context(quote_level, quote_kind);
@@ -440,8 +461,12 @@ fn standalone_image_block(
 /// - a standalone `<summary>…</summary>` leaf is stamped Summary
 ///   (innermost id, `None` when orphaned), a `</details>` leaf is
 ///   stamped Close and pops the stack;
-/// - every other leaf created inside an open details is stamped
-///   Body with the innermost id.
+/// - every other leaf is structured by the HTML-subset tokenizer
+///   ([`crate::html`]): supported containers/inlines become
+///   ordinary blocks (with `align`), unknown tags degrade per the
+///   plan's partial-rendering rules, and hidden content
+///   (`script`/`style`/comments/…) emits nothing. A leaf whose
+///   content is entirely hidden emits no blocks at all.
 ///
 /// Unclosed details at EOF simply leave the stack non-empty; the
 /// blocks stay Body-stamped.
@@ -449,6 +474,8 @@ pub(crate) fn blocks_from_frame(
     frame: Frame,
     end_byte: ByteOffset,
     details: &mut DetailsState,
+    source: &str,
+    badge_endpoint_host: &str,
 ) -> Vec<Block> {
     if frame.leaf_kind != Some(BlockKind::HtmlBlock) {
         return leaf_block(frame, end_byte, details).into_iter().collect();
@@ -464,7 +491,13 @@ pub(crate) fn blocks_from_frame(
             return vec![block];
         }
         if tag.name == "img" {
-            return vec![standalone_image_block(&frame, end_byte, &tag, details)];
+            return vec![standalone_image_block(
+                &frame,
+                end_byte,
+                &tag,
+                details,
+                badge_endpoint_host,
+            )];
         }
     }
     if starts_tag(trimmed.as_bytes(), false, "details") {
@@ -484,7 +517,47 @@ pub(crate) fn blocks_from_frame(
         let _ = block.set_details(id, Some(DetailsPart::Summary));
         return vec![block];
     }
-    leaf_block(frame, end_byte, details).into_iter().collect()
+    // Structured HTML subset (Phase A2): a pure function of the
+    // leaf text plus its stamped quote/details context and the
+    // shared table-id counter (see `crate::html`).
+    let (quote_level, quote_kind) = frame_quote_context(&frame);
+    // The structurizer offsets are relative to `frame.text`, but
+    // `frame.start` is the HtmlBlock *tag* offset, which skips a
+    // leading indent (up to three spaces) that the first Html event
+    // text still carries — using it as the text base would shift
+    // every block range of an indented HTML leaf by the indent
+    // width, making the last block overlap the next block. Back
+    // the base up over the text's leading indent bytes (zero for
+    // the usual unindented leaf).
+    let indent = frame
+        .text
+        .bytes()
+        .take_while(|byte| *byte == b' ' || *byte == b'\t')
+        .count();
+    let text_base = ByteOffset(frame.start.get().saturating_sub(indent));
+    // `frame.text` is pulldown's CRLF-folded concatenation of the
+    // leaf's Html events, so structurizer offsets into it are not
+    // source offsets after any CRLF. Hand the structurizer the
+    // original source slice for the same span (`text_base..
+    // end_byte`) so it can convert every normalized offset back
+    // to its true source offset (see `html::OffsetMap`); the
+    // indent backing above composes because the slice starts at
+    // the same backed-up base the offsets are relative to.
+    let source_slice = source.get(text_base.get()..end_byte.get()).unwrap_or("");
+    let (blocks, next_table_id) = crate::html::blocks_from_html(
+        &frame.text,
+        text_base,
+        source_slice,
+        crate::html::LeafContext {
+            quote_level,
+            quote_kind,
+            details_stamp: details.body_stamp(),
+            next_table_id: details.next_table_id,
+            badge_endpoint_host,
+        },
+    );
+    details.next_table_id = next_table_id;
+    blocks
 }
 
 /// Builds a thematic-break block for an `Event::Rule` range.

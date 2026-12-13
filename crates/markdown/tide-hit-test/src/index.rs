@@ -30,7 +30,9 @@ struct LineEntry {
     /// End byte of the line's last grapheme source in scan order
     /// (the same source the linear end-of-line check reads).
     last_end_byte: usize,
-    /// Index of the line in [`RenderModel::lines`].
+    /// Slice index of the line in [`RenderModel::lines`] (the
+    /// per-line helpers translate it to an absolute line via the
+    /// model's `line_offset` on return).
     line_index: usize,
 }
 
@@ -50,6 +52,14 @@ struct LineEntry {
 /// not monotonic in scan order (see [`SourceIndex::build`]), every
 /// query falls back to the linear function, which makes the
 /// guarantee hold by construction for those shapes too.
+///
+/// Windowed models (windowed-layout §3.2): entries store slice
+/// indexes and returned lines are absolute (`line_offset` added by
+/// the shared per-line helpers), so indexed == linear still holds
+/// *on the slice*. For a byte in an unmaterialized unit both
+/// return the next materialized grapheme after it — the slice
+/// semantics of the linear function — not the byte's true cursor
+/// position in the full document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceIndex {
     entries: Vec<LineEntry>,

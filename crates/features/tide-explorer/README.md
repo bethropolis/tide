@@ -10,6 +10,51 @@ root or above), `prune_to_tree(tree)` drops stale/non-directory
 entries (returns the count removed), and `expanded_paths()` returns
 an owned sorted `Vec<PathBuf>` snapshot. `flatten_visible` keeps its
 `(&ExpansionState) -> Vec<ExplorerFlatEntry>` signature.
+`expand_ancestors(root, path)` is the lexical counterpart of
+`expand_to_path`: it inserts every proper ancestor strictly under
+`root` whether or not a (lazy) tree contains the node yet, never the
+root or `path` itself.
+
+## Lazy directory state
+
+Every node carries `load_state: NodeLoadState`
+(`Unloaded | Loading { request_id } | Loaded { truncation } |
+Error { message }`; files carry inert `Loaded/Complete`).
+`build`/`from_walk_entries` are full snapshots (directories
+`Loaded/Complete`, so existing trees flatten exactly as before);
+`from_dir_entries` and the single-level
+`from_listing(root, entries, truncation)` mark directory children
+`Unloaded`. `DirListing { entries: Vec<ListingEntry>, truncation }`
+is the lister's output unit (`DirTruncation::Truncated { omitted }`,
+`None` = count unknown), and `sort_listing_entries` sorts it with the
+tree's directories-first key (sort before truncating).
+
+Transitions are path-keyed on `ExplorerTree` (the root itself is
+addressed by passing `root()`): `begin_loading(path, id)` starts a
+listing from `Unloaded`/`Error`/`Loaded` and dedupes while `Loading`;
+`invalidate(path, id)` supersedes an in-flight id (the stale result
+is dropped); `invalidate_to_unloaded(path)` drops a directory back
+to `Unloaded`, clearing its children, without starting a listing.
+`apply_listing(path, id, &listing)` / `fail_listing(path, id, msg)`
+succeed only when `id` matches the node's pending id — stale
+completions return `false` and change nothing. `load_state(path)`,
+`root_truncation()`, `root_loading_id()` and `loaded_dirs()` (root +
+every `Loaded`/`Loading`/`Error` directory, pre-order) report state.
+Below an `Unloaded` directory, `find` simply does not find children
+yet.
+
+`flatten_visible` emits synthetic rows (`ExplorerFlatEntry.kind`:
+`Loading` / `Error { message }` / `Truncated { omitted }`, versus
+`Node` for real nodes; `From<&ExplorerNode>` sets `Node`) under
+expanded directories by state: `Loaded` children then a truncation
+trailer, `Loading` stale children then a `Loading` row, `Error`
+stale children then an `Error` row, expanded `Unloaded` a `Loading`
+row only; collapsed directories show no synthetic row. A truncated
+root adds a trailer after all roots (`path` = root, depth 1).
+Synthetic rows share the parent path with `is_dir: false`, so
+index-based selection keeps working; consumers match on `kind`
+rather than parsing `name`. `flatten()` remains the
+materialised-nodes view (real nodes only).
 
 ## Icons (`icons` module)
 

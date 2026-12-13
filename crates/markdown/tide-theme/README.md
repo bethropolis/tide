@@ -14,4 +14,8 @@ Canonical names live in `tide_theme::style_name` (including
 `style_name::heading(level)` and the syntax-token constants, kept
 value-identical to `tide-syntax-api` by a dev-dependency parity test).
 Render adapters (e.g. `tide-render-ratatui`) map these onto their own
-style types; nothing here depends on Ratatui.
+style types; nothing here depends on Ratatui. The `image_backdrop`
+token approximates the terminal background (dark `(30, 30, 46)`, light
+white) and is used only to composite partially-transparent image
+pixels; fully transparent image cells are reset so the terminal's
+real background shows through.

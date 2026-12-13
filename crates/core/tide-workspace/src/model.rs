@@ -13,13 +13,39 @@ use crate::snapshot::WorkspaceSnapshot;
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Workspace {
     roots: Vec<PathBuf>,
+    /// Per-workspace dynamic-badge policy override (`badges_mode` in
+    /// `workspace.toml`, plan §4): `Some("strict")` / `Some("off")`
+    /// overrides the `[badges] mode` config default; `None` means no
+    /// override. Stored raw (trimmed/lowercased on set); consumers
+    /// treat any other value as unset. This crate stays policy-free:
+    /// it only persists the remembered choice.
+    badges_mode: Option<String>,
 }
 
 impl Workspace {
     /// Creates an empty workspace.
     #[must_use]
     pub fn new() -> Self {
-        Self { roots: Vec::new() }
+        Self {
+            roots: Vec::new(),
+            badges_mode: None,
+        }
+    }
+
+    /// Per-workspace badges-mode override, if set (see the field docs).
+    #[must_use]
+    pub fn badges_mode(&self) -> Option<&str> {
+        self.badges_mode.as_deref()
+    }
+
+    /// Sets (or clears, with `None`) the per-workspace badges-mode
+    /// override. Values are trimmed and lowercased; an empty value
+    /// clears the override.
+    pub fn set_badges_mode(&mut self, mode: Option<&str>) {
+        self.badges_mode = mode
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(|m| m.to_ascii_lowercase());
     }
 
     /// Creates a workspace from `paths`, de-duplicated in first-seen order
@@ -28,6 +54,7 @@ impl Workspace {
     pub fn with_roots(paths: impl IntoIterator<Item = impl Into<PathBuf>>) -> Self {
         Self {
             roots: dedup_paths(paths.into_iter().map(Into::into)),
+            badges_mode: None,
         }
     }
 
@@ -147,6 +174,7 @@ impl Workspace {
     pub fn snapshot(&self) -> WorkspaceSnapshot {
         WorkspaceSnapshot {
             roots: self.roots.clone(),
+            badges_mode: self.badges_mode.clone(),
         }
     }
 
@@ -154,7 +182,9 @@ impl Workspace {
     /// order (see [`with_roots`](Self::with_roots)).
     #[must_use]
     pub fn restore(snapshot: WorkspaceSnapshot) -> Self {
-        Self::with_roots(snapshot.roots)
+        let mut workspace = Self::with_roots(snapshot.roots);
+        workspace.set_badges_mode(snapshot.badges_mode.as_deref());
+        workspace
     }
 }
 
@@ -223,6 +253,22 @@ mod tests {
         ws.clear();
         assert!(ws.is_empty());
         assert_eq!(ws.primary_root(), None);
+    }
+    #[test]
+    fn badges_mode_round_trips_through_snapshot() {
+        let mut ws = Workspace::with_roots(["/a"]);
+        assert_eq!(ws.badges_mode(), None);
+        ws.set_badges_mode(Some(" OFF "));
+        assert_eq!(ws.badges_mode(), Some("off"));
+        let restored = Workspace::restore(ws.snapshot());
+        assert_eq!(restored.badges_mode(), Some("off"));
+        assert_eq!(restored.roots(), ws.roots());
+        // Empty clears; snapshot without the field restores as None.
+        ws.set_badges_mode(Some("  "));
+        assert_eq!(ws.badges_mode(), None);
+        ws.set_badges_mode(Some("strict"));
+        ws.set_badges_mode(None);
+        assert_eq!(ws.badges_mode(), None);
     }
     #[test]
     fn extend_dedupes() {

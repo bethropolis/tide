@@ -73,7 +73,16 @@ log_level = "info"
 tab_width = 4    # 1..=64, validated — invalid values are errors, not clamped
 scroll_off = 3
 file_icons = true   # Nerd Font icons in the explorer + palette (default on)
+copy_on_select = true # finishing a mouse selection copies it (default on)
 image_mode = "auto" # auto | halfblock | card — block-image rendering
+svg_background = "theme" # theme | white | black | "#rrggbb" — background baked behind SVGs (theme keeps transparency)
+max_markdown_bytes = 16777216 # Markdown files over this (16 MiB) open plain + read-only
+
+[badges]
+mode = "strict"    # strict (default) | off — dynamic-badge fetches from allow-listed https hosts only
+endpoint = "https://img.shields.io" # badge service endpoint (https only; http is a config error)
+allow_hosts = []   # extra allow-listed badge hosts (bare hostnames)
+cache_ttl_secs = 3600 # fetched-badge disk-cache TTL
 
 [terminal]
 osc8 = true      # emit OSC 8 hyperlinks (default: unset = detected/off)
@@ -93,6 +102,32 @@ What the running app actually consumes today:
   `*Nerd`/`*NF` patched mono font); on terminals without one the glyphs
   show as tofu boxes, so set `file_icons = false` there for plain names.
   Icon glyphs in document text measure one cell (mono Nerd Fonts).
+- `editor.copy_on_select` (default `true`): releasing a mouse drag (or
+  Shift+click) with a non-empty selection copies it to the yank buffer
+  and clipboard (`Copied N chars`); set `false` to copy only via
+  `Ctrl+C`/`y`. Keyboard selections never auto-copy.
+- `editor.max_markdown_bytes` (default 16777216, 16 MiB; `0` is a
+  validation error) caps rich Markdown rendering: a larger Markdown
+  file opens as plain, read-only source with a status hint naming the
+  limit. Image files (`.svg`, `.png`, …) are exempt — they always open
+  as read-only image previews (see `editor.image_mode` below).
+- `[badges]` controls dynamic shields.io-style badges (the coloured
+  pills; static badges never touch the network). Privacy: with
+  `mode = "strict"` (the default) Tide contacts the allow-listed
+  badge hosts (`img.shields.io`, `badgen.net`, `github.com`, plus any
+  `[badges] allow_hosts`) for badges present in documents you open —
+  the same exposure as the VS Code Markdown preview or a browser
+  loading the same page. Only the badge path leaves the machine (no
+  query, no referrer); fetches are https-only, size/time-capped, and
+  run on a background worker through `curl`. Set `mode = "off"` (or
+  press `b` in the help overlay, which remembers the choice per
+  workspace root) to disable fetching entirely — dynamic badges then
+  show a lock marker. Fetched `{label, message, colour}` values are
+  cached on disk (`~/.cache/tide/badges.toml`, TTL `cache_ttl_secs`)
+  and sanitised before display. Policy note: "remote images are
+  never fetched" stays true for pixels — badges are the single,
+  allow-listed, text-only exception, and badge SVGs are parsed as
+  text, never rasterized.
 - `editor.scroll_off` is honored by cursor scrolling (context lines kept
   around the cursor, clamped to half the body height). `log_level`
   initializes a stderr `tracing` subscriber at startup (invalid values
@@ -100,11 +135,23 @@ What the running app actually consumes today:
   cursor-shape and hyperlink-presentation failures.
 - `editor.image_mode` (`auto` default, `halfblock`, or `card`; unknown
   values behave as `auto`) controls lone block images: local files
-  resolve relative to the document (remote URLs are never fetched) and
+  resolve relative to the document (remote URLs are never fetched), and
+  `data:` destinations (`image/svg+xml` base64/percent-encoded,
+  `image/png|jpeg|gif|webp` base64) decode from the URI itself. Both
   render as true-colour half-blocks, or as a labelled card when decoding
   is unavailable or `card` is selected. Images embedded in prose keep
   their alt text. Decoded images are cached (bounded, keyed by path,
-  modification time, length, and target size).
+  modification time, length, and target size — or by length/hash plus
+  the full URI for `data:` sources). Opening an image file directly
+  (`.svg`, `.svgz`, `.png`, `.jpg`, …) shows a read-only Preview of the
+  picture; `p` in Normal mode toggles to its plain source view (SVG
+  text, decompressed for `.svgz`; empty for rasters).
+- `editor.svg_background` (default `"theme"`; also `"white"`, `"black"`,
+  or `"#rrggbb"`, case-insensitive) controls the background baked
+  behind rasterized SVGs: `"theme"` keeps SVG transparency (the
+  terminal background shows through), the other values composite the
+  SVG over that opaque colour. Use it when a dark-on-transparent SVG
+  is unreadable on a dark terminal. Invalid values are config errors.
 - `[terminal]` keys (`kitty_graphics`, `sixel`, `osc8`,
   `kitty_keyboard`, all unset by default) override terminal capability
   detection for the matching features — e.g. `osc8 = true` enables OSC 8
@@ -151,7 +198,9 @@ mode, an empty unnamed buffer in Insert mode. `Esc` never quits — only
 | Key | Action |
 |---|---|
 | Ctrl+Q | Quit |
-| Ctrl+S | Save (to the bound path; creates it if missing) |
+| Ctrl+S | Save (to the bound path; creates it if missing); on an unnamed buffer, Save As prompt |
+| Ctrl+N | New file (prompt; creates and binds the file on Enter) |
+| Ctrl+G / F1 | Help overlay (static keymap; `?` in Normal mode also opens it) |
 | Ctrl+E | Toggle explorer sidebar |
 | Ctrl+P | Fuzzy file palette |
 | Ctrl+O | Document outline picker |
@@ -159,6 +208,7 @@ mode, an empty unnamed buffer in Insert mode. `Esc` never quits — only
 | Ctrl+T | Toggle the task marker (`[ ]` ↔ `[x]`) of the block containing the cursor |
 | Ctrl+Z / Ctrl+Y (or Ctrl+Shift+Z) | Undo / redo |
 | Ctrl+A | Select all |
+| Ctrl+R | Toggle edit mode (Normal ⇄ Insert; either pane focus, ignored while a modal is open; refused on read-only files) |
 | Ctrl+C / Ctrl+X / Ctrl+V | Copy / cut / paste (see Clipboard) |
 | Alt+Enter | Copy the destination of the link/image under the cursor to the clipboard |
 
@@ -186,8 +236,19 @@ mode, an empty unnamed buffer in Insert mode. `Esc` never quits — only
 | Esc | Clear the selection |
 | Tab / BackTab | Focus the explorer sidebar (if shown) |
 | `/` | Open the find bar |
+| `?` | Open the help overlay (in Insert mode `?` types) |
 | `n` / `N` | Repeat the last find, next / previous match |
+| `p` | Toggle an opened image file between Preview and Source (no-op otherwise) |
 | Other printable keys | Ignored — Normal mode never inserts |
+
+An empty unnamed buffer shows a centred empty state instead of a blank
+screen: `Tide`, the tagline, and mode-appropriate hints (`Type`/`i` to
+start writing, `Ctrl+N` new file, `Ctrl+G` help, `Ctrl+Q` quit, plus
+`Ctrl+P`/`Ctrl+E` when the folder has files), collapsing to one line on
+small terminals. It disappears on the first typed character, for a named
+empty file, and while any modal (palette/outline/find/new-file/help) is
+open. Finishing a mouse selection copies it to the clipboard
+(`editor.copy_on_select`, on by default).
 
 ### Explorer sidebar — Ctrl+E toggles
 
@@ -283,7 +344,7 @@ file has unsaved changes.
 | Left click in document | Place cursor (hit-tested against the current layout) |
 | Left drag in document | Extend selection from the press point |
 | Shift+click / Shift+drag | Extend selection from the existing anchor (or cursor) |
-| Left click in explorer sidebar | Select that row and focus the pane; clicking the already-selected row again activates it like Enter (toggle directory / open file). Clicking the header row only focuses the pane |
+| Left click in explorer sidebar | Select that row and activate it on the single click, like Enter (toggle directory — explorer keeps focus / open file — document takes focus; a refused open keeps explorer focus, and clicking the already-open file only focuses the document). Clicking the header row only focuses the pane |
 | Drag the sidebar divider | Resize the sidebar (clamped between 12 columns and half the terminal width) |
 | Hover over an explorer row | Highlight that row (selection and focus unchanged) |
 | Wheel over document | Scroll 3 lines per notch (cursor does not move) |
@@ -310,17 +371,24 @@ Normal mode, source reveal while editing, images, tables, details and
 search. Every other file (`.sh`, `.rs`, `.json`, `.txt`, extensionless
 scripts, …) opens as **plain source**: no Markdown interpretation, a
 line-number gutter, syntax highlighting by extension, hard wrapping, and
-**read-only Normal mode** (navigation, find, outline, palette and the
-explorer still work; edits and Insert mode are refused with a status
-hint). An unnamed buffer is treated as Markdown.
+**read-only Normal mode** when the file has contents (navigation, find,
+palette and the explorer still work; edits and Insert mode are refused
+with a status hint; there are no Markdown semantics — no outline
+headings from `#` comments, no link/task activation on source text).
+An *empty/new* code file is editable so it can be created
+(`tide todo.txt` then type, then save). An unnamed buffer is treated
+as Markdown.
 
 ## Watching
 
 The CLI watches the explorer root recursively (via `notify`), falling
 back to the current file's parent directory (non-recursive) when no
 explorer tree is wired. Events under noisy directories (`.git`,
-`target`, `node_modules`) are filtered out. Any event burst refreshes
-the explorer tree and palette file list (preserving the user's place);
+`target`, `node_modules` — the latter two at any depth) are filtered
+out. Event bursts that could change the tree refresh the explorer
+tree and palette file list (preserving the user's place) and rebuilds
+are capped at 50,000 walked entries; a burst that is only Tide's own
+save (or an edit of the open file) skips the rebuild;
 when the current file itself changes on disk:
 
 - an unmodified buffer is reloaded (`Reloaded (changed on disk)`; history
@@ -390,9 +458,10 @@ Not yet wired into the app (library implementations exist):
   saveable, but external changes to it do not trigger a list rebuild.
 - Palette navigation is Up/Down/PageUp/PageDown/Enter/Esc only (plus
   mouse wheel and click-to-open on a drawn item).
-- Explorer sidebar clicks select a row, and a second click on the
-  already-selected row activates it; there is no double-click timing
-  (activation is purely based on the current selection).
+- Explorer sidebar clicks select and activate a row on the single
+  click (toggle a directory, or open a file); there is no
+  double-click timing. Clicking the already-open file only focuses
+  the document, without re-opening it.
 - Explorer Home/End fall through to document cursor movement while the
   sidebar is focused.
 - Images render as true-colour half-blocks or cards only; native Kitty

@@ -97,6 +97,74 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         self.ensure_palette_selection_visible();
     }
 
+    /// Begins a generation-tagged background palette reindex
+    /// (lazy-explorer doc §3.1): records `generation` as the
+    /// accepted one, marks the index in flight, and clears any
+    /// previous truncation verdict. With `clear` the file list is
+    /// emptied (watcher-rescan restart); without it the current
+    /// seed is kept (startup: the root-level files from
+    /// `with_files` are a subset of the true index, and
+    /// dedupe-on-append absorbs them when their batches land).
+    /// A kept seed is normalized to the sorted-ascending invariant
+    /// `apply_files_batch` binary-searches on, since the root
+    /// listing's directories-first order need not be path order.
+    /// An open palette recomputes preserving its selection.
+    pub fn begin_files_reindex(&mut self, generation: u64, clear: bool) {
+        self.files_generation = generation;
+        self.palette_indexing = true;
+        self.files_truncated = false;
+        if clear {
+            self.files.clear();
+        } else {
+            self.files.sort();
+            self.files.dedup();
+        }
+        self.recompute_palette_preserving_selection();
+    }
+
+    /// Applies one worker batch of the palette index (doc §3.1).
+    /// Returns `false` (dropped, no state change) iff `generation`
+    /// is not the accepted one — a stale worker superseded by a
+    /// rescan/root change. Otherwise each path is inserted sorted
+    /// if absent (`binary_search`; duplicates against the seed,
+    /// within the batch, or against a watcher patch applied
+    /// mid-index are no-ops), `palette_indexing` is set
+    /// defensively (a batch only arrives mid-index), and an open
+    /// palette recomputes once preserving its selection.
+    pub fn apply_files_batch(&mut self, generation: u64, batch: Vec<PathBuf>) -> bool {
+        if generation != self.files_generation {
+            return false;
+        }
+        for path in &batch {
+            if let Err(index) = self
+                .files
+                .binary_search_by(|entry| entry.as_path().cmp(path.as_path()))
+            {
+                self.files.insert(index, path.clone());
+            }
+        }
+        self.palette_indexing = true;
+        self.recompute_palette_preserving_selection();
+        true
+    }
+
+    /// Finishes the accepted palette reindex generation (doc
+    /// §3.1): clears the indexing flag and records whether the
+    /// walk hit its entry cap. A stale generation is dropped
+    /// (`false`, no state change). An open palette recomputes
+    /// preserving its selection. No status line is written (Q8
+    /// default); the truncation verdict is exposed via
+    /// [`Self::files_truncated`].
+    pub fn finish_files_reindex(&mut self, generation: u64, truncated: bool) -> bool {
+        if generation != self.files_generation {
+            return false;
+        }
+        self.palette_indexing = false;
+        self.files_truncated = truncated;
+        self.recompute_palette_preserving_selection();
+        true
+    }
+
     /// Item rows the palette box can show at maximum height: the
     /// shared [`palette_box`] grown to fill the body (an unbounded
     /// item count saturates the height at the body), minus border
@@ -156,6 +224,11 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// Opens the palette item at `index` into `filtered` and closes
     /// the palette (the shared Enter / click behaviour). A missing
     /// item (empty list, stale index) is a no-op.
+    ///
+    /// A refused open (unsaved changes, unreadable/non-UTF-8 file —
+    /// B01/B02) leaves the palette *open* with `open_file`'s status
+    /// set, so the user can pick another file or cancel with Esc
+    /// instead of silently landing back in the document.
     pub(crate) fn open_palette_item(&mut self, index: usize) -> Result<Action, AppError> {
         let Some(path) = self
             .palette
@@ -164,9 +237,18 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         else {
             return Ok(Action::None);
         };
-        self.palette = None;
-        self.open_file(path)?;
-        Ok(Action::Redraw)
+        match self.open_file(path) {
+            Ok(true) => {
+                self.palette = None;
+                Ok(Action::Redraw)
+            }
+            Ok(false) => Ok(Action::Redraw),
+            Err(AppError::Io(message)) => {
+                self.status = message;
+                Ok(Action::Redraw)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Maintains `scroll_offset` so the selected palette item is

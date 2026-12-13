@@ -233,9 +233,11 @@ pub trait Walker {
     /// `.gitignore`); see the implementation crate's documentation.
     ///
     /// # Errors
-    /// Returns [`WalkError::NotFound`] if `root` does not exist, and
-    /// a `WalkError` on the first provider/IO failure encountered during
-    /// traversal (no partial results are returned).
+    /// Returns [`WalkError::NotFound`] if `root` does not exist.
+    /// Failures *below* the root (an unreadable subdirectory, a
+    /// vanishing entry) do not fail the walk: implementations skip
+    /// the affected entries and return the rest (B11), so one bad
+    /// directory never discards a whole tree.
     fn walk(&self, root: &Path, options: &WalkOptions) -> Result<Vec<WalkEntry>, WalkError>;
 }
 

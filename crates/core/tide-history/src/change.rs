@@ -32,6 +32,29 @@ impl Change {
         }
     }
 
+    /// Range the deleted text occupied in pre-edit coordinates:
+    /// `[range.start, range.start + deleted.len())`.
+    ///
+    /// This is the range a redo must replace with [`Self::inserted`], and
+    /// the range the restored text occupies after an undo — i.e. it is in
+    /// the post-undo coordinates an undo step applied at that point sees.
+    #[must_use]
+    pub(crate) fn deleted_range(&self) -> SourceRange {
+        SourceRange {
+            start: self.range.start,
+            end: self.range.start.saturating_add(self.deleted.len()),
+        }
+    }
+
+    /// Net change in buffer length caused by this edit, in bytes
+    /// (negative when more was deleted than inserted).
+    #[must_use]
+    pub(crate) fn len_delta(&self) -> isize {
+        isize::try_from(self.inserted.len())
+            .unwrap_or(isize::MAX)
+            .saturating_sub(isize::try_from(self.deleted.len()).unwrap_or(isize::MAX))
+    }
+
     pub(crate) fn from_outcome(
         outcome: &EditOutcome,
         inserted: &str,

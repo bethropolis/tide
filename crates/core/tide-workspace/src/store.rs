@@ -305,6 +305,7 @@ mod tests {
     #[test]
     fn toml_string_round_trip_preserves_roots() {
         let snapshot = WorkspaceSnapshot {
+            badges_mode: None,
             roots: vec![
                 PathBuf::from("/work/a"),
                 PathBuf::from("/work/b"),
@@ -360,6 +361,7 @@ mod tests {
         let dir = unique_temp_dir("roundtrip");
         let path = dir.join("nested").join("workspace.toml");
         let snapshot = WorkspaceSnapshot {
+            badges_mode: None,
             roots: vec![PathBuf::from("/a"), PathBuf::from("/b")],
         };
 
@@ -411,6 +413,7 @@ mod tests {
 
     fn snap(roots: &[&str]) -> WorkspaceSnapshot {
         WorkspaceSnapshot {
+            badges_mode: None,
             roots: roots.iter().map(PathBuf::from).collect(),
         }
     }

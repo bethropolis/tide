@@ -15,7 +15,9 @@ once at the boundary where a `usize` is produced (e.g. `text.len()` →
 - Grapheme ↔ byte: `byte_to_grapheme`, `grapheme_to_byte`,
   `grapheme_at_byte`, `byte_range_of_graphemes`, `grapheme_count`
   (a count, so plain `usize`), `next_grapheme_boundary`,
-  `prev_grapheme_boundary`.
+  `prev_grapheme_boundary`, `snap_down_to_grapheme_boundary`
+  (windowed floor-to-boundary snap; see its doc comment for the
+  bounded-window + fallback contract).
 - Byte ↔ cell (per line, given `tab_width`): `byte_to_display_col`,
   `display_col_to_byte`.
 - Widths are plain `usize` measures, not coordinates:

@@ -11,6 +11,8 @@ source ranges in the canonical buffer, never reconstructed text.
 ## Layout
 
 - `events` — the pulldown event loop (`run`) and tag dispatch
+- `window` — windowed reparse: substring parse seeded from the previous
+  document's prefix (`WindowSeed`), offset rebasing, resync verification
 - `frame` — open-tag stack frames (leaf/structural, open inlines)
 - `inline` — per-grapheme text mapping, task markers, inline closing
 - `emit` — turning finished frames into `Block`s, document ordering

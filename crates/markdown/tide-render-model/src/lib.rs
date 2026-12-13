@@ -14,8 +14,11 @@
 mod model;
 mod overlay;
 
-pub use model::{DecodedPixels, ImageSlot, Line, RenderModel, Span};
+pub use model::{
+    DecodedPixels, GraphemeSources, GraphemeSourcesIter, ImageSlot, Line, RenderModel, Rgb, Span,
+};
 pub use overlay::{
-    FindBarData, OutlineData, OutlineItem, OverlayData, PaletteBox, PaletteData, SIDEBAR_MIN_WIDTH,
-    SidebarRow, palette_box, sidebar_width, sidebar_width_sized, visible_window,
+    EmptyStateData, EmptyStateVariant, FindBarData, HelpData, NewFilePromptData, OutlineData,
+    OutlineItem, OverlayData, PaletteBox, PaletteData, SIDEBAR_MIN_WIDTH, SidebarRow, palette_box,
+    sidebar_width, sidebar_width_sized, visible_window,
 };

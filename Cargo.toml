@@ -19,6 +19,9 @@ members = [
     "crates/markdown/tide-render-model",
     "crates/markdown/tide-theme",
     "crates/markdown/tide-render-ratatui",
+    "crates/markdown/tide-badge",
+    "crates/markdown/tide-badge-api",
+    "crates/markdown/tide-badge-curl",
     "crates/features/tide-vfs-api",
     "crates/features/tide-vfs-std",
     "crates/features/tide-walker-api",
@@ -65,6 +68,7 @@ syntect = { version = "5.3.0", default-features = false, features = ["parsing", 
 ignore = "0.4"
 nucleo_matcher = { package = "nucleo-matcher", version = "0.3.1" }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 toml = "1"
 toml_edit = "0.25"
 thiserror = "2"
@@ -74,9 +78,12 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 notify = "9"
 arboard = { version = "3", default-features = false }
 usage_rs = { package = "usage-rs", version = "7" }
+dhat = "0.3"
+criterion = "0.5"
 unicode_segmentation = { package = "unicode-segmentation", version = "1.14" }
 unicode_width = { package = "unicode-width", version = "0.2" }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+resvg = { version = "0.51", default-features = false, features = ["text", "system-fonts", "raster-images", "svgz"] }
 tide_app = { package = "tide-app", path = "crates/application/tide-app" }
 tide_bootstrap = { package = "tide-bootstrap", path = "crates/application/tide-bootstrap" }
 tide_types = { package = "tide-types", path = "crates/core/tide-types" }
@@ -113,6 +120,9 @@ tide_image = { package = "tide-image", path = "crates/platform/tide-image" }
 tide_config_model = { package = "tide-config-model", path = "crates/extensibility/tide-config-model" }
 tide_config_toml = { package = "tide-config-toml", path = "crates/extensibility/tide-config-toml" }
 tide_plugin_api = { package = "tide-plugin-api", path = "crates/extensibility/tide-plugin-api" }
+tide_badge = { package = "tide-badge", path = "crates/markdown/tide-badge" }
+tide_badge_api = { package = "tide-badge-api", path = "crates/markdown/tide-badge-api" }
+tide_badge_curl = { package = "tide-badge-curl", path = "crates/markdown/tide-badge-curl" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

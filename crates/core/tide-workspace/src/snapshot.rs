@@ -10,6 +10,11 @@ pub struct WorkspaceSnapshot {
     /// Roots in insertion order.
     #[serde(default)]
     pub roots: Vec<std::path::PathBuf>,
+    /// Per-workspace badges-mode override (`"strict"`/`"off"`; plan
+    /// §4). Absent (the default) means "no override — use the
+    /// `[badges] mode` config default". Serialised only when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badges_mode: Option<String>,
 }
 
 impl WorkspaceSnapshot {
@@ -61,6 +66,7 @@ mod tests {
         assert_eq!(Workspace::restore(snapshot), ws);
 
         let restored = Workspace::restore(WorkspaceSnapshot {
+            badges_mode: None,
             roots: vec![
                 PathBuf::from("/x"),
                 PathBuf::from("/x"),

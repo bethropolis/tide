@@ -28,6 +28,7 @@ struct Palette {
     pink: Rgb,
     red: Rgb,
     code_bg: Rgb,
+    image_backdrop: Rgb,
     search_match_bg: Rgb,
     search_current_bg: Rgb,
     search_fg: Rgb,
@@ -47,7 +48,7 @@ fn build(name: &str, p: &Palette) -> Theme {
     let bold = Attributes::BOLD;
     let italic = Attributes::ITALIC;
     let dim = Attributes::DIM;
-    let entries: [(&str, Style); 69] = [
+    let entries: [(&str, Style); 74] = [
         (n::TEXT, fg(p.text)),
         (n::HEADING1, fga(p.blue, bold)),
         (n::HEADING2, fga(p.blue, bold)),
@@ -90,6 +91,18 @@ fn build(name: &str, p: &Palette) -> Theme {
         (n::STRIKETHROUGH, fga(p.text, Attributes::STRIKETHROUGH)),
         (n::INLINE_CODE, fg(p.purple).with_background(p.code_bg)),
         (n::IMAGE, fga(p.purple, italic | Attributes::UNDERLINED)),
+        // Partial-alpha image edges blend over this colour: an
+        // approximation of the (unknown) terminal background — the
+        // same bases the contrast tests assume. Carried in both
+        // fg and bg so either read finds it.
+        (
+            n::IMAGE_BACKDROP,
+            Style::new(
+                Some(p.image_backdrop),
+                Some(p.image_backdrop),
+                Attributes::empty(),
+            ),
+        ),
         (n::QUOTE_BAR, fga(p.purple, bold)),
         (n::ALERT_NOTE, fga(p.blue, bold)),
         (n::ALERT_TIP, fga(p.green, bold)),
@@ -140,6 +153,10 @@ fn build(name: &str, p: &Palette) -> Theme {
         (n::ICON_IMAGE, fg(p.pink)),
         (n::ICON_DOC, fg(p.teal)),
         (n::ICON_DEFAULT, fg(p.muted)),
+        (n::EMPTY_TITLE, fga(p.blue, bold)),
+        (n::EMPTY_TAGLINE, fga(p.muted, italic)),
+        (n::EMPTY_KEY, fga(p.blue, bold)),
+        (n::EMPTY_HINT, fg(p.muted)),
     ];
     // NOTE: OPERATOR/PUNCTUATION/CONSTANT/PLAIN are inserted below by
     // extending the table conceptually — kept as separate inserts so
@@ -164,6 +181,25 @@ fn build(name: &str, p: &Palette) -> Theme {
     }
 }
 
+/// One 8-bit sRGB channel linearized (WCAG 2.x relative-luminance
+/// definition): at or below the `0.04045` knee the transfer is the
+/// linear segment, above it the `2.4` gamma segment.
+fn linearize_channel(c: u8) -> f64 {
+    let s = f64::from(c) / 255.0;
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// WCAG relative luminance of an sRGB colour, in `0.0..=1.0`
+/// (0 for black, 1 for white): the Rec. 709 weighted sum of the
+/// linearized channels.
+fn wcag_relative_luminance((r, g, b): Rgb) -> f64 {
+    0.2126 * linearize_channel(r) + 0.7152 * linearize_channel(g) + 0.0722 * linearize_channel(b)
+}
+
 impl Theme {
     /// The built-in dark theme.
     #[must_use]
@@ -185,6 +221,9 @@ impl Theme {
                 pink: (245, 194, 231),
                 red: (243, 139, 168),
                 code_bg: (49, 50, 68),
+                // Dark terminal base ((30, 30, 46) is also the
+                // assumed dark background in the contrast tests).
+                image_backdrop: (30, 30, 46),
                 search_match_bg: (249, 226, 175),
                 search_current_bg: (250, 179, 135),
                 search_fg: (30, 30, 46),
@@ -218,6 +257,8 @@ impl Theme {
                 pink: (190, 70, 140),
                 red: (190, 40, 50),
                 code_bg: (242, 242, 242),
+                // Light terminal base: white (see contrast tests).
+                image_backdrop: (255, 255, 255),
                 search_match_bg: (251, 231, 170),
                 search_current_bg: (250, 195, 150),
                 search_fg: (64, 64, 64),
@@ -225,6 +266,65 @@ impl Theme {
                 selection_bg: (32, 80, 180),
             },
         )
+    }
+
+    /// The built-in theme for a configuration name, if one exists.
+    ///
+    /// The comparison trims surrounding whitespace and folds ASCII
+    /// case, mirroring the composition root's theme selection
+    /// (`tide-bootstrap`'s `theme_for_config`): `"light"` selects
+    /// [`Theme::light`]; `"dark"` and `"default"` select
+    /// [`Theme::dark`]. Every other name — including the empty
+    /// string — is unknown and yields `None`; callers fall back to
+    /// the dark default, exactly as the renderer does for names no
+    /// built-in claims. (No custom theme-file loading exists today:
+    /// a name that is not a built-in has no theme behind it.)
+    #[must_use]
+    pub fn by_name(name: &str) -> Option<Theme> {
+        let name = name.trim();
+        if name.eq_ignore_ascii_case("light") {
+            Some(Self::light())
+        } else if name.eq_ignore_ascii_case("dark") || name.eq_ignore_ascii_case("default") {
+            Some(Self::dark())
+        } else {
+            None
+        }
+    }
+
+    /// Whether this is a light theme, derived from the luminance of
+    /// the theme's editor background colour.
+    ///
+    /// The renderer paints no editor background of its own (cells
+    /// reset to the terminal default), so the background a theme
+    /// declares for the editor surface is the [`n::IMAGE_BACKDROP`]
+    /// token: both built-ins set it to their assumed editor base
+    /// (dark `(30, 30, 46)`, light white — the same bases the
+    /// contrast tests use), carried in the style's background with
+    /// the foreground as fallback, which is exactly the order the
+    /// renderer reads it in. A theme defining no such colour is
+    /// dark (the renderer likewise falls back to black there).
+    ///
+    /// Classification: the background is light when its WCAG
+    /// relative luminance sits past the contrast midpoint between
+    /// black and white — the luminance `L*` whose contrast ratio
+    /// against black equals its ratio against white,
+    /// `(L* + 0.05) / 0.05 = 1.05 / (L* + 0.05)`, i.e.
+    /// `sqrt(0.0525) - 0.05 ≈ 0.179`. A background at the midpoint
+    /// is equidistant (in contrast terms) from both poles, so this
+    /// threshold is the least surprising split: near-white
+    /// backgrounds classify light, near-black dark, and mid greys
+    /// fall out by the same rule rather than by a magic `0.5`
+    /// luminance cut (which would call most mid greys dark).
+    #[must_use]
+    pub fn is_light(&self) -> bool {
+        let Some(background) = self
+            .get(n::IMAGE_BACKDROP)
+            .and_then(|style| style.background.or(style.foreground))
+        else {
+            return false;
+        };
+        let midpoint = 0.0525_f64.sqrt() - 0.05;
+        wcag_relative_luminance(background) > midpoint
     }
 
     /// Theme name.
@@ -316,6 +416,32 @@ mod tests {
     }
 
     #[test]
+    fn image_backdrop_approximates_terminal_background_in_both_themes() {
+        // Dark: the assumed dark terminal base (30, 30, 46). Light:
+        // white. The colour is carried in fg and bg so renderers may
+        // read either (they prefer bg).
+        for (theme, want) in [
+            (Theme::dark(), (30, 30, 46)),
+            (Theme::light(), (255, 255, 255)),
+        ] {
+            let style = theme.style(sn::IMAGE_BACKDROP);
+            assert_eq!(style.background, Some(want), "{}", theme.name());
+            assert_eq!(style.foreground, Some(want), "{}", theme.name());
+            assert!(style.attributes.is_empty(), "{}", theme.name());
+            assert_eq!(
+                theme.get(sn::IMAGE_BACKDROP),
+                Some(style),
+                "{}",
+                theme.name()
+            );
+        }
+        assert_ne!(
+            Theme::dark().style(sn::IMAGE_BACKDROP),
+            Theme::light().style(sn::IMAGE_BACKDROP)
+        );
+    }
+
+    #[test]
     fn syntax_token_styles() {
         let theme = Theme::dark();
         let text = (205, 214, 244);
@@ -357,7 +483,8 @@ mod tests {
         // 20 original UI tokens + 39 guide §5.1 tokens (the Phase 3
         // `UNDERLINE` token joins the earlier 38) + 11 syntax
         // tokens + 2 Phase 5 explorer-divider tokens + the plain-text
-        // line-number token = 73 names in each built-in.
+        // line-number token + the `image_backdrop` token + the four
+        // empty-state tokens = 78 names in each built-in.
         let mut expected: Vec<&str> = vec![
             sn::TEXT,
             sn::HEADING1,
@@ -384,6 +511,7 @@ mod tests {
             sn::STRIKETHROUGH,
             sn::INLINE_CODE,
             sn::IMAGE,
+            sn::IMAGE_BACKDROP,
             sn::QUOTE_BAR,
             sn::ALERT_NOTE,
             sn::ALERT_TIP,
@@ -421,12 +549,16 @@ mod tests {
             sn::ICON_IMAGE,
             sn::ICON_DOC,
             sn::ICON_DEFAULT,
+            sn::EMPTY_TITLE,
+            sn::EMPTY_TAGLINE,
+            sn::EMPTY_KEY,
+            sn::EMPTY_HINT,
         ];
         expected.extend(sn::SYNTAX.iter().copied());
         expected.sort_unstable();
-        assert_eq!(expected.len(), 73);
+        assert_eq!(expected.len(), 78);
         assert_eq!(dark.style_names(), expected);
-        assert_eq!(dark.style_names().len(), 73);
+        assert_eq!(dark.style_names().len(), 78);
         assert!(
             dark.style(sn::LINK)
                 .attributes
@@ -482,7 +614,7 @@ mod tests {
         let theme = Theme::dark().with_style(sn::TEXT, custom);
         assert_eq!(theme.style(sn::TEXT), custom);
         let added = Theme::dark().with_style("brand_new", custom);
-        assert_eq!(added.style_names().len(), 74);
+        assert_eq!(added.style_names().len(), 79);
         assert!(added.style_names().windows(2).all(|w| w[0] < w[1]));
     }
 
@@ -506,6 +638,11 @@ mod tests {
         assert_eq!(sn::ALERT_CAUTION, "alert_caution");
         assert_eq!(sn::UNDERLINE, "underline");
         assert_eq!(sn::KBD, "kbd");
+        assert_eq!(sn::IMAGE_BACKDROP, "image_backdrop");
+        assert_eq!(sn::EMPTY_TITLE, "empty_title");
+        assert_eq!(sn::EMPTY_TAGLINE, "empty_tagline");
+        assert_eq!(sn::EMPTY_KEY, "empty_key");
+        assert_eq!(sn::EMPTY_HINT, "empty_hint");
     }
 
     #[test]
@@ -614,6 +751,70 @@ mod tests {
         let (la, lb) = (relative_luminance(a), relative_luminance(b));
         let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
         (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn builtin_themes_classify_by_name_and_luminance() {
+        assert!(Theme::light().is_light(), "light builtin is light");
+        assert!(!Theme::dark().is_light(), "dark builtin is dark");
+        assert!(!Theme::default().is_light(), "default theme is dark");
+    }
+
+    #[test]
+    fn by_name_resolves_builtins_with_folding_and_rejects_unknown() {
+        for name in ["light", "Light", "LIGHT", " light "] {
+            assert_eq!(
+                Theme::by_name(name).map(|t| t.name().to_owned()),
+                Some("light".to_owned()),
+                "{name:?}"
+            );
+        }
+        for name in ["dark", "Dark", "DARK", " dark ", "default", "Default"] {
+            assert_eq!(
+                Theme::by_name(name).map(|t| t.name().to_owned()),
+                Some("dark".to_owned()),
+                "{name:?}"
+            );
+        }
+        for name in ["", "   ", "solarized-dark", "no-such-theme"] {
+            assert!(Theme::by_name(name).is_none(), "{name:?}");
+        }
+    }
+
+    fn theme_with_backdrop(color: Rgb) -> Theme {
+        Theme::dark().with_style(
+            sn::IMAGE_BACKDROP,
+            Style::new(Some(color), Some(color), Attributes::empty()),
+        )
+    }
+
+    #[test]
+    fn is_light_thresholds_on_editor_background_luminance() {
+        assert!(theme_with_backdrop((255, 255, 255)).is_light(), "white");
+        assert!(!theme_with_backdrop((0, 0, 0)).is_light(), "black");
+        // Mid grey 128: relative luminance ≈ 0.216, past the
+        // contrast midpoint (≈ 0.179) — light by the documented rule.
+        assert!(theme_with_backdrop((128, 128, 128)).is_light(), "grey 128");
+        // Grey 90: relative luminance ≈ 0.102, below the midpoint — dark.
+        assert!(!theme_with_backdrop((90, 90, 90)).is_light(), "grey 90");
+    }
+
+    #[test]
+    fn is_light_reads_foreground_fallback_and_missing_token_is_dark() {
+        // Foreground-only backdrop token: the renderer prefers the
+        // background and falls back to the foreground; mirror it.
+        let fg_only = Theme::dark().with_style(sn::IMAGE_BACKDROP, Style::fg((255, 255, 255)));
+        assert!(fg_only.is_light(), "fg-only white backdrop");
+        // Token present but colourless -> dark.
+        let colourless = Theme::dark().with_style(sn::IMAGE_BACKDROP, Style::plain());
+        assert!(!colourless.is_light(), "colourless backdrop");
+        // No backdrop token at all -> dark (documented fallback).
+        let bare = Theme {
+            name: "bare".to_owned(),
+            styles: HashMap::new(),
+            fallback_style: Style::plain(),
+        };
+        assert!(!bare.is_light(), "missing backdrop token");
     }
 
     #[test]

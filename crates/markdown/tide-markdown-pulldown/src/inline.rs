@@ -95,21 +95,52 @@ pub(crate) fn append_mapped(
 }
 
 /// Closes the innermost open inline span in the nearest leaf frame.
-pub(crate) fn finish_inline(stack: &mut [Frame], end_byte: ByteOffset) {
+/// `badge_endpoint_host` is the parser's configured badge-endpoint
+/// host for badge recognition.
+pub(crate) fn finish_inline(stack: &mut [Frame], end_byte: ByteOffset, badge_endpoint_host: &str) {
     let Some(frame) = nearest_leaf(stack) else {
         return;
     };
     if let Some(open) = frame.inline_stack.pop() {
+        // Badge recognition (Phase A1): an image whose destination
+        // parses as a shields-style badge URL becomes a `Badge` span
+        // instead. The badge URL moves from `destination` into
+        // `label` (the opaque resolver key — see
+        // `tide_document::InlineKind::Badge`), and `destination`
+        // becomes the enclosing link's destination when this image
+        // sits inside a link (`[![alt](url)](dest)`), else `None`.
+        // The enclosing `Link` span is still emitted separately by
+        // its own close, exactly as for linked images today, so
+        // link queries/activation keep working unchanged. Recognition
+        // uses the parser's configured endpoint host (the default
+        // `img.shields.io` unless overridden).
+        let (kind, destination, label) = if open.kind == InlineKind::Image
+            && open
+                .destination
+                .as_deref()
+                .is_some_and(|url| tide_badge::parse_badge_url(url, badge_endpoint_host).is_some())
+        {
+            let url = open.destination.clone().unwrap_or_default();
+            let link_destination = frame
+                .inline_stack
+                .iter()
+                .rev()
+                .find(|pending| pending.kind == InlineKind::Link)
+                .and_then(|link| link.destination.clone());
+            (InlineKind::Badge, link_destination, Some(url))
+        } else {
+            (open.kind, open.destination.clone(), open.label.clone())
+        };
         frame.inlines.push(InlineSpan {
-            kind: open.kind,
+            kind,
             source: SourceRange {
                 start: open.start,
                 end: end_byte,
             },
             text: open.text,
-            destination: open.destination,
+            destination,
             title: open.title,
-            label: open.label,
+            label,
         });
     }
 }
@@ -180,7 +211,8 @@ pub(crate) fn non_empty(value: &str) -> Option<String> {
 /// fetched.
 pub(crate) struct HtmlTag {
     pub(crate) closing: bool,
-    /// Tag name, lowercased (ASCII-alphabetic only).
+    /// Tag name, lowercased (ASCII-alphabetic start, then
+    /// alphanumerics/`-`, so `h1`–`h6` parse whole).
     pub(crate) name: String,
     /// `(lowercased name, value)` pairs in source order; a valueless
     /// attribute stores `""`.
@@ -214,7 +246,15 @@ pub(crate) fn parse_html_tag(raw: &str) -> Option<HtmlTag> {
         i += 1;
     }
     let name_start = i;
-    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+    // First char alphabetic; subsequent chars may also be digits or
+    // `-` so `h1`–`h6` and hyphenated custom-element names parse as
+    // one name (Phase A2's HTML structurizer relies on this). Inline
+    // handling is unaffected: no whitelisted inline tag name
+    // contains a digit or hyphen.
+    while i < bytes.len()
+        && (bytes[i].is_ascii_alphabetic()
+            || (i > name_start && (bytes[i].is_ascii_digit() || bytes[i] == b'-')))
+    {
         i += 1;
     }
     if i == name_start {
@@ -354,6 +394,36 @@ fn finish_inline_up_to(frame: &mut Frame, kind: InlineKind, end_byte: ByteOffset
     }
 }
 
+/// Appends one `\u{1f}`-separated segment to a `Picture` open
+/// inline's candidate label (see [`InlineKind::Picture`]).
+fn picture_push_segment(open: &mut crate::frame::OpenInline, segment: &str) {
+    match &mut open.label {
+        Some(label) => {
+            label.push('\u{1f}');
+            label.push_str(segment);
+        }
+        None => open.label = Some(segment.to_owned()),
+    }
+}
+
+/// The `label` segment for one inline `<source>` tag:
+/// `dark=<url>` / `light=<url>` from a
+/// `(prefers-color-scheme: …)` media, else `any=<url>`. The URL is
+/// the first `srcset` candidate (or `src`); `None` when neither
+/// yields a URL. Shared with the HTML-block structurizer.
+fn picture_source_segment(tag: &HtmlTag) -> Option<String> {
+    let url = crate::html::first_srcset_url(tag)?;
+    if url.contains('\u{1f}') {
+        return None;
+    }
+    let key = match crate::html::source_scheme(tag.attr("media")) {
+        Some(crate::html::Scheme::Dark) => "dark",
+        Some(crate::html::Scheme::Light) => "light",
+        None => "any",
+    };
+    Some(format!("{key}={url}"))
+}
+
 /// Applies one raw `Event::InlineHtml` tag to the nearest leaf frame:
 /// whitelisted open tags push onto the leaf's inline stack (link/`img`
 /// destinations and titles come from attributes, stored verbatim and
@@ -363,15 +433,101 @@ fn finish_inline_up_to(frame: &mut Frame, kind: InlineKind, end_byte: ByteOffset
 /// including the nearest matching kind. Everything else (unknown
 /// tags, unmatched closes, malformed fragments) is ignored — inner
 /// text events still flow through as plain text.
+///
+/// `<picture>` gets the Phase A2 treatment here too: a bare
+/// `<picture>` is not a pulldown HtmlBlock (it is not a type-6
+/// tag), so it arrives as inline HTML inside a paragraph. The
+/// open tag pushes a `Picture` open inline; `<source>` tags append
+/// scheme-candidate segments to its `label`; the fallback `<img>`
+/// fills its destination/title and appends its alt text (feeding
+/// the picture and any enclosing link, as a plain `<img>` would);
+/// `</picture>` stamps the enclosing link destination (if any)
+/// onto the label and finishes the span. Layout resolves the span
+/// by colour scheme (see `InlineKind::Picture`).
 pub(crate) fn apply_inline_html(
     stack: &mut [Frame],
     source: &str,
     raw: &str,
     range: std::ops::Range<usize>,
+    badge_endpoint_host: &str,
 ) {
     let Some(tag) = parse_html_tag(raw) else {
         return;
     };
+    if tag.name == "picture" {
+        if tag.closing {
+            if let Some(frame) = nearest_leaf(stack) {
+                let link = frame
+                    .inline_stack
+                    .iter()
+                    .rev()
+                    .find(|open| open.kind == InlineKind::Link)
+                    .and_then(|open| open.destination.clone());
+                if let Some(open) = frame
+                    .inline_stack
+                    .iter_mut()
+                    .rev()
+                    .find(|open| open.kind == InlineKind::Picture)
+                    && let Some(link) = link
+                {
+                    picture_push_segment(open, &format!("link={link}"));
+                }
+                finish_inline_up_to(frame, InlineKind::Picture, ByteOffset(range.end));
+            }
+        } else if !tag.self_closing
+            && let Some(frame) = nearest_leaf(stack)
+        {
+            frame.inline_stack.push(crate::frame::OpenInline {
+                kind: InlineKind::Picture,
+                start: ByteOffset(range.start),
+                text: String::new(),
+                destination: None,
+                title: None,
+                label: None,
+            });
+        }
+        return;
+    }
+    if tag.name == "source" && !tag.closing {
+        if let Some(frame) = nearest_leaf(stack)
+            && let Some(open) = frame
+                .inline_stack
+                .iter_mut()
+                .rev()
+                .find(|open| open.kind == InlineKind::Picture)
+        {
+            let segment = picture_source_segment(&tag);
+            if let Some(segment) = segment {
+                picture_push_segment(open, &segment);
+            }
+        }
+        return;
+    }
+    if tag.name == "img"
+        && !tag.closing
+        && let Some(frame) = nearest_leaf(stack)
+        && frame
+            .inline_stack
+            .iter()
+            .any(|open| open.kind == InlineKind::Picture)
+    {
+        // Fallback img inside a `<picture>`: fill the picture open
+        // (first img wins) and append alt text like a plain img,
+        // but do not finish a span — `</picture>` does that.
+        if let Some(open) = frame
+            .inline_stack
+            .iter_mut()
+            .rev()
+            .find(|open| open.kind == InlineKind::Picture)
+            && open.destination.is_none()
+        {
+            open.destination = tag.attr("src").and_then(non_empty);
+            open.title = tag.attr("title").and_then(non_empty);
+        }
+        let alt = tag.attr("alt").unwrap_or("").to_owned();
+        append_mapped(stack, source, &alt, range);
+        return;
+    }
     if tag.closing {
         if let Some(kind) = html_tag_kind(&tag.name)
             && let Some(frame) = nearest_leaf(stack)
@@ -397,7 +553,7 @@ pub(crate) fn apply_inline_html(
                 });
             }
             append_mapped(stack, source, &alt, range.clone());
-            finish_inline(stack, ByteOffset(range.end));
+            finish_inline(stack, ByteOffset(range.end), badge_endpoint_host);
         }
         name => {
             let Some(kind) = html_tag_kind(name) else {
@@ -422,7 +578,7 @@ pub(crate) fn apply_inline_html(
                 });
             }
             if tag.self_closing {
-                finish_inline(stack, ByteOffset(range.end));
+                finish_inline(stack, ByteOffset(range.end), badge_endpoint_host);
             }
         }
     }

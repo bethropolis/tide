@@ -96,6 +96,54 @@ pub enum InlineKind {
     Underline,
     /// `<kbd>key</kbd>` from the safe inline-HTML subset.
     Kbd,
+    /// A shields-style badge image (`![alt](badge-url)`, optionally
+    /// wrapped in a link). Appended last so existing discriminants
+    /// (hashed by `tide-markdown-api` fingerprints) stay stable.
+    ///
+    /// The badge is *parse-local* state, not a resolved spec: this
+    /// core crate deliberately does not depend on the markdown-layer
+    /// `tide-badge` crate. The span carries everything layout needs
+    /// to resolve one later through the app-owned badge resolver:
+    /// [`InlineSpan::label`] holds the badge URL itself (the opaque
+    /// resolver key), [`InlineSpan::destination`] holds the wrapping
+    /// link's destination when the badge is linked (`None` when
+    /// unlinked), and [`InlineSpan::text`] keeps the image alt text.
+    Badge,
+    /// A `<picture>` element from the HTML subset (Phase A2). Appended
+    /// last so existing discriminants stay stable.
+    ///
+    /// Theme-free like every parse-local span: the parser records
+    /// *all* candidates and layout picks one by colour scheme
+    /// (`tide-layout`'s `ColorScheme`). Field encoding:
+    /// [`InlineSpan::destination`] is the fallback `<img src>`,
+    /// [`InlineSpan::text`] is the fallback `<img alt>`,
+    /// [`InlineSpan::title`] is the fallback `<img title>`, and
+    /// [`InlineSpan::label`] holds the scheme candidates the parser
+    /// saw, `\u{1f}`-separated `dark=<url>` / `light=<url>` /
+    /// `any=<url>` segments (from `<source media="(prefers-color-
+    /// scheme: …)">` / media-less `<source>` `srcset`/`src`, first
+    /// URL of each list) plus an optional `link=<url>` segment for an
+    /// enclosing `<a href>`. Layout resolves the span to a `Badge`
+    /// (badge URL) or an `Image` (any other URL) before rendering.
+    Picture,
+}
+
+/// Horizontal alignment of a block's rendered lines within the
+/// content width.
+///
+/// Only HTML-derived blocks carry non-`Left` values (from an
+/// `align` attribute or the `<center>` element; see the pulldown
+/// adapter's HTML subset): Markdown-native syntax has no alignment,
+/// so every block the Markdown parser produces is `Left`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum BlockAlign {
+    /// Lines start at the content edge (the default everywhere).
+    #[default]
+    Left,
+    /// Lines are centred within the content width.
+    Center,
+    /// Lines end at the content edge (right-padded on the left).
+    Right,
 }
 
 /// Checked state of a GFM task-list item (`- [ ]` / `- [x]`).
@@ -141,12 +189,21 @@ pub struct InlineSpan {
     /// Plain text content (markup removed).
     pub text: String,
     /// Link URL or image source; `Some` only for Link/Image spans the
-    /// parser resolved a destination for, `None` for every other kind.
+    /// parser resolved a destination for, `None` for every other kind
+    /// — except `Badge` spans, whose destination is the *wrapping
+    /// link's* destination when the badge is linked (`None` when
+    /// unlinked; the badge URL itself lives in `label`, see `Badge`).
     pub destination: Option<String>,
     /// Link/image title if present; the parser's absent-title empty
     /// string maps to `None`, so `Some("")` never occurs from the adapter.
     pub title: Option<String>,
-    /// Reference/footnote label identity, if any.
+    /// Reference/footnote label identity, if any. For `Badge` spans
+    /// this instead carries the badge URL: the opaque key the layout
+    /// badge resolver looks the current spec up by (usually equal to
+    /// the span's image source, kept as a plain string so this core
+    /// crate stays free of markdown-layer badge types). For
+    /// `Picture` spans it carries the encoded scheme candidates
+    /// (see [`InlineKind::Picture`]).
     pub label: Option<String>,
 }
 
@@ -237,6 +294,10 @@ pub struct Block {
     /// `Some` for parser-stamped blocks; orphan summary/close
     /// blocks outside any open details may carry `None`.
     pub details_id: Option<u64>,
+    /// Horizontal alignment of rendered lines (see [`BlockAlign`]):
+    /// `Left` everywhere except HTML-derived blocks carrying an
+    /// `align` attribute (or `<center>`).
+    pub align: BlockAlign,
     /// Role of this block within its `<details>` element, or `None`
     /// when the block is not part of one. [`DetailsPart::Body`]
     /// requires `details_id.is_some()` (see [`Block::validate`]).
@@ -269,6 +330,7 @@ impl Block {
             quote_level,
             quote_kind,
             details_id: None,
+            align: BlockAlign::default(),
             details_part: None,
         }
     }
@@ -405,6 +467,13 @@ impl Block {
         }
     }
 
+    /// Sets horizontal alignment (see [`BlockAlign`]). Always
+    /// accepted; alignment carries no kind coherence constraint.
+    pub fn set_align(&mut self, align: BlockAlign) -> bool {
+        self.align = align;
+        true
+    }
+
     /// Sets `<details>` membership (`details_id` + `details_part`).
     /// [`DetailsPart::Body`] requires a `Some` id (returns `false`,
     /// unchanged, otherwise); every other combination is stored
@@ -514,6 +583,7 @@ mod tests {
         assert_eq!(block.task, None);
         assert_eq!(block.table_cell, None);
         assert_eq!(block.footnote_label, None);
+        assert_eq!(block.align, BlockAlign::Left, "alignment defaults to Left");
         assert_eq!(block.quote_level, 0, "unquoted blocks start at level 0");
         assert_eq!(block.quote_kind, QuoteKind::Plain);
         assert_eq!(TableAlign::default(), TableAlign::None);

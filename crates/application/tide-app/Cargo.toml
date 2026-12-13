@@ -16,6 +16,7 @@ tide_buffer_api = { workspace = true }
 tide_document = { workspace = true }
 tide_history = { workspace = true }
 tide_layout = { workspace = true }
+tide_badge = { workspace = true }
 tide_session = { workspace = true }
 tide_workspace = { workspace = true }
 tide_hit_test = { workspace = true }
@@ -27,11 +28,17 @@ tide_syntax_api = { workspace = true }
 tide_search_api = { workspace = true }
 tide_explorer = { workspace = true }
 tide_config_model = { workspace = true }
+tide_theme = { workspace = true }
 thiserror = { workspace = true }
+
+[[bench]]
+name = "perf_refresh"
+harness = false
 
 [dev-dependencies]
 tide_buffer_crop = { workspace = true }
 tide_markdown_pulldown = { workspace = true }
+criterion = { workspace = true }
 
 [lints]
 workspace = true

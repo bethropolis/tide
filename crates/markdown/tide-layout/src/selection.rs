@@ -24,12 +24,14 @@ pub(crate) fn apply_selection(line: &mut Line, selection: SourceRange) {
         }
         let mut run: Option<Span> = None;
         let mut flush = |run: &mut Option<Span>| {
-            if let Some(done) = run.take() {
+            if let Some(mut done) = run.take() {
+                done.compact_grapheme_sources();
                 new_spans.push(done);
             }
         };
-        for (i, grapheme) in span.text.graphemes(true).enumerate() {
-            let source = span.grapheme_sources.get(i).copied();
+        let mut sources = span.grapheme_sources.iter();
+        for grapheme in span.text.graphemes(true) {
+            let source = sources.next();
             let selected = source
                 .is_some_and(|range| range.start < selection.end && selection.start < range.end);
             let style = if selected {
@@ -53,6 +55,12 @@ pub(crate) fn apply_selection(line: &mut Line, selection: SourceRange) {
                     created.styles = span.styles.clone();
                 }
                 created.destination = span.destination.clone();
+                // Explicit colours survive the split on every
+                // fragment; the renderer keeps `"selection"` colours
+                // winning over them for selected runs.
+                created.fg = span.fg;
+                created.bg = span.bg;
+                created.bold = span.bold;
                 run = Some(created);
             }
             if let Some(current) = run.as_mut() {
@@ -65,4 +73,37 @@ pub(crate) fn apply_selection(line: &mut Line, selection: SourceRange) {
         flush(&mut run);
     }
     line.spans = new_spans;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tide_types::ByteOffset;
+
+    fn range(start: usize, end: usize) -> SourceRange {
+        SourceRange {
+            start: ByteOffset(start),
+            end: ByteOffset(end),
+        }
+    }
+
+    #[test]
+    fn selection_split_preserves_explicit_colours_on_every_fragment() {
+        let mut line = Line::with_spans(vec![
+            Span::new("abcd", "text", (0..4).map(|i| range(i, i + 1)).collect()).with_colours(
+                Some((10, 20, 30)),
+                Some((40, 50, 60)),
+                true,
+            ),
+        ]);
+        apply_selection(&mut line, range(1, 3));
+        let texts: Vec<&str> = line.spans.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(texts, vec!["a", "bc", "d"]);
+        assert_eq!(line.spans[1].style, "selection");
+        for span in &line.spans {
+            assert_eq!(span.fg, Some((10, 20, 30)), "{span:?}");
+            assert_eq!(span.bg, Some((40, 50, 60)), "{span:?}");
+            assert!(span.bold, "{span:?}");
+        }
+    }
 }

@@ -172,6 +172,56 @@ mod tests {
     }
 
     #[test]
+    fn centered_block_hit_test_accounts_for_pad_offset() {
+        // Phase A2: a centred HTML paragraph at width 20 renders
+        // "Hi" at columns 9..11 (9-cell sourceless pad). Text cells
+        // hit-test to the right source bytes and source->cell
+        // lookup reports the padded columns (the §8 centering
+        // offset test). Convention for pad clicks at this layer:
+        // the pad is sourceless (2c precedent), so `source_at`
+        // treats a pad column like any past-the-end column and
+        // returns the line's last grapheme end; the app's pointer
+        // path (`source_byte_at_cell`) maps pad clicks to the
+        // line's first source byte instead — pinned in tide-app's
+        // HTML-header tests.
+        let source = "<p align=\"center\">Hi</p>\n";
+        let m = model(source, None, 20);
+        let h = source.find("Hi").expect("H byte");
+        assert_eq!(
+            position_of_source(&m, h),
+            Some(CellPosition { line: 0, column: 9 })
+        );
+        assert_eq!(
+            position_of_source(&m, h + 1),
+            Some(CellPosition {
+                line: 0,
+                column: 10
+            })
+        );
+        assert_eq!(source_at(&m, CellPosition { line: 0, column: 9 }), Some(h));
+        assert_eq!(
+            source_at(
+                &m,
+                CellPosition {
+                    line: 0,
+                    column: 10
+                }
+            ),
+            Some(h + 1)
+        );
+        // Documented pad convention at this layer: line end.
+        assert_eq!(
+            source_at(&m, CellPosition { line: 0, column: 0 }),
+            Some(h + 2),
+            "pad click resolves to last grapheme end (sourceless pad)"
+        );
+        assert_eq!(
+            source_at(&m, CellPosition { line: 0, column: 8 }),
+            Some(h + 2)
+        );
+    }
+
+    #[test]
     fn snapped_position_covers_markup_gap_bytes() {
         let source = "a **b** c";
         let m = model(source, None, 40);
@@ -883,5 +933,282 @@ mod tests {
             );
         }
         assert_eq!(index.position_of_source_snapped_indexed(&m, 999), None);
+    }
+
+    /// Slices `full` to absolute lines `[start, end)` the way a
+    /// windowed layout would: `lines` becomes the slice, the
+    /// offset/virtual fields describe it, and image slots keep
+    /// their absolute `line_start`s (only slots starting inside
+    /// the slice are kept, mirroring a layout window).
+    fn slice_model(full: &RenderModel, start: usize, end: usize) -> RenderModel {
+        let mut sliced = full.clone();
+        sliced.lines = full.lines[start..end].to_vec();
+        sliced.line_offset = start;
+        sliced.virtual_line_count = full.lines.len();
+        sliced
+            .images
+            .retain(|slot| slot.line_start >= start && slot.line_start < end);
+        sliced
+    }
+
+    #[test]
+    fn windowed_model_absolute_positions_match_full_model() {
+        // Multi-block fixture at a wrapping width so the slice
+        // starts mid-document with separators inside it.
+        let source = "# Title\n\nAlpha beta gamma delta epsilon zeta.\n\nSecond para here.\n\nThird block **bold** end.";
+        let full = model(source, None, 16);
+        assert!(
+            full.lines.len() >= 6,
+            "fixture wraps: {:?}",
+            full.lines.len()
+        );
+        let offset = 2;
+        let end = full.lines.len() - 1;
+        let sliced = slice_model(&full, offset, end);
+        assert_eq!(sliced.line_offset, offset);
+        assert_eq!(sliced.virtual_line_count(), full.lines.len());
+        assert_eq!(sliced.line_count(), end - offset);
+
+        // Every byte whose exact full-model position lies inside
+        // the slice resolves identically (absolute line) on the
+        // slice, in both directions.
+        let mut checked = 0usize;
+        for byte in 0..source.len() {
+            let Some(pos) = position_of_source(&full, byte) else {
+                continue;
+            };
+            if !(offset..end).contains(&pos.line) {
+                continue;
+            }
+            checked += 1;
+            assert_eq!(
+                position_of_source(&sliced, byte),
+                Some(pos),
+                "byte {byte} source->cell"
+            );
+            assert_eq!(
+                position_of_source_snapped(&sliced, byte),
+                Some(pos),
+                "byte {byte} snapped source->cell"
+            );
+            assert_eq!(
+                source_at(&sliced, pos),
+                source_at(&full, pos),
+                "byte {byte}"
+            );
+            assert_eq!(
+                source_range_at(&sliced, pos),
+                source_range_at(&full, pos),
+                "byte {byte} range"
+            );
+        }
+        assert!(checked > 10, "fixture must exercise slice bytes: {checked}");
+
+        // The indexed lookup agrees with the linear one on the
+        // slice for every byte (the §3.2 guarantee on a slice).
+        let index = SourceIndex::build(&sliced);
+        for byte in 0..=source.len() {
+            assert_eq!(
+                index.position_of_source_snapped_indexed(&sliced, byte),
+                position_of_source_snapped(&sliced, byte),
+                "indexed byte {byte}"
+            );
+        }
+    }
+
+    #[test]
+    fn windowed_model_out_of_slice_lookups_miss_without_clamping() {
+        let source = "hi\n\nbye\n\nlast block here";
+        let full = model(source, None, 40);
+        // Lines: 0 "hi", 1 blank, 2 "bye", 3 blank, 4 "last...".
+        assert_eq!(full.lines.len(), 5, "{full:?}");
+        let sliced = slice_model(&full, 2, 4);
+        assert_eq!(sliced.line_count(), 2);
+
+        // Cell -> source: absolute lines outside the slice miss,
+        // even lines that exist in the virtual document.
+        assert_eq!(
+            source_at(&sliced, CellPosition { line: 0, column: 0 }),
+            None
+        );
+        assert_eq!(
+            source_at(&sliced, CellPosition { line: 1, column: 0 }),
+            None
+        );
+        assert_eq!(
+            source_at(&sliced, CellPosition { line: 4, column: 0 }),
+            None
+        );
+        assert_eq!(
+            source_range_at(&sliced, CellPosition { line: 4, column: 0 }),
+            None
+        );
+        // Inside the slice: exact positions are absolute.
+        let b = source.find('b').expect("b");
+        assert_eq!(
+            source_at(&sliced, CellPosition { line: 2, column: 0 }),
+            Some(b)
+        );
+
+        // Clamped lookup must not fold an out-of-slice line into
+        // the slice (windowed-layout §3.2).
+        assert_eq!(
+            source_at_clamped(&sliced, CellPosition { line: 0, column: 0 }),
+            None,
+            "above the slice"
+        );
+        assert_eq!(
+            source_at_clamped(&sliced, CellPosition { line: 4, column: 3 }),
+            None,
+            "below the slice but inside the virtual document"
+        );
+        assert_eq!(
+            source_at_clamped(
+                &sliced,
+                CellPosition {
+                    line: 99,
+                    column: 99
+                }
+            ),
+            None,
+            "past the virtual end"
+        );
+        // Inside the slice, clamping keeps today's semantics:
+        // past-end column -> last grapheme end; the blank
+        // separator (absolute line 3) -> preceding grapheme end
+        // within the slice.
+        assert_eq!(
+            source_at_clamped(
+                &sliced,
+                CellPosition {
+                    line: 2,
+                    column: 99
+                }
+            ),
+            Some(b + 3)
+        );
+        assert_eq!(
+            source_at_clamped(&sliced, CellPosition { line: 3, column: 0 }),
+            Some(b + 3)
+        );
+
+        // Source -> cell: bytes before the slice do not resolve
+        // exactly; snapped falls to the first materialized
+        // grapheme (absolute line 2) — the documented slice
+        // semantics, pinned so it cannot silently change.
+        let h = source.find('h').expect("h");
+        assert_eq!(position_of_source(&sliced, h), None);
+        assert_eq!(
+            position_of_source_snapped(&sliced, h),
+            Some(CellPosition { line: 2, column: 0 })
+        );
+    }
+
+    #[test]
+    fn windowed_offset_zero_truncated_end_is_still_windowed() {
+        // A window starting at line 0 but ending before the
+        // virtual end is windowed: lines past the slice end miss
+        // instead of clamping to the slice's last line.
+        let source = "hi\n\nbye\n\nlast";
+        let full = model(source, None, 40);
+        let sliced = slice_model(&full, 0, 3);
+        assert_eq!(sliced.line_offset, 0);
+        assert_eq!(
+            source_at_clamped(&sliced, CellPosition { line: 4, column: 0 }),
+            None
+        );
+        assert_eq!(
+            source_at_clamped(
+                &sliced,
+                CellPosition {
+                    line: 99,
+                    column: 0
+                }
+            ),
+            None
+        );
+        // The full model keeps clamping (legacy overshoot test
+        // above covers it; pin the contrast here).
+        assert!(
+            source_at_clamped(
+                &full,
+                CellPosition {
+                    line: 99,
+                    column: 0
+                }
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn windowed_empty_slice_has_no_positions() {
+        let source = "hi\n\nbye";
+        let full = model(source, None, 40);
+        let sliced = slice_model(&full, full.lines.len(), full.lines.len());
+        assert_eq!(sliced.line_count(), 0);
+        assert_eq!(sliced.virtual_line_count(), full.lines.len());
+        assert_eq!(
+            source_at(&sliced, CellPosition { line: 0, column: 0 }),
+            None
+        );
+        assert_eq!(
+            source_at_clamped(&sliced, CellPosition { line: 1, column: 0 }),
+            None
+        );
+        assert_eq!(position_of_source(&sliced, 0), None);
+        assert_eq!(position_of_source_snapped(&sliced, 0), None);
+        let index = SourceIndex::build(&sliced);
+        assert!(index.is_empty());
+        assert_eq!(index.position_of_source_snapped_indexed(&sliced, 0), None);
+    }
+
+    #[test]
+    fn layout_window_model_hit_tests_at_absolute_lines() {
+        // End-to-end slice-1 check: a model produced by
+        // tide-layout's layout_window hit-tests to the same
+        // absolute positions as the full layout.
+        use tide_layout::{HeightIndex, LayoutOptions, layout_window};
+        let source = "First block here.\n\nSecond **bold** block wraps a bit.\n\nThird block.";
+        let doc = PulldownParser::new()
+            .parse(source, Revision::INITIAL)
+            .expect("parse");
+        let opts = LayoutOptions::new(16);
+        let no_dims = |_: &str| None;
+        let index = HeightIndex::build(&doc, source, &opts, &no_dims);
+        let full = model(source, None, 16);
+        assert!(
+            index.unit_count() >= 3,
+            "fixture units: {:?}",
+            index.unit_count()
+        );
+        let window = layout_window(
+            &doc,
+            source,
+            None,
+            opts,
+            None,
+            &index,
+            1..index.unit_count(),
+        );
+        assert!(window.line_offset > 0, "window starts mid-document");
+        assert_eq!(window.virtual_line_count(), full.lines.len());
+        assert_eq!(
+            window.lines,
+            full.lines[window.line_offset..window.line_offset + window.lines.len()],
+            "windowed lines equal the full-model slice"
+        );
+        // Every byte in the windowed units resolves at exactly
+        // its full-model absolute line; bytes in block 0 (not
+        // materialized) do not resolve exactly.
+        let first_byte = source.find("Second").expect("second block");
+        let full_pos = position_of_source(&full, first_byte).expect("full position");
+        assert_eq!(position_of_source(&window, first_byte), Some(full_pos));
+        assert_eq!(source_at(&window, full_pos), Some(first_byte));
+        assert_eq!(
+            position_of_source(&window, 0),
+            None,
+            "block 0 not materialized"
+        );
     }
 }

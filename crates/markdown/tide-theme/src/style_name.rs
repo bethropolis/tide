@@ -62,6 +62,14 @@ pub const STRIKETHROUGH: &str = "strikethrough";
 pub const INLINE_CODE: &str = "inline_code";
 /// Image placeholder / alt text.
 pub const IMAGE: &str = "image";
+/// Backdrop approximated from the terminal background, used only to
+/// composite partially-transparent image pixels (anti-aliased edges)
+/// in the image-slot renderer; fully transparent pixels instead let
+/// the terminal's real background show through (cell reset), and
+/// opaque pixels are drawn unblended. The token's colour is carried
+/// in both foreground and background (renderers should prefer the
+/// background, falling back to the foreground).
+pub const IMAGE_BACKDROP: &str = "image_backdrop";
 /// Blockquote accent bar.
 pub const QUOTE_BAR: &str = "quote_bar";
 /// GitHub-style alert: note.
@@ -136,6 +144,14 @@ pub const ICON_IMAGE: &str = "icon_image";
 pub const ICON_DOC: &str = "icon_doc";
 /// Explorer icon: anything else.
 pub const ICON_DEFAULT: &str = "icon_default";
+/// Empty-state ("Tide" landing block) title.
+pub const EMPTY_TITLE: &str = "empty_title";
+/// Empty-state tagline under the title.
+pub const EMPTY_TAGLINE: &str = "empty_tagline";
+/// Empty-state / help-overlay key column.
+pub const EMPTY_KEY: &str = "empty_key";
+/// Empty-state hint descriptions and dim footer.
+pub const EMPTY_HINT: &str = "empty_hint";
 
 /// Syntax token: keywords. (`tide_syntax_api::style::KEYWORD`.)
 pub const KEYWORD: &str = "keyword";

@@ -29,19 +29,6 @@ impl IgnoreWalker {
     }
 }
 
-fn map_ignore_error(root: &Path, err: ignore::Error) -> WalkError {
-    let path = match &err {
-        ignore::Error::WithPath { path, .. } => path.clone(),
-        ignore::Error::Loop { child, .. } => child.clone(),
-        _ => root.to_path_buf(),
-    };
-    let message = err.to_string();
-    match err.into_io_error() {
-        Some(io_err) => WalkError::from_io(path, io_err),
-        None => WalkError::Other { path, message },
-    }
-}
-
 fn kind_of(file_type: fs::FileType) -> FileKind {
     if file_type.is_dir() {
         FileKind::Directory
@@ -99,13 +86,23 @@ impl Walker for IgnoreWalker {
 
         let mut entries = Vec::new();
         for result in builder.build() {
-            let entry = result.map_err(|e| map_ignore_error(root, e))?;
+            // B11: a mid-traversal failure (one unreadable
+            // subdirectory — common under macOS-protected folders —
+            // a vanishing entry, a symlink loop child) skips that
+            // entry and continues with the rest of the tree instead
+            // of aborting the whole walk into a flat fallback. The
+            // root itself is still validated up front
+            // (`root_metadata` above), so a missing root errors.
+            let Ok(entry) = result else {
+                continue;
+            };
             if let Some(err) = entry.error()
                 && !err.is_partial()
             {
-                // Soft (partial) ignore-file errors do not abort the
-                // walk; anything else does.
-                return Err(map_ignore_error(root, err.clone()));
+                // Non-partial per-entry errors skip just this entry;
+                // partial (ignore-file) errors keep the entry, as
+                // before.
+                continue;
             }
             let depth = entry.depth();
             if depth == 0 {
@@ -510,5 +507,39 @@ mod tests {
                 "root itself must not be yielded: {entry:?}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_subdirectory_is_skipped_not_fatal() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let walker = IgnoreWalker::new();
+        let dir = TempDir::new("unreadable");
+        fs::write(dir.path.join("keep.txt"), b"x").expect("write keep");
+        let secret = dir.path.join("secret");
+        fs::create_dir(&secret).expect("mkdir secret");
+        fs::write(secret.join("hidden.txt"), b"x").expect("write hidden");
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+        if fs::read_dir(&secret).is_ok() {
+            // Permission bits are not enforced for this process
+            // (e.g. running as root): nothing to prove here.
+            fs::set_permissions(&secret, fs::Permissions::from_mode(0o700)).expect("chmod back");
+            return;
+        }
+
+        let entries = walker
+            .walk(&dir.path, &WalkOptions::default())
+            .expect("walk must survive one unreadable subdirectory");
+
+        // Restore permissions so TempDir cleanup can remove the tree.
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o700)).expect("chmod back");
+
+        let rel = rel_paths(&dir.path, &entries);
+        assert!(rel.contains(&"keep.txt".to_string()), "got {rel:?}");
+        assert!(
+            !rel.iter().any(|p| p.contains("hidden.txt")),
+            "unreadable contents stay out: {rel:?}"
+        );
     }
 }

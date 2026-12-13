@@ -75,18 +75,54 @@ struct ListCtx {
     next_number: u64,
 }
 
+/// Parse-local counters seeded before a (possibly windowed) run
+/// (design §3.4 step 2). A whole-document parse uses the default;
+/// a windowed parse seeds from the pre-edit document's prefix blocks
+/// so table/details ordinals continue the sequence a whole parse
+/// would have produced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WindowSeed {
+    /// Next `table_id` to assign (whole-parse ids start at 0).
+    pub(crate) next_table_id: u32,
+    /// Next `<details>` id to assign (whole-parse ids start at 1).
+    pub(crate) details_next_id: u64,
+}
+
+impl Default for WindowSeed {
+    fn default() -> Self {
+        Self {
+            next_table_id: 0,
+            details_next_id: 1,
+        }
+    }
+}
+
 /// Runs the parser over `source`, producing the semantic [`Document`].
-pub(crate) fn run(source: &str, revision: Revision, options: pulldown_cmark::Options) -> Document {
+/// `badge_endpoint_host` is the parser's configured badge-endpoint
+/// host, threaded to every badge-recognition site (inline finish,
+/// inline HTML, HTML emission).
+pub(crate) fn run(
+    source: &str,
+    revision: Revision,
+    options: pulldown_cmark::Options,
+    seed: WindowSeed,
+    badge_endpoint_host: &str,
+) -> Document {
     let parser = Parser::new_ext(source, options);
     let mut document = Document::new(revision);
     let mut stack: Vec<Frame> = Vec::new();
     let mut lists: Vec<ListCtx> = Vec::new();
     let mut tables: Vec<TableCtx> = Vec::new();
-    // Next table ordinal for this parse (see `TableCtx::table_id`).
-    let mut next_table_id: u32 = 0;
-    // Open-`<details>` stack/id counter, advanced at leaf emission
-    // (see `emit::blocks_from_frame`).
-    let mut details = emit::DetailsState::default();
+    // Open-`<details>` stack/id counter plus the shared next table
+    // ordinal, advanced at leaf emission
+    // (see `emit::blocks_from_frame`); both seeded for windowed
+    // parses (see `WindowSeed`). The open stack starts empty
+    // because a safe window start has nothing open.
+    let mut details = emit::DetailsState {
+        next_id: seed.details_next_id.max(1),
+        next_table_id: seed.next_table_id,
+        ..emit::DetailsState::default()
+    };
 
     for (event, range) in parser.into_offset_iter() {
         match event {
@@ -197,8 +233,8 @@ pub(crate) fn run(source: &str, revision: Revision, options: pulldown_cmark::Opt
                     Tag::Table(alignments) => {
                         // pulldown 0.13: `Tag::Table(Vec<Alignment>)`
                         // carries one alignment per column, in order.
-                        let table_id = next_table_id;
-                        next_table_id = next_table_id.saturating_add(1);
+                        let table_id = details.next_table_id;
+                        details.next_table_id = details.next_table_id.saturating_add(1);
                         tables.push(TableCtx {
                             alignments: alignments.into_iter().map(to_table_align).collect(),
                             in_head: false,
@@ -299,7 +335,7 @@ pub(crate) fn run(source: &str, revision: Revision, options: pulldown_cmark::Opt
                 | TagEnd::Strikethrough
                 | TagEnd::Link
                 | TagEnd::Image => {
-                    inline::finish_inline(&mut stack, ByteOffset(range.end));
+                    inline::finish_inline(&mut stack, ByteOffset(range.end), badge_endpoint_host);
                     stack.pop();
                 }
                 TagEnd::List(_) => {
@@ -321,8 +357,13 @@ pub(crate) fn run(source: &str, revision: Revision, options: pulldown_cmark::Opt
                 }
                 _ => {
                     if let Some(frame) = stack.pop() {
-                        let mut blocks =
-                            emit::blocks_from_frame(frame, ByteOffset(range.end), &mut details);
+                        let mut blocks = emit::blocks_from_frame(
+                            frame,
+                            ByteOffset(range.end),
+                            &mut details,
+                            source,
+                            badge_endpoint_host,
+                        );
                         document.blocks.append(&mut blocks);
                     }
                 }
@@ -356,7 +397,13 @@ pub(crate) fn run(source: &str, revision: Revision, options: pulldown_cmark::Opt
                 inline::append_mapped(&mut stack, source, "\n", range.clone());
             }
             Event::InlineHtml(raw) => {
-                inline::apply_inline_html(&mut stack, source, &raw, range.clone());
+                inline::apply_inline_html(
+                    &mut stack,
+                    source,
+                    &raw,
+                    range.clone(),
+                    badge_endpoint_host,
+                );
             }
             Event::FootnoteReference(label) => {
                 // Keep the reference visible in the plain text (as its

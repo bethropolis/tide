@@ -3,7 +3,7 @@
 //! words. Table padding is applied by [`crate::tables`].
 
 use tide_document::{Block, BlockKind, QuoteKind};
-use tide_render_model::Line;
+use tide_render_model::{Line, Rgb};
 use tide_types::{ByteOffset, SourceRange};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -20,8 +20,17 @@ struct Word {
     sources: Vec<SourceRange>,
     /// Composed style stack per grapheme, parallel to `sources`.
     styles: Vec<Vec<String>>,
+    /// Explicit colours/bold per grapheme (badge pill segments),
+    /// parallel to `styles`; `(None, None, false)` everywhere else.
+    colours: Vec<(Option<Rgb>, Option<Rgb>, bool)>,
     /// Link/image destination per grapheme, parallel to `sources`.
     destinations: Vec<Option<String>>,
+    /// Badge pill word: never pre-split when wider than a line, and
+    /// no synthetic joining space is drawn before it (the pill's
+    /// own padding separates it). The greedy packer still charges
+    /// the usual joining cell in its width accounting, mirroring
+    /// the height estimator exactly.
+    unbreakable: bool,
     /// Style stack of the single joining space emitted before this
     /// word (the stack of the source whitespace grapheme preceding
     /// it), if any.
@@ -42,6 +51,18 @@ struct InputGrapheme {
     source: Option<SourceRange>,
     styles: Vec<String>,
     destination: Option<String>,
+    /// Explicit colours/bold (badge pill segments); defaults
+    /// everywhere else.
+    fg: Option<Rgb>,
+    bg: Option<Rgb>,
+    bold: bool,
+    /// Part of a badge pill: whitespace graphemes here are pill
+    /// padding, not word separators, and every grapheme maps to
+    /// the badge's whole source range.
+    badge: bool,
+    /// First grapheme of a badge pill: forces a word boundary
+    /// before the pill (and between consecutive pills).
+    badge_start: bool,
 }
 
 /// Blockquote ancestry driving prefix bars: blockquote-paragraph
@@ -114,48 +135,43 @@ fn rendered_list_prefix(raw_prefix: &str, depth: u8) -> String {
 }
 
 /// Display width of a prefix segment list.
-fn segments_width(segments: &[(String, String)]) -> usize {
+pub(crate) fn segments_width(segments: &[(String, String)]) -> usize {
     segments
         .iter()
         .map(|(text, _)| text.graphemes(true).map(grapheme_width).sum::<usize>())
         .sum()
 }
 
-pub(crate) fn rendered_lines(
-    block: &Block,
-    opts: &LayoutOptions,
-    table_column_width: Option<usize>,
-    suppress_quote_prefix: bool,
-) -> Vec<Line> {
-    let width = opts.width.max(1);
-    // Base body style: headings keep headingN even inside a quote,
-    // blockquote paragraphs stay "blockquote", list bodies are plain
-    // text, table cells are "table" (header graphemes append
-    // "table_header" in `grapheme_render_styles`).
-    let body_style_owned = style_name(&block.kind);
-    let body_style = body_style_owned.as_str();
-    // Fallback style for synthetic spans (empty lines, table padding)
-    // where the old single-style code used the header style itself.
-    let fallback_style: &str = if block.table_cell.is_some_and(|info| info.header) {
-        "table_header"
-    } else {
-        body_style
-    };
-    let task_style = task_marker_style(block);
-    let table_pad = table_column_width.map(|width| TablePad {
-        width,
-        align: block.table_cell.map(|info| info.align).unwrap_or_default(),
-    });
+/// The prefix segments a rendered block's lines carry: quote bars
+/// (with an alert label on the first line only) and any list marker,
+/// for the first line and for continuation lines, plus the
+/// continuation width in cells. Extracted (slice 0) so a future
+/// width-only height estimator can share this exact construction
+/// instead of re-deriving prefix widths.
+pub(crate) struct PrefixSegments {
+    pub(crate) first: Vec<(String, String)>,
+    pub(crate) continuation: Vec<(String, String)>,
+    pub(crate) continuation_width: usize,
+}
 
-    // Prefix segments (text, style) for the first line and for
-    // continuation lines. Quote bars lead whenever the block is
-    // quoted (blockquote paragraphs and any stamped block); alerts
-    // add their label to the first line only. List markers follow
-    // the bars. Headings have no marker prefix.
-    // Table-grid cells suppress the quote prefix (and any alert
-    // label): the grid draws the quote bars itself, once, outside
-    // the bordered table, so wrapping at the column width must not
-    // also reserve cells for per-cell bars.
+/// `(first_line_prefix_width, continuation_prefix_width)` in cells
+/// for `block` — the width-only view of [`prefix_segments`], shared
+/// by [`rendered_lines`] (which derives its widths from the same
+/// segment construction) and the height estimator in
+/// `crate::height`, so the two cannot drift on quote bars, alert
+/// labels, or list markers (windowed-layout §4.1).
+pub(crate) fn prefix_widths(block: &Block, suppress_quote_prefix: bool) -> (usize, usize) {
+    let prefixes = prefix_segments(block, suppress_quote_prefix);
+    prefix_widths_of(&prefixes)
+}
+
+/// [`prefix_widths`] for already-built [`PrefixSegments`] (the
+/// [`rendered_lines`] path, which needs the segments themselves).
+pub(crate) fn prefix_widths_of(prefixes: &PrefixSegments) -> (usize, usize) {
+    (segments_width(&prefixes.first), prefixes.continuation_width)
+}
+
+pub(crate) fn prefix_segments(block: &Block, suppress_quote_prefix: bool) -> PrefixSegments {
     let (quote_level, quote_kind) = if suppress_quote_prefix {
         (0, QuoteKind::Plain)
     } else {
@@ -203,7 +219,98 @@ pub(crate) fn rendered_lines(
         }
         continuation_width += list_continuation;
     }
-    let prefix_width = segments_width(&first_segments);
+    PrefixSegments {
+        first: first_segments,
+        continuation: cont_segments,
+        continuation_width,
+    }
+}
+
+/// Leading alignment pad for one rendered line: `Center` splits
+/// the slack with the smaller half on the left (the table-cell
+/// convention), `Right` pads the whole slack on the left, `Left`
+/// pads nothing. The pad span is *sourceless* (zero grapheme
+/// sources), exactly like the content `left_padding` span added
+/// by `finish_unit_lines` (2c): hit-testing accounts for its cells
+/// and lands on real graphemes by their sources, and the app's
+/// pointer path resolves a click inside the pad to the line's
+/// first source byte. `width` is the content width (the width
+/// `rendered_lines` wrapped at).
+pub(crate) fn apply_block_align(
+    lines: &mut [Line],
+    align: tide_document::BlockAlign,
+    width: usize,
+    style: &str,
+) {
+    if align == tide_document::BlockAlign::Left {
+        return;
+    }
+    for line in lines.iter_mut() {
+        let line_width: usize = line.text().graphemes(true).map(grapheme_width).sum();
+        let slack = width.saturating_sub(line_width);
+        let left = match align {
+            tide_document::BlockAlign::Center => slack / 2,
+            tide_document::BlockAlign::Right => slack,
+            tide_document::BlockAlign::Left => 0,
+        };
+        if left > 0 {
+            line.spans.insert(
+                0,
+                crate::spans::make_span(" ".repeat(left), style, Vec::new()),
+            );
+        }
+    }
+}
+
+pub(crate) fn rendered_lines(
+    block: &Block,
+    opts: &LayoutOptions,
+    table_column_width: Option<usize>,
+    suppress_quote_prefix: bool,
+) -> Vec<Line> {
+    // `<picture>` spans resolve here (theme choice by scheme) so
+    // every rendered path — including table cells — sees plain
+    // Badge/Image spans.
+    let resolved = crate::badge::resolve_pictures(block, opts.color_scheme);
+    let block = resolved.as_ref();
+    let width = opts.width.max(1);
+    // Base body style: headings keep headingN even inside a quote,
+    // blockquote paragraphs stay "blockquote", list bodies are plain
+    // text, table cells are "table" (header graphemes append
+    // "table_header" in `grapheme_render_styles`).
+    let body_style_owned = style_name(&block.kind);
+    let body_style = body_style_owned.as_str();
+    // Fallback style for synthetic spans (empty lines, table padding)
+    // where the old single-style code used the header style itself.
+    let fallback_style: &str = if block.table_cell.is_some_and(|info| info.header) {
+        "table_header"
+    } else {
+        body_style
+    };
+    let task_style = task_marker_style(block);
+    let table_pad = table_column_width.map(|width| TablePad {
+        width,
+        align: block.table_cell.map(|info| info.align).unwrap_or_default(),
+    });
+
+    // Prefix segments (text, style) for the first line and for
+    // continuation lines. Quote bars lead whenever the block is
+    // quoted (blockquote paragraphs and any stamped block); alerts
+    // add their label to the first line only. List markers follow
+    // the bars. Headings have no marker prefix.
+    // Table-grid cells suppress the quote prefix (and any alert
+    // label): the grid draws the quote bars itself, once, outside
+    // the bordered table, so wrapping at the column width must not
+    // also reserve cells for per-cell bars.
+    let prefixes = prefix_segments(block, suppress_quote_prefix);
+    let (prefix_width, continuation_width) = prefix_widths_of(&prefixes);
+    let first_segments = prefixes.first;
+    let cont_segments = prefixes.continuation;
+    // Full content width available to a word on its own line; also
+    // the badge pill width budget (render_badge shrinks to fit).
+    let avail_full = width
+        .saturating_sub(prefix_width.max(continuation_width))
+        .max(1);
 
     // Tokenize into words with their per-grapheme sources, styles,
     // and destinations. Styles and destinations are resolved per
@@ -223,6 +330,11 @@ pub(crate) fn rendered_lines(
                 styles: grapheme_render_styles(block, i, grapheme, source, body_style, task_style),
                 destination: grapheme_destination(block, source),
                 source,
+                fg: None,
+                bg: None,
+                bold: false,
+                badge: false,
+                badge_start: false,
             }
         })
         .collect();
@@ -234,6 +346,83 @@ pub(crate) fn rendered_lines(
         };
         input[0].text = glyph.to_owned();
         input.drain(1..3);
+    }
+
+    // Badge pills: each `Badge` inline's alt-text graphemes are
+    // replaced by the pill's segment graphemes (every one mapping
+    // to the badge's whole source range), inserted at the first
+    // covered grapheme — or at the span's position for an
+    // empty-alt badge. Unresolvable badges (no key, or a key that
+    // does not parse and is unknown to the resolver) keep their
+    // alt-text graphemes untouched. Placements are computed
+    // against the post-task-collapse sequence the tokenizer below
+    // consumes, shared with the height estimator via
+    // `crate::badge::placements`.
+    if block
+        .inlines
+        .iter()
+        .any(|span| span.kind == tide_document::InlineKind::Badge)
+    {
+        let sources: Vec<Option<SourceRange>> = input.iter().map(|entry| entry.source).collect();
+        let placements = crate::badge::placements(block, &sources);
+        let resolver = opts.badge_resolver.as_deref();
+        let mut pills_at: std::collections::HashMap<usize, Vec<Vec<InputGrapheme>>> =
+            std::collections::HashMap::new();
+        let mut covered: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        for placement in &placements {
+            let span = &block.inlines[placement.span_index];
+            let Some(segments) = crate::badge::segments_for(resolver, span, avail_full) else {
+                continue;
+            };
+            covered.extend(placement.covered.iter().copied());
+            let mut pill: Vec<InputGrapheme> = Vec::new();
+            let mut styles = vec![body_style.to_owned(), "badge".to_owned()];
+            if span.destination.is_some() {
+                styles.push("link".to_owned());
+            }
+            let mut first = true;
+            for segment in &segments {
+                for grapheme in segment.text.graphemes(true) {
+                    pill.push(InputGrapheme {
+                        text: grapheme.to_owned(),
+                        source: Some(span.source),
+                        styles: styles.clone(),
+                        destination: span.destination.clone(),
+                        fg: Some(segment.fg),
+                        bg: Some(segment.bg),
+                        bold: segment.bold,
+                        badge: true,
+                        badge_start: first,
+                    });
+                    first = false;
+                }
+            }
+            pills_at.entry(placement.at).or_default().push(pill);
+        }
+        if !pills_at.is_empty() {
+            let mut expanded: Vec<InputGrapheme> = Vec::with_capacity(input.len());
+            for (index, entry) in input.into_iter().enumerate() {
+                if let Some(pills) = pills_at.remove(&index) {
+                    for pill in pills {
+                        expanded.extend(pill);
+                    }
+                }
+                if !covered.contains(&index) {
+                    expanded.push(entry);
+                }
+            }
+            // Pills inserted at the very end (empty-alt badge after
+            // the last grapheme): any remaining entries are keyed
+            // at or past the original length, in placement order.
+            let mut tail: Vec<(usize, Vec<Vec<InputGrapheme>>)> = pills_at.into_iter().collect();
+            tail.sort_by_key(|(at, _)| *at);
+            for (_, pills) in tail {
+                for pill in pills {
+                    expanded.extend(pill);
+                }
+            }
+            input = expanded;
+        }
     }
 
     // Whitespace graphemes are dropped (words are rejoined with single
@@ -249,28 +438,46 @@ pub(crate) fn rendered_lines(
     let mut current_leading_styles: Option<Vec<String>> = None;
     let mut current_leading_source: Option<SourceRange> = None;
     let mut current_leading_destination: Option<String> = None;
+    // Whether `current` is a badge pill word: a pill is a word
+    // boundary on both sides (before its first grapheme and before
+    // the first prose grapheme after it), and its internal padding
+    // spaces are content, not separators.
+    let mut current_is_badge = false;
     for entry in input {
-        if matches!(entry.text.as_str(), " " | "\n" | "\r\n" | "\r" | "\t") {
+        if !entry.badge && matches!(entry.text.as_str(), " " | "\n" | "\r\n" | "\r" | "\t") {
             if !current.text.is_empty() {
                 current.leading_space_styles = current_leading_styles.take();
                 current.leading_space_source = current_leading_source.take();
                 current.leading_space_destination = current_leading_destination.take();
                 words.push(std::mem::take(&mut current));
+                current_is_badge = false;
                 pending_sep_styles = Some(entry.styles);
                 pending_sep_source = entry.source;
                 pending_sep_destination = Some(entry.destination);
             }
             continue;
         }
+        if !current.text.is_empty() && (entry.badge_start || (!entry.badge && current_is_badge)) {
+            current.leading_space_styles = current_leading_styles.take();
+            current.leading_space_source = current_leading_source.take();
+            current.leading_space_destination = current_leading_destination.take();
+            words.push(std::mem::take(&mut current));
+            current_is_badge = false;
+        }
         if current.text.is_empty() {
             current_leading_styles = pending_sep_styles.take();
             current_leading_source = pending_sep_source.take();
             current_leading_destination = pending_sep_destination.take().flatten();
+            current_is_badge = entry.badge;
+        }
+        if entry.badge {
+            current.unbreakable = true;
         }
         current.width += grapheme_width(&entry.text);
         current.text.push_str(&entry.text);
         current.styles.push(entry.styles);
         current.destinations.push(entry.destination);
+        current.colours.push((entry.fg, entry.bg, entry.bold));
         if let Some(source) = entry.source {
             current.sources.push(source);
         }
@@ -325,7 +532,10 @@ pub(crate) fn rendered_lines(
         // carrying the whitespace grapheme's own source when known).
         let mut styled: Vec<StyledGrapheme> = Vec::new();
         for (i, word) in line_words.iter().enumerate() {
-            if i > 0 {
+            // No synthetic joining space before a badge pill: its
+            // own padding separates it (the packer still charged
+            // the joining cell above — see `Word::unbreakable`).
+            if i > 0 && !word.unbreakable {
                 let at = word.sources.first().map_or(block_start, |s| s.start);
                 styled.push(StyledGrapheme {
                     text: " ".to_owned(),
@@ -335,9 +545,13 @@ pub(crate) fn rendered_lines(
                         .unwrap_or_else(|| vec![fallback_style.to_owned()]),
                     source: word.leading_space_source.unwrap_or(SourceRange::point(at)),
                     destination: word.leading_space_destination.clone(),
+                    fg: None,
+                    bg: None,
+                    bold: false,
                 });
             }
             for (gi, grapheme) in word.text.graphemes(true).enumerate() {
+                let (fg, bg, bold) = word.colours.get(gi).copied().unwrap_or((None, None, false));
                 styled.push(StyledGrapheme {
                     text: grapheme.to_owned(),
                     styles: word
@@ -351,6 +565,9 @@ pub(crate) fn rendered_lines(
                         .copied()
                         .unwrap_or(SourceRange::point(block_start)),
                     destination: word.destinations.get(gi).cloned().unwrap_or(None),
+                    fg,
+                    bg,
+                    bold,
                 });
             }
         }
@@ -359,13 +576,12 @@ pub(crate) fn rendered_lines(
     };
 
     // Pre-split words wider than a full line into grapheme chunks so the
-    // greedy pass below never needs hard-wrapping mid-line.
-    let avail_full = width
-        .saturating_sub(prefix_width.max(continuation_width))
-        .max(1);
+    // greedy pass below never needs hard-wrapping mid-line. Badge
+    // pills are exempt: `render_badge` already shrank them to the
+    // budget, and a pill must never split across lines.
     let mut chunks: Vec<Word> = Vec::new();
     for word in words {
-        if word.width <= avail_full {
+        if word.width <= avail_full || word.unbreakable {
             chunks.push(word);
             continue;
         }
@@ -394,6 +610,9 @@ pub(crate) fn rendered_lines(
             if let Some(destination) = word.destinations.get(i) {
                 chunk.destinations.push(destination.clone());
             }
+            chunk
+                .colours
+                .push(word.colours.get(i).copied().unwrap_or((None, None, false)));
             if let Some(source) = word.sources.get(i) {
                 chunk.sources.push(*source);
             }
@@ -437,8 +656,14 @@ pub(crate) fn rendered_lines(
         fallback_style,
         opts.tab_width,
     );
-    match table_pad {
+    let mut lines = match table_pad {
         Some(pad) => pad_table_lines(lines, block, pad, fallback_style, width),
         None => lines,
-    }
+    };
+    // Block alignment (HTML `align`): centre/right-pad each line
+    // within the content width. Table cells are always Left here
+    // (column alignment is applied by the table grid), and the
+    // wordless early return above has no content to align.
+    apply_block_align(&mut lines, block.align, width, fallback_style);
+    lines
 }

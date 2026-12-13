@@ -20,6 +20,29 @@ It requires a Nerd Font as the terminal font (e.g. an OpenMonoNerd bundle); set
 `render`/`save` write the key like the other known keys, and the overlay loaders
 treat an absent key as "keep the base value".
 
+`[editor] copy_on_select` (default **true** via `DEFAULT_COPY_ON_SELECT`, so
+files without the key parse as `true`) makes finishing a mouse selection copy
+it automatically; set `copy_on_select = false` to require an explicit
+`Ctrl+C`/`y`. `render`/`save` write the key like the other known keys, and the
+overlay loaders treat an absent key as "keep the base value".
+
+`[editor] svg_background` (default `"theme"` via `DEFAULT_SVG_BACKGROUND`) is always
+written by `render`/`save` and merged by the overlay loaders like the other editor keys.
+Accepted values are `theme`/`white`/`black` (case-insensitive) or `#rrggbb`; anything else
+is a validation error (`editor.svg_background`).
+
+`[badges]` keys (`mode` default `"strict"`, `endpoint` default
+`"https://img.shields.io"`, `allow_hosts` default `[]`, `cache_ttl_secs` default
+3600) are always written by `render`/`save` and merged by the overlay loaders like
+the other keys. Invalid modes, non-https endpoints, and non-hostname
+`allow_hosts` entries are validation errors (`badges.mode` / `badges.endpoint` /
+`badges.allow_hosts`).
+
+`[editor] max_markdown_bytes` (default 16 MiB via `DEFAULT_MAX_MARKDOWN_BYTES`) is
+always written by `render`/`save` and merged by the overlay loaders like the other
+editor keys; `0` is a validation error. Larger Markdown files open as plain,
+read-only source.
+
 `[editor] image_mode` (default `"auto"` via `DEFAULT_IMAGE_MODE`; recognised
 `auto`/`halfblock`/`card`, unknown values treated as `auto` by consumers) is always
 written by `render`/`save` — the one deliberate change to default render output —

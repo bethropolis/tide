@@ -17,7 +17,7 @@ pub mod width;
 
 pub use grapheme::{
     byte_range_of_graphemes, byte_to_grapheme, grapheme_at_byte, grapheme_count, grapheme_to_byte,
-    next_grapheme_boundary, prev_grapheme_boundary,
+    next_grapheme_boundary, prev_grapheme_boundary, snap_down_to_grapheme_boundary,
 };
 pub use tide_types::{ByteOffset, CellColumn, GraphemeIndex};
 pub use width::{

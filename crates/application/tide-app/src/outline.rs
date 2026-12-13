@@ -9,7 +9,7 @@ use tide_render_model::{OutlineItem, PaletteBox, palette_box, visible_window};
 use tide_terminal_api::{KeyCode, KeyEvent};
 
 use crate::App;
-use crate::types::{Action, AppError, OutlineState};
+use crate::types::{Action, AppError, FileKind, OutlineState};
 
 impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// Opens the outline picker over the document headings, closing the
@@ -20,6 +20,13 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// the cursor (else the first entry). With no headings the outline
     /// stays closed and the status line says so.
     pub(crate) fn open_outline(&mut self) -> Action {
+        // B08: code files have no Markdown headings (their document
+        // is empty — see `refresh`); say so instead of the generic
+        // "No headings" (and never list `#` comment lines).
+        if self.file_kind == FileKind::Code {
+            self.status = "Outline not available for code files".to_owned();
+            return Action::Redraw;
+        }
         let mut items = Vec::new();
         let mut sources = Vec::new();
         for block in &self.document.blocks {

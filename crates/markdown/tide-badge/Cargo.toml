@@ -1,0 +1,17 @@
+[package]
+name = "tide-badge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "tide_badge"
+path = "src/lib.rs"
+
+[dependencies]
+tide_theme = { workspace = true }
+tide_text = { workspace = true }
+
+[lints]
+workspace = true

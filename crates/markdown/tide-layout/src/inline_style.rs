@@ -33,18 +33,24 @@ fn is_task_marker_grapheme(
 }
 
 /// Link/image destination for one grapheme of a rendered block: the
-/// destination of the first destined Link/Image inline span whose
-/// source contains the grapheme's source, else `None`. Mirrors the
-/// containment test in [`grapheme_render_styles`] (footnote
-/// references carry no destination, so they never contribute one).
+/// destination of the first destined Link/Image/Badge inline span
+/// whose source contains the grapheme's source, else `None`.
+/// Mirrors the containment test in [`grapheme_render_styles`]
+/// (footnote references carry no destination, so they never
+/// contribute one; a `Badge` span's destination is its wrapping
+/// link's, which is exactly what its pill graphemes should carry —
+/// badge spans finish before their enclosing `Link`, so they are
+/// found first and stay innermost).
 pub(crate) fn grapheme_destination(block: &Block, source: Option<SourceRange>) -> Option<String> {
     let source = source?;
     block
         .inlines
         .iter()
         .find(|span| {
-            matches!(span.kind, InlineKind::Link | InlineKind::Image)
-                && span.destination.is_some()
+            matches!(
+                span.kind,
+                InlineKind::Link | InlineKind::Image | InlineKind::Badge | InlineKind::Picture
+            ) && span.destination.is_some()
                 && span.source.start <= source.start
                 && source.end <= span.source.end
         })
@@ -57,7 +63,9 @@ pub(crate) fn grapheme_destination(block: &Block, source: Option<SourceRange>) -
 /// `[body_style] + [kind styles for every covering inline, in
 /// `block.inlines` order]`, where Emphasis→`"emphasis"`,
 /// Strong→`"strong"`, Strikethrough→`"strikethrough"`,
-/// Code→`"inline_code"`, Image→`"image"`, Link→`"link"`,
+/// Code→`"inline_code"`, Image→`"image"`, Badge→`"badge"` (only on
+/// the alt-text fallback path — a rendered pill carries its own
+/// styles from `rendered.rs`), Link→`"link"`,
 /// Underline→`"underline"`, Kbd→`"kbd"`, and
 /// FootnoteReference→`"footnote"`. Link/footnote styles are deferred
 /// after every other covering inline's style (keeping their relative
@@ -91,6 +99,10 @@ pub(crate) fn grapheme_render_styles(
                     InlineKind::Strikethrough => styles.push("strikethrough".to_owned()),
                     InlineKind::Code => styles.push("inline_code".to_owned()),
                     InlineKind::Image => styles.push("image".to_owned()),
+                    // Unresolved pictures (layout resolves them to
+                    // Image/Badge before rendering) style like images.
+                    InlineKind::Picture => styles.push("image".to_owned()),
+                    InlineKind::Badge => styles.push("badge".to_owned()),
                     InlineKind::Link => deferred.push("link"),
                     InlineKind::FootnoteReference => deferred.push("footnote"),
                     InlineKind::Underline => styles.push("underline".to_owned()),

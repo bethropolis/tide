@@ -1,7 +1,11 @@
 //! Tide command-line entry point.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use tide_app::Action;
@@ -182,6 +186,164 @@ fn events_match_current(events: &[tide_watch_api::WatchEvent], current: &Path) -
         .any(|path| same_path(path, current))
 }
 
+/// Tree/index actions for one coalesced watcher batch
+/// (lazy-explorer doc §4.1): directories to re-list (deduped,
+/// first-touch order; the tree root itself for root-level
+/// changes), palette files to insert/remove, and the rescan flag
+/// for path-less backend notices. Applying `dirs_to_invalidate`
+/// through `App::invalidate_dir` re-lists only `Loaded`/`Loading`/
+/// `Error` directories — `Unloaded` ones are ignored there (their
+/// first expand reads fresh state), which is what keeps a build
+/// touching never-opened trees off the worker.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct WatcherActions {
+    dirs_to_invalidate: Vec<PathBuf>,
+    files_created: Vec<PathBuf>,
+    files_removed: Vec<PathBuf>,
+    rescan: bool,
+}
+
+fn push_unique(list: &mut Vec<PathBuf>, path: PathBuf) {
+    if !list.contains(&path) {
+        list.push(path);
+    }
+}
+
+/// Remaps a watcher-reported path onto the lexical tree `root`:
+/// the path itself when already under `root`, else the same path
+/// re-joined onto `root` when both canonicalize under a common
+/// root (watchers may report canonical/absolute paths for a
+/// relatively-rooted tree, §1.3.12). `None` (ignored) when the
+/// path is not under the root in either form.
+fn remap_under_root(path: &Path, root: &Path) -> Option<PathBuf> {
+    if path == root {
+        return Some(root.to_path_buf());
+    }
+    if path.strip_prefix(root).is_ok() {
+        return Some(path.to_path_buf());
+    }
+    let canonical_root = root.canonicalize().ok()?;
+    let canonical_path = path.canonicalize().ok()?;
+    let rel = canonical_path.strip_prefix(&canonical_root).ok()?;
+    if rel.as_os_str().is_empty() {
+        Some(root.to_path_buf())
+    } else {
+        Some(root.join(rel))
+    }
+}
+
+/// The directory whose listing membership covers `path`: its
+/// parent, or the root itself for the root and for parent-less
+/// paths.
+fn watcher_parent(path: &Path, root: &Path) -> PathBuf {
+    if path == root {
+        return root.to_path_buf();
+    }
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map_or_else(|| root.to_path_buf(), Path::to_path_buf)
+}
+
+fn note_parent_dir(actions: &mut WatcherActions, path: &Path, root: &Path) {
+    push_unique(&mut actions.dirs_to_invalidate, watcher_parent(path, root));
+}
+
+/// Whether `path` currently exists and is not a directory (the
+/// §4.2 stat filter for palette creates: a vanished path between
+/// event and check is skipped, a later burst or rescan
+/// reconciles).
+fn is_non_dir(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|metadata| !metadata.is_dir())
+}
+
+/// Maps one coalesced watcher batch to its tree/index actions
+/// (doc §4.1). Content-only `Changed` events on the bound file
+/// (own-save echo / external edit of the open file) map to
+/// nothing — the bound-file reload path and its fingerprint
+/// check handle content. `Changed` on other paths stats the
+/// path (bursts are coalesced): a directory invalidates its
+/// parent, a non-directory becomes a (deduped) palette create
+/// candidate, and a vanished path is treated as a removal of its
+/// parent listing.
+fn watcher_actions(
+    events: &[tide_watch_api::WatchEvent],
+    root: &Path,
+    current: Option<&Path>,
+) -> WatcherActions {
+    use tide_watch_api::WatchKind;
+
+    let mut actions = WatcherActions::default();
+    for event in events {
+        match event.kind {
+            WatchKind::Created => {
+                for path in &event.paths {
+                    if let Some(path) = remap_under_root(path, root) {
+                        note_parent_dir(&mut actions, &path, root);
+                        if is_non_dir(&path) {
+                            push_unique(&mut actions.files_created, path);
+                        }
+                    }
+                }
+            }
+            WatchKind::Removed => {
+                for path in &event.paths {
+                    if let Some(path) = remap_under_root(path, root) {
+                        note_parent_dir(&mut actions, &path, root);
+                        push_unique(&mut actions.files_removed, path);
+                    }
+                }
+            }
+            WatchKind::Renamed => {
+                // `[from, to]` when the backend reports both; a
+                // lone path is a move out of the tree (removal).
+                if let Some(from) = event.paths.first()
+                    && let Some(from) = remap_under_root(from, root)
+                {
+                    note_parent_dir(&mut actions, &from, root);
+                    push_unique(&mut actions.files_removed, from);
+                }
+                if let Some(to) = event.paths.get(1)
+                    && let Some(to) = remap_under_root(to, root)
+                {
+                    note_parent_dir(&mut actions, &to, root);
+                    if is_non_dir(&to) {
+                        push_unique(&mut actions.files_created, to);
+                    }
+                }
+            }
+            WatchKind::Changed => {
+                for path in &event.paths {
+                    let Some(path) = remap_under_root(path, root) else {
+                        continue;
+                    };
+                    if current.is_some_and(|current| same_path(&path, current)) {
+                        continue;
+                    }
+                    match std::fs::metadata(&path) {
+                        Ok(metadata) if metadata.is_dir() => {
+                            note_parent_dir(&mut actions, &path, root);
+                        }
+                        Ok(_) => push_unique(&mut actions.files_created, path),
+                        Err(_) => note_parent_dir(&mut actions, &path, root),
+                    }
+                }
+            }
+            WatchKind::Other => {
+                if event.paths.is_empty() {
+                    actions.rescan = true;
+                } else {
+                    for path in &event.paths {
+                        if let Some(path) = remap_under_root(path, root) {
+                            note_parent_dir(&mut actions, &path, root);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    actions
+}
+
 /// Whether an event path and the app's current path denote the same
 /// file: exact equality, or equal canonical paths (watchers may report
 /// absolute/canonicalised paths for a relatively-opened file).
@@ -196,6 +358,12 @@ fn same_path(event_path: &Path, current: &Path) -> bool {
 }
 
 fn main() -> anyhow::Result<()> {
+    // Dev-only heap profiling (feature `dhat-heap`, off by default;
+    // see docs/architecture/dependency-rules.md). The profiler must
+    // live until `main` returns to dump its report.
+    #[cfg(feature = "dhat-heap")]
+    let _dhat_profiler = dhat::Profiler::new_heap();
+    let mut phases = tide_bootstrap::StartupPhases::new();
     let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let arg_refs: Vec<&std::ffi::OsStr> = argv.iter().map(|a| a.as_os_str()).collect();
     let cli = match TideCli::parse_from(&arg_refs[1..]) {
@@ -208,13 +376,16 @@ fn main() -> anyhow::Result<()> {
     // before the terminal starts, so no log output can corrupt the TUI
     // on stdout. A double-initialisation error is ignored there.
     tide_bootstrap::init_logging(&config);
+    phases.mark("config_logging");
     // Restore the terminal if anything panics from here on (before
     // the backtrace would be printed into the alternate screen).
     tide_bootstrap::install_panic_hook();
 
     let mut terminal =
         build_terminal_with_config(&config).context("failed to initialise terminal")?;
+    phases.mark("terminal_build");
     terminal.start().context("failed to start terminal")?;
+    phases.mark("terminal_start");
 
     let result = run(&mut terminal, path, config);
     let stop_result = terminal.stop().context("failed to restore terminal");
@@ -302,6 +473,496 @@ impl RedrawGate {
     }
 }
 
+/// Quiet period before a coalesced watcher batch is processed
+/// (Phase 3 of the performance plan): bursts of filesystem events
+/// (an atomic save by another tool, a `git checkout`) are held
+/// until they stop arriving for this long, instead of rebuilding
+/// the tree/reloading per burst. Because the loop polls with a
+/// 200 ms timeout, effective latency is 150–350 ms.
+const WATCHER_DEBOUNCE: Duration = Duration::from_millis(150);
+
+/// Upper bound on terminal events handled before yielding to a
+/// frame (Phase 3): a typed/paste/autorepeat burst drains into at
+/// most one redraw, but a flooded terminal can never starve
+/// drawing or watcher handling indefinitely.
+const MAX_EVENTS_PER_FRAME: usize = 128;
+
+/// Whether a pending watcher batch is due: it has been pending at
+/// least [`WATCHER_DEBOUNCE`] and this drain brought no new events
+/// (the burst went quiet).
+fn watcher_batch_due(pending_since: Option<Instant>, got_new: bool, now: Instant) -> bool {
+    !got_new && pending_since.is_some_and(|since| now.duration_since(since) >= WATCHER_DEBOUNCE)
+}
+
+/// Drains the app's listing outbox into the worker channel,
+/// spawning the single listing worker on first use (lazy spawn:
+/// no thread for sessions that never expand a directory). The
+/// worker is one thread running
+/// `tide_bootstrap::dir_listing_worker_loop`, so at most one
+/// listing executes at a time; the channel queue can hold more,
+/// but the app dedupes by node state (`Loading` nodes never
+/// double-queue), bounding it by the in-flight nodes. Requests
+/// that fail to send (worker died) are retained in `pending` and
+/// resent after a respawn on the next pump; their nodes stay
+/// `Loading` until then.
+fn forward_dir_listing_requests(
+    app: &mut tide_bootstrap::EditorApp,
+    request_tx: &mut Option<Sender<tide_bootstrap::DirListingRequest>>,
+    result_rx: &mut Option<Receiver<tide_bootstrap::DirListingResult>>,
+    pending: &mut VecDeque<tide_bootstrap::DirListingRequest>,
+    root: &Path,
+) {
+    pending.extend(app.drain_dir_listing_requests());
+    if pending.is_empty() {
+        return;
+    }
+    if request_tx.is_none() {
+        let (new_request_tx, request_rx) = std::sync::mpsc::channel();
+        let (result_tx, new_result_rx) = std::sync::mpsc::channel();
+        let lister = tide_bootstrap::dir_lister(root.to_path_buf());
+        std::thread::spawn(move || {
+            tide_bootstrap::dir_listing_worker_loop(request_rx, result_tx, lister);
+        });
+        *request_tx = Some(new_request_tx);
+        *result_rx = Some(new_result_rx);
+    }
+    let Some(sender) = request_tx.as_ref() else {
+        return;
+    };
+    let mut send_failed = false;
+    while let Some(request) = pending.pop_front() {
+        match sender.send(request) {
+            Ok(()) => {}
+            Err(error) => {
+                pending.push_front(error.0);
+                send_failed = true;
+                break;
+            }
+        }
+    }
+    if send_failed {
+        *request_tx = None;
+        *result_rx = None;
+    }
+}
+
+/// One listing-worker pump (lazy-explorer doc §2.2): forward
+/// queued requests to the worker, apply every result already
+/// back (arming is the caller's `RedrawGate`), then forward
+/// again — applying a result can queue follow-up requests (the
+/// `open_file` reveal chain steps one ancestor per landing), and
+/// those should reach the worker in the same iteration. Returns
+/// whether any result was accepted by the app.
+fn pump_dir_listings(
+    app: &mut tide_bootstrap::EditorApp,
+    request_tx: &mut Option<Sender<tide_bootstrap::DirListingRequest>>,
+    result_rx: &mut Option<Receiver<tide_bootstrap::DirListingResult>>,
+    pending: &mut VecDeque<tide_bootstrap::DirListingRequest>,
+    root: &Path,
+) -> bool {
+    forward_dir_listing_requests(app, request_tx, result_rx, pending, root);
+    let mut applied = false;
+    let mut disconnected = false;
+    if let Some(receiver) = result_rx.as_ref() {
+        loop {
+            match receiver.try_recv() {
+                Ok(result) => {
+                    if app.apply_dir_listing(&result.path, result.result, result.request_id) {
+                        applied = true;
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+    }
+    if disconnected {
+        *request_tx = None;
+        *result_rx = None;
+    }
+    forward_dir_listing_requests(app, request_tx, result_rx, pending, root);
+    applied
+}
+
+/// Drains the app's render outbox into the worker channel,
+/// spawning the single render worker on first use (lazy spawn: no
+/// thread until a request is actually queued — the app only queues
+/// at ≥512 KiB with the composition root's opt-in). Unlike
+/// listings the slot is depth-1 `Option`: a newer queued request
+/// replaces an unsent one (losing a superseded request is the
+/// point, off-thread doc §3.4). A request that fails to send
+/// (worker died) is retained and resent after a respawn on the
+/// next pump. The worker service is built from the same badges
+/// snapshot the app was built with, so badge recognition under a
+/// custom `[badges] endpoint` matches the app (sync) parser
+/// instead of falling back to the default host off-thread.
+fn forward_render_request(
+    app: &mut tide_bootstrap::EditorApp,
+    request_tx: &mut Option<Sender<tide_bootstrap::RenderRequest>>,
+    result_rx: &mut Option<Receiver<tide_bootstrap::RenderResult>>,
+    pending: &mut Option<tide_bootstrap::RenderRequest>,
+    config: &tide_config_toml::BadgesConfig,
+) {
+    if let Some(request) = app.drain_render_request() {
+        *pending = Some(request);
+    }
+    if pending.is_none() {
+        return;
+    }
+    if request_tx.is_none() {
+        let (new_request_tx, request_rx) = std::sync::mpsc::channel();
+        let (result_tx, new_result_rx) = std::sync::mpsc::channel();
+        let service = tide_bootstrap::render_service_with_badges_config(config);
+        std::thread::spawn(move || {
+            tide_bootstrap::render_worker_loop(request_rx, result_tx, service);
+        });
+        *request_tx = Some(new_request_tx);
+        *result_rx = Some(new_result_rx);
+    }
+    let Some(sender) = request_tx.as_ref() else {
+        return;
+    };
+    if let Some(request) = pending.take()
+        && let Err(error) = sender.send(request)
+    {
+        *pending = Some(error.0);
+        *request_tx = None;
+        *result_rx = None;
+    }
+}
+
+/// One render-worker pump (off-thread doc §2.2), cloned
+/// from [`pump_dir_listings`]: forward the queued request, apply
+/// every result already back (arming is the caller's `RedrawGate`;
+/// an `Err` from apply — the synchronous fallback itself failed —
+/// is logged and also arms, mirroring the B01 editor-error catch),
+/// then forward again. Returns whether any result was accepted
+/// (or its fallback ran). The first forward lazily spawns the
+/// single worker thread.
+fn pump_render_requests(
+    app: &mut tide_bootstrap::EditorApp,
+    request_tx: &mut Option<Sender<tide_bootstrap::RenderRequest>>,
+    result_rx: &mut Option<Receiver<tide_bootstrap::RenderResult>>,
+    pending: &mut Option<tide_bootstrap::RenderRequest>,
+    config: &tide_config_toml::BadgesConfig,
+) -> bool {
+    forward_render_request(app, request_tx, result_rx, pending, config);
+    let mut applied = false;
+    let mut disconnected = false;
+    if let Some(receiver) = result_rx.as_ref() {
+        loop {
+            match receiver.try_recv() {
+                Ok(result) => match app.apply_render_result(result) {
+                    Ok(true) => applied = true,
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!(error = %error, "render fallback failed (continuing)");
+                        applied = true;
+                    }
+                },
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+    }
+    if disconnected {
+        *request_tx = None;
+        *result_rx = None;
+    }
+    forward_render_request(app, request_tx, result_rx, pending, config);
+    applied
+}
+
+/// Drains the app's badge outbox into the worker channel, spawning
+/// the single badge worker on first use (lazy spawn: no thread until
+/// a dynamic badge actually queues). Unlike renders, badge requests
+/// are per-key and never superseded, so unsent requests queue in
+/// `pending` (FIFO) and are resent after a respawn on the next pump;
+/// their keys stay in-flight in the app until a result applies.
+fn forward_badge_requests(
+    app: &mut tide_bootstrap::EditorApp,
+    request_tx: &mut Option<Sender<tide_bootstrap::BadgeRequest>>,
+    result_rx: &mut Option<Receiver<tide_bootstrap::BadgeResult>>,
+    pending: &mut VecDeque<tide_bootstrap::BadgeRequest>,
+    config: &tide_config_toml::BadgesConfig,
+) {
+    pending.extend(app.drain_badge_requests());
+    if pending.is_empty() {
+        return;
+    }
+    if request_tx.is_none() {
+        let (new_request_tx, request_rx) = std::sync::mpsc::channel();
+        let (result_tx, new_result_rx) = std::sync::mpsc::channel();
+        let service = tide_bootstrap::badge_service(config);
+        std::thread::spawn(move || {
+            tide_bootstrap::badge_worker_loop(request_rx, result_tx, service);
+        });
+        *request_tx = Some(new_request_tx);
+        *result_rx = Some(new_result_rx);
+    }
+    let Some(sender) = request_tx.as_ref() else {
+        return;
+    };
+    let mut send_failed = false;
+    while let Some(request) = pending.pop_front() {
+        match sender.send(request) {
+            Ok(()) => {}
+            Err(error) => {
+                pending.push_front(error.0);
+                send_failed = true;
+                break;
+            }
+        }
+    }
+    if send_failed {
+        *request_tx = None;
+        *result_rx = None;
+    }
+}
+
+/// One badge-worker pump (plan §4), cloned from
+/// [`pump_render_requests`]: forward queued requests, apply every
+/// result already back (an accepted apply arms the caller's redraw
+/// gate; stale results are dropped by the app), then forward again.
+/// The first forward lazily spawns the single worker thread.
+fn pump_badge_requests(
+    app: &mut tide_bootstrap::EditorApp,
+    request_tx: &mut Option<Sender<tide_bootstrap::BadgeRequest>>,
+    result_rx: &mut Option<Receiver<tide_bootstrap::BadgeResult>>,
+    pending: &mut VecDeque<tide_bootstrap::BadgeRequest>,
+    config: &tide_config_toml::BadgesConfig,
+) -> bool {
+    forward_badge_requests(app, request_tx, result_rx, pending, config);
+    let mut applied = false;
+    let mut disconnected = false;
+    if let Some(receiver) = result_rx.as_ref() {
+        loop {
+            match receiver.try_recv() {
+                Ok(result) => {
+                    if app.apply_badge_result(result) {
+                        applied = true;
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+    }
+    if disconnected {
+        *request_tx = None;
+        *result_rx = None;
+    }
+    forward_badge_requests(app, request_tx, result_rx, pending, config);
+    applied
+}
+
+/// One message from the palette-index worker (lazy-explorer doc
+/// §3.2): a batch of file paths, or the crawl's completion. Every
+/// message carries its crawl generation; the app drops batches and
+/// finishes whose generation is not the accepted one, so a
+/// superseded worker's late messages are harmless even if they
+/// somehow arrive after a restart.
+#[derive(Debug, PartialEq, Eq)]
+enum IndexMsg {
+    Batch {
+        generation: u64,
+        entries: Vec<PathBuf>,
+    },
+    Done {
+        generation: u64,
+        truncated: bool,
+    },
+}
+
+/// Files per palette-index batch from the worker (doc §3.2: 1,024).
+const INDEX_BATCH_SIZE: usize = 1024;
+
+/// Owns the palette-index worker lifecycle (doc §3.2): the
+/// generation counter, the worker's cancel flag, and its result
+/// channel. The worker thread itself is detached (the established
+/// no-join pattern): it exits when its sends fail (receiver
+/// dropped on restart/shutdown) or the crawl finishes and the
+/// `Done` send fails.
+///
+/// Generations start at 1 (`0` is the app's legacy-seeding
+/// generation and never names a crawl). The tree root never
+/// changes today, so the only restart trigger is the watcher
+/// rescan (§4.3); a future root change would restart exactly the
+/// same way (cancel + drop + `begin_files_reindex(clear=true)`).
+struct PaletteIndexState {
+    generation: u64,
+    cancel: Option<Arc<AtomicBool>>,
+    receiver: Option<Receiver<IndexMsg>>,
+}
+
+impl PaletteIndexState {
+    fn new() -> Self {
+        Self {
+            generation: 0,
+            cancel: None,
+            receiver: None,
+        }
+    }
+
+    /// Spawns the index worker for `generation` (must already be
+    /// recorded in the app via `begin_files_reindex`). The thread
+    /// streams `tide_bootstrap::for_each_file_batch` chunks over
+    /// the channel and finishes with `Done`; the callback stops
+    /// the crawl when a send fails (receiver dropped) or the
+    /// cancel flag reads true.
+    fn spawn(&mut self, root: &Path) {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let generation = self.generation;
+        let worker_root = root.to_path_buf();
+        std::thread::spawn(move || {
+            let stats = tide_bootstrap::for_each_file_batch(
+                &worker_root,
+                &worker_cancel,
+                INDEX_BATCH_SIZE,
+                &mut |entries| {
+                    sender
+                        .send(IndexMsg::Batch {
+                            generation,
+                            entries,
+                        })
+                        .is_ok()
+                        && !worker_cancel.load(Ordering::SeqCst)
+                },
+            );
+            let _ = sender.send(IndexMsg::Done {
+                generation,
+                truncated: stats.truncated,
+            });
+        });
+        self.cancel = Some(cancel);
+        self.receiver = Some(receiver);
+    }
+
+    /// Begins generation 1 over the startup seed (called once,
+    /// after the first frame — the palette keeps offering the
+    /// root-level seed files until batches land). No-op once any
+    /// generation has begun (a rescan restart may legitimately
+    /// have beaten the first-frame spawn).
+    fn ensure_started(&mut self, app: &mut tide_bootstrap::EditorApp, root: &Path) {
+        if self.generation != 0 {
+            return;
+        }
+        self.generation = 1;
+        app.begin_files_reindex(1, false);
+        self.spawn(root);
+    }
+
+    /// Restarts the index at the next generation (watcher rescan,
+    /// doc §4.3): cancels the in-flight crawl, drops its receiver
+    /// (its next send fails and the thread exits), clears the
+    /// app's file list via `begin_files_reindex(clear=true)`, and
+    /// spawns a fresh crawl. Watcher create/remove patches
+    /// applied before the restart are superseded by the new crawl;
+    /// patches applied afterwards dedupe against its batches.
+    fn restart(&mut self, app: &mut tide_bootstrap::EditorApp, root: &Path) {
+        self.generation = if self.generation == u64::MAX {
+            1
+        } else {
+            self.generation.saturating_add(1)
+        };
+        if let Some(cancel) = &self.cancel {
+            cancel.store(true, Ordering::SeqCst);
+        }
+        self.receiver = None;
+        self.cancel = None;
+        app.begin_files_reindex(self.generation, true);
+        self.spawn(root);
+    }
+
+    /// One palette-index pump (doc §3.2): drains every queued
+    /// message, coalescing consecutive same-generation batches
+    /// into a single `apply_files_batch` call (so an open palette
+    /// recomputes at most once per pump, not per batch), then
+    /// applies `Done` finishes. Returns whether the app accepted
+    /// anything (the caller arms the redraw gate exactly like a
+    /// listing landing). A disconnected channel (worker died
+    /// without `Done`) clears the handles; the app's indexing
+    /// flag then stays set until a rescan restart — accepted v1
+    /// behaviour, matching the listing worker's.
+    fn pump(&mut self, app: &mut tide_bootstrap::EditorApp) -> bool {
+        let Some(receiver) = self.receiver.take() else {
+            return false;
+        };
+        let mut applied = false;
+        let mut disconnected = false;
+        let mut pending: Vec<PathBuf> = Vec::new();
+        let mut pending_generation: Option<u64> = None;
+        loop {
+            match receiver.try_recv() {
+                Ok(IndexMsg::Batch {
+                    generation,
+                    entries,
+                }) => match pending_generation {
+                    Some(current) if current == generation => pending.extend(entries),
+                    _ => {
+                        apply_pending_batch(
+                            app,
+                            &mut pending,
+                            &mut pending_generation,
+                            &mut applied,
+                        );
+                        pending_generation = Some(generation);
+                        pending = entries;
+                    }
+                },
+                Ok(IndexMsg::Done {
+                    generation,
+                    truncated,
+                }) => {
+                    apply_pending_batch(app, &mut pending, &mut pending_generation, &mut applied);
+                    if app.finish_files_reindex(generation, truncated) {
+                        applied = true;
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+        apply_pending_batch(app, &mut pending, &mut pending_generation, &mut applied);
+        if disconnected {
+            self.cancel = None;
+        } else {
+            self.receiver = Some(receiver);
+        }
+        applied
+    }
+}
+
+/// Applies the coalesced pending batch, if any, reporting an
+/// accepted batch through `applied`.
+fn apply_pending_batch(
+    app: &mut tide_bootstrap::EditorApp,
+    pending: &mut Vec<PathBuf>,
+    pending_generation: &mut Option<u64>,
+    applied: &mut bool,
+) {
+    if let Some(generation) = pending_generation.take() {
+        let batch = std::mem::take(pending);
+        if app.apply_files_batch(generation, batch) {
+            *applied = true;
+        }
+    }
+}
+
 /// Runs the editor loop. Returns the app on a clean exit (Ctrl+Q)
 /// so the caller can persist the session after the terminal stop;
 /// editor errors propagate via `?` and no session save is attempted
@@ -313,6 +974,11 @@ fn run(
 ) -> anyhow::Result<Option<tide_bootstrap::EditorApp>> {
     let (width, height) = terminal.size().context("failed to query terminal size")?;
     let theme = theme_for_config(&config);
+    // Badges policy snapshot (badge fetcher endpoint/allow-list and
+    // the render worker's parser endpoint host); captured before
+    // `config` moves into the app builder, so both pumps spawn
+    // their workers from the same config the app was built with.
+    let badge_config = config.badges.clone();
     let mut app = build_app_with_config(path.clone(), config, width, height)
         .context("failed to build editor")?;
 
@@ -350,8 +1016,88 @@ fn run(
     // the first frame, event-handler redraw requests, and watcher
     // batches arm it; idle 200 ms poll timeouts do not.
     let mut redraw_gate = RedrawGate::new();
+    // Lazy explorer (doc §2.2/§5-S3): startup lists only the root
+    // level synchronously (see `rebuild_explorer_root_only`); the
+    // directory-listing worker below is spawned lazily on the
+    // first queued request, and listings apply per-directory, so
+    // there is no whole-tree application to wait for. The palette
+    // file index is likewise background work (doc §3.2/S4): after
+    // the first frame `palette_index` begins generation 1 over
+    // the root-level seed and streams sorted batches in; the app
+    // dedupes them against the seed and any watcher patches.
+    let mut phases = tide_bootstrap::StartupPhases::new();
+    let mut first_draw_done = false;
+    let mut palette_index = PaletteIndexState::new();
+    // Directory-listing worker channel state (doc §2.2): both ends
+    // `None` until the first request is forwarded; requests that
+    // could not be sent (worker died) wait in `dir_pending` for
+    // the respawn on a later pump. `watch_root` is the fixed
+    // startup tree root the (root-anchored) lister captures.
+    let mut dir_request_tx: Option<Sender<tide_bootstrap::DirListingRequest>> = None;
+    let mut dir_result_rx: Option<Receiver<tide_bootstrap::DirListingResult>> = None;
+    let mut dir_pending: VecDeque<tide_bootstrap::DirListingRequest> = VecDeque::new();
+    // Render-worker channel state (off-thread doc §2.2): both ends
+    // `None` until the first request is forwarded (lazy spawn,
+    // like the listings above); the pending slot is depth-1
+    // `Option` — a newer request replaces an unsent one. The pump
+    // runs at both pump points; the worker spawns on first forward.
+    let mut render_request_tx: Option<Sender<tide_bootstrap::RenderRequest>> = None;
+    let mut render_result_rx: Option<Receiver<tide_bootstrap::RenderResult>> = None;
+    let mut render_pending: Option<tide_bootstrap::RenderRequest> = None;
+    // Badge-worker channel state (plan §4): both ends `None` until
+    // the first request is forwarded (lazy spawn); unsent requests
+    // wait in `badge_pending` for a respawn. The pump runs at both
+    // pump points alongside the render pump.
+    let mut badge_request_tx: Option<Sender<tide_bootstrap::BadgeRequest>> = None;
+    let mut badge_result_rx: Option<Receiver<tide_bootstrap::BadgeResult>> = None;
+    let mut badge_pending: VecDeque<tide_bootstrap::BadgeRequest> = VecDeque::new();
+    // First-seen time of the pending (debounced) watcher batch.
+    let mut watcher_pending_since: Option<Instant> = None;
 
     loop {
+        // Listing pump, point (a) (doc §2.2): apply any completed
+        // listings before the draw gate is consumed so a landing
+        // result draws this same iteration; an accepted result
+        // arms the gate exactly like a handler `Redraw`.
+        if pump_dir_listings(
+            &mut app,
+            &mut dir_request_tx,
+            &mut dir_result_rx,
+            &mut dir_pending,
+            &watch_root,
+        ) {
+            redraw_gate.note_action(Action::Redraw);
+        }
+        // Render pump, point (a) (off-thread doc §2.2): apply any
+        // completed render before the draw gate is consumed; an
+        // accepted result (or its sync fallback) arms the gate.
+        if pump_render_requests(
+            &mut app,
+            &mut render_request_tx,
+            &mut render_result_rx,
+            &mut render_pending,
+            &badge_config,
+        ) {
+            redraw_gate.note_action(Action::Redraw);
+        }
+        // Badge pump, point (a) (plan §4): apply any completed badge
+        // fetch before the draw gate is consumed; an accepted apply
+        // arms the gate exactly like a handler `Redraw`.
+        if pump_badge_requests(
+            &mut app,
+            &mut badge_request_tx,
+            &mut badge_result_rx,
+            &mut badge_pending,
+            &badge_config,
+        ) {
+            redraw_gate.note_action(Action::Redraw);
+        }
+        // Palette-index pump, point (a) (doc §3.2): same loop
+        // region as the listings — batches that landed during the
+        // poll apply (coalesced) before this iteration's draw.
+        if palette_index.pump(&mut app) {
+            redraw_gate.note_action(Action::Redraw);
+        }
         // Re-aim each iteration from current app state, in case the
         // event handler changed the bound path. The tree root is
         // fixed at startup, so with a tree wired this is a no-op
@@ -397,70 +1143,197 @@ fn run(
             {
                 tracing::warn!(error = %err, "failed to set cursor shape");
             }
+            if !first_draw_done {
+                first_draw_done = true;
+                phases.mark("first_draw");
+            }
+        }
+
+        // Background palette index (doc §3.2/S4): spawned after
+        // the first frame (generation 1 over the startup seed);
+        // batches stream in via the pumps above and below, never
+        // replacing the lazy explorer tree.
+        if first_draw_done {
+            palette_index.ensure_started(&mut app, &watch_root);
         }
 
         // Poll with a timeout so watcher events are drained promptly
         // even while the user is idle. A timeout arms no redraw by
         // itself (see `RedrawGate`); only the handler's `Redraw` and
-        // watcher batches below do.
-        let event = terminal
-            .next_event_timeout(Duration::from_millis(200))
-            .context("failed to read terminal event")?;
-        if let Some(event) = event {
-            let action = app.handle_event(event).context("editor error")?;
-            if action == Action::Quit {
+        // watcher batches below do. Phase 3: after the first
+        // (blocking) poll, drain every already-pending terminal
+        // event with a zero timeout — a typed/paste/autorepeat
+        // burst is handled back-to-back and coalesced into the one
+        // frame the gate arms — capped so a flooded terminal still
+        // yields to drawing and watcher handling regularly.
+        let mut quit = false;
+        let mut handled = 0usize;
+        let mut first_poll = true;
+        while handled < MAX_EVENTS_PER_FRAME {
+            let timeout = if first_poll {
+                Duration::from_millis(200)
+            } else {
+                Duration::ZERO
+            };
+            first_poll = false;
+            let Some(event) = terminal
+                .next_event_timeout(timeout)
+                .context("failed to read terminal event")?
+            else {
                 break;
+            };
+            handled += 1;
+            // B01: an editor error must not quit the editor (losing
+            // the session save and any unsaved buffer). Recoverable
+            // I/O failures never reach here — `handle_event` turns
+            // them into status lines — so anything arriving here is
+            // an invariant break: log it, redraw, and keep editing
+            // rather than discarding the user's work.
+            match app.handle_event(event) {
+                Ok(Action::Quit) => {
+                    quit = true;
+                    break;
+                }
+                Ok(action) => redraw_gate.note_action(action),
+                Err(error) => {
+                    tracing::warn!(error = %error, "editor error (continuing)");
+                    redraw_gate.note_action(Action::Redraw);
+                }
             }
-            redraw_gate.note_action(action);
+        }
+        if quit {
+            break;
         }
 
         // Drain whenever a receiver exists, even with no file bound
-        // (e.g. a directory launch): tree/list refresh below is not
-        // gated on `app.path()`, so bursts cannot accumulate unseen
-        // in the channel until a file is opened.
+        // (e.g. a directory launch): tree/index handling below is
+        // not gated on `app.path()`, so bursts cannot accumulate
+        // unseen in the channel until a file is opened.
         if let Some(receiver) = &receiver {
+            let mut got_new = false;
             while let Ok(watch_event) = receiver.try_recv() {
                 coalescer.push(watch_event);
+                got_new = true;
             }
-            let events = coalescer.drain();
-            // Any non-empty batch may have changed the tree, the
-            // file list, or the bound buffer (the reload path reports
-            // no `Action`), so it arms the next frame; an empty drain
-            // is the idle case and arms nothing.
-            redraw_gate.note_watcher_events(events.len());
-            if !events.is_empty() {
-                // Any path in the watched tree (not just the current
-                // file) may have been created/deleted/renamed, so
-                // rebuild the explorer tree + palette file list and
-                // apply them, preserving expansion/selection (see
-                // `App::refresh_explorer_and_files`). The existing
-                // tree's root is the startup root (cwd / directory /
-                // file-parent chosen at launch) and is preserved
-                // across refreshes — only when no tree is wired does
-                // the refresh fall back to `explorer_root` of the
-                // bound file (or the cwd when unbound). A failed
-                // rebuild (`None`) is non-fatal: the old lists are
-                // kept.
-                let root = app
-                    .explorer_tree()
-                    .map(|tree| tree.root().to_path_buf())
-                    .unwrap_or_else(|| {
-                        tide_bootstrap::explorer_root(app.path().map(PathBuf::as_path))
-                    });
-                if let Some((tree, files)) = tide_bootstrap::rebuild_explorer_and_files(&root) {
-                    app.refresh_explorer_and_files(tree, files);
-                }
-                // Current-file reload semantics are unchanged: only
-                // a bound file, and only on a current-file match.
-                if let Some(current) = app.path().cloned()
-                    && events_match_current(&events, &current)
-                {
-                    app.handle_external_change()
-                        .context("failed to reload externally changed file")?;
+            if got_new && watcher_pending_since.is_none() {
+                watcher_pending_since = Some(Instant::now());
+            }
+            // Phase 3 debounce: hold the batch until the burst goes
+            // quiet for WATCHER_DEBOUNCE (see `watcher_batch_due`).
+            if watcher_batch_due(watcher_pending_since, got_new, Instant::now()) {
+                watcher_pending_since = None;
+                let events = coalescer.drain();
+                // Any non-empty batch may have changed the tree, the
+                // file list, or the bound buffer (the reload path reports
+                // no `Action`), so it arms the next frame; an empty drain
+                // is the idle case and arms nothing.
+                redraw_gate.note_watcher_events(events.len());
+                if !events.is_empty() {
+                    // Lazy watcher mapping (doc §4): the batch maps
+                    // to per-directory invalidations plus palette
+                    // file patches — never a whole-tree rebuild on
+                    // this thread. `App::invalidate_dir` ignores
+                    // `Unloaded` directories (fresh on first
+                    // expand), so untouched branches cost nothing;
+                    // a path-less rescan invalidates every loaded
+                    // directory plus the root and restarts the
+                    // palette index at a fresh generation (§4.3):
+                    // the old crawl is cancelled and its late
+                    // batches are dropped by the app's generation
+                    // check, while patches in this same batch were
+                    // already applied above and are superseded by
+                    // the new crawl's authoritative walk. Own-save echo maps to no
+                    // action at all (the `Changed`-on-bound-file
+                    // row), and the reload check below still runs.
+                    // The root is the startup tree root — only when
+                    // no tree is wired does the mapping fall back
+                    // to `explorer_root` of the bound file.
+                    let root = app
+                        .explorer_tree()
+                        .map(|tree| tree.root().to_path_buf())
+                        .unwrap_or_else(|| {
+                            tide_bootstrap::explorer_root(app.path().map(PathBuf::as_path))
+                        });
+                    let actions = watcher_actions(&events, &root, app.path().map(PathBuf::as_path));
+                    for created in &actions.files_created {
+                        app.index_file_created(created);
+                    }
+                    for removed in &actions.files_removed {
+                        app.index_file_removed(removed);
+                    }
+                    if actions.rescan {
+                        app.invalidate_loaded_dirs();
+                        palette_index.restart(&mut app, &root);
+                    } else {
+                        for dir in &actions.dirs_to_invalidate {
+                            app.invalidate_dir(dir);
+                        }
+                    }
+                    // Current-file reload semantics are unchanged: only
+                    // a bound file, and only on a current-file match.
+                    // B03: a reload failure (the bound file was deleted
+                    // or became unreadable) is logged, never fatal — the
+                    // app already keeps the buffer and sets a status.
+                    if let Some(current) = app.path().cloned()
+                        && events_match_current(&events, &current)
+                        && let Err(error) = app.handle_external_change()
+                    {
+                        tracing::warn!(error = %error, "external reload failed (continuing)");
+                    }
                 }
             }
         }
+
+        // Listing pump, point (b) (doc §2.2): forward requests
+        // queued by this iteration's terminal handling (expands)
+        // and watcher handling (invalidations) to the worker now,
+        // instead of waiting out the next 200 ms poll.
+        if pump_dir_listings(
+            &mut app,
+            &mut dir_request_tx,
+            &mut dir_result_rx,
+            &mut dir_pending,
+            &watch_root,
+        ) {
+            redraw_gate.note_action(Action::Redraw);
+        }
+        // Render pump, point (b) (off-thread doc §2.2): forward a
+        // request queued by this iteration's handling now, and
+        // apply any result that already landed, instead of waiting
+        // out the next 200 ms poll.
+        if pump_render_requests(
+            &mut app,
+            &mut render_request_tx,
+            &mut render_result_rx,
+            &mut render_pending,
+            &badge_config,
+        ) {
+            redraw_gate.note_action(Action::Redraw);
+        }
+        // Badge pump, point (b) (plan §4): forward requests queued
+        // by this iteration's handling now, and apply any result
+        // that already landed, instead of waiting out the next poll.
+        if pump_badge_requests(
+            &mut app,
+            &mut badge_request_tx,
+            &mut badge_result_rx,
+            &mut badge_pending,
+            &badge_config,
+        ) {
+            redraw_gate.note_action(Action::Redraw);
+        }
+        // Palette-index pump, point (b) (doc §3.2): apply batches
+        // that landed during this iteration's event/watcher
+        // handling (including a rescan restart's first batches)
+        // before the next draw gate is consumed.
+        if palette_index.pump(&mut app) {
+            redraw_gate.note_action(Action::Redraw);
+        }
     }
+    // Shutdown: dropping the channel ends here closes the worker's
+    // request receiver (and its result sends fail once our
+    // receiver drops), so the detached worker thread exits by
+    // itself — the same no-join pattern as the index thread above.
     Ok(Some(app))
 }
 
@@ -518,6 +1391,659 @@ mod tests {
         assert!(events_match_current(&events, Path::new("/a/other.md")));
         assert!(!events_match_current(&events, Path::new("/a/missing.md")));
         assert!(!events_match_current(&[], Path::new("/a/note.md")));
+    }
+
+    fn watch_ev(kind: tide_watch_api::WatchKind, paths: &[&Path]) -> tide_watch_api::WatchEvent {
+        tide_watch_api::WatchEvent::new(kind, paths.iter().map(|path| path.to_path_buf()).collect())
+    }
+
+    #[test]
+    fn watcher_actions_own_save_and_empty_batches_are_noops() {
+        use tide_watch_api::WatchKind;
+
+        let root = Path::new("/a");
+        let current = Path::new("/a/note.md");
+        // B10 subsumed: content-only change on the bound file maps
+        // to no tree/index action whatsoever.
+        let actions = watcher_actions(
+            &[watch_ev(
+                WatchKind::Changed,
+                &[root.join("note.md").as_path()],
+            )],
+            root,
+            Some(current),
+        );
+        assert_eq!(actions, WatcherActions::default());
+        assert_eq!(
+            watcher_actions(&[], root, Some(current)),
+            WatcherActions::default()
+        );
+    }
+
+    #[test]
+    fn watcher_actions_create_remove_rename_mapping() {
+        use tide_watch_api::WatchKind;
+
+        let dir = config_temp_dir("watcher-actions");
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).expect("mkdir sub");
+        let new_file = sub.join("new.md");
+        std::fs::write(&new_file, "x").expect("seed new");
+        let second = sub.join("second.md");
+        std::fs::write(&second, "x").expect("seed second");
+        std::fs::create_dir(dir.join("newdir")).expect("mkdir newdir");
+
+        // Created file: invalidate its parent, patch the index.
+        let actions = watcher_actions(
+            &[watch_ev(WatchKind::Created, &[new_file.as_path()])],
+            &dir,
+            None,
+        );
+        assert_eq!(actions.dirs_to_invalidate, vec![sub.clone()]);
+        assert_eq!(actions.files_created, vec![new_file.clone()]);
+        assert!(actions.files_removed.is_empty() && !actions.rescan);
+
+        // Two creates in one dir dedupe to one invalidation.
+        let actions = watcher_actions(
+            &[
+                watch_ev(WatchKind::Created, &[new_file.as_path()]),
+                watch_ev(WatchKind::Created, &[second.as_path()]),
+            ],
+            &dir,
+            None,
+        );
+        assert_eq!(actions.dirs_to_invalidate, vec![sub.clone()]);
+        assert_eq!(actions.files_created, vec![new_file.clone(), second]);
+
+        // Created directory: invalidate the parent (root), no
+        // palette patch (§4.2 stat filter).
+        let actions = watcher_actions(
+            &[watch_ev(
+                WatchKind::Created,
+                &[dir.join("newdir").as_path()],
+            )],
+            &dir,
+            None,
+        );
+        assert_eq!(actions.dirs_to_invalidate, vec![dir.clone()]);
+        assert!(actions.files_created.is_empty());
+
+        // Removed: invalidate the parent, remove from the index
+        // (no stat needed — the path is gone).
+        let gone = sub.join("gone.md");
+        let actions = watcher_actions(
+            &[watch_ev(WatchKind::Removed, &[gone.as_path()])],
+            &dir,
+            None,
+        );
+        assert_eq!(actions.dirs_to_invalidate, vec![sub.clone()]);
+        assert_eq!(actions.files_removed, [gone]);
+
+        // Rename across directories: both parents invalidated,
+        // removed(from) + created(to).
+        let from = sub.join("old.md");
+        let to = dir.join("moved.md");
+        std::fs::write(&to, "x").expect("seed moved");
+        let actions = watcher_actions(
+            &[watch_ev(
+                WatchKind::Renamed,
+                &[from.as_path(), to.as_path()],
+            )],
+            &dir,
+            None,
+        );
+        assert_eq!(
+            actions.dirs_to_invalidate,
+            vec![sub.clone(), dir.clone()],
+            "{actions:?}"
+        );
+        assert_eq!(actions.files_removed, [from]);
+        assert_eq!(actions.files_created, vec![to]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watcher_actions_changed_other_and_rescan_mapping() {
+        use tide_watch_api::WatchKind;
+
+        let dir = config_temp_dir("watcher-changed");
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).expect("mkdir sub");
+        let existing = sub.join("existing.md");
+        std::fs::write(&existing, "x").expect("seed existing");
+
+        // Changed non-bound file: no tree action; palette create
+        // candidate (deduped insert in the app) for missed creates.
+        let actions = watcher_actions(
+            &[watch_ev(WatchKind::Changed, &[existing.as_path()])],
+            &dir,
+            Some(&dir.join("bound.md")),
+        );
+        assert!(actions.dirs_to_invalidate.is_empty(), "{actions:?}");
+        assert_eq!(actions.files_created, vec![existing]);
+
+        // Changed directory: invalidate its parent.
+        let actions = watcher_actions(
+            &[watch_ev(WatchKind::Changed, &[sub.as_path()])],
+            &dir,
+            None,
+        );
+        assert_eq!(actions.dirs_to_invalidate, vec![dir.clone()]);
+        assert!(actions.files_created.is_empty());
+
+        // Changed vanished path: treated as removed-parent.
+        let actions = watcher_actions(
+            &[watch_ev(
+                WatchKind::Changed,
+                &[sub.join("gone.md").as_path()],
+            )],
+            &dir,
+            None,
+        );
+        assert_eq!(actions.dirs_to_invalidate, vec![sub.clone()]);
+
+        // Other with paths: parent invalidations, no palette patches.
+        let actions = watcher_actions(
+            &[watch_ev(WatchKind::Other, &[sub.join("x.md").as_path()])],
+            &dir,
+            None,
+        );
+        assert_eq!(actions.dirs_to_invalidate, vec![sub.clone()]);
+        assert!(actions.files_created.is_empty() && actions.files_removed.is_empty());
+
+        // Path-less Other: rescan only.
+        let actions = watcher_actions(&[watch_ev(WatchKind::Other, &[])], &dir, None);
+        assert_eq!(
+            actions,
+            WatcherActions {
+                rescan: true,
+                ..WatcherActions::default()
+            }
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watcher_actions_outside_root_ignored_and_canonical_remapped() {
+        use tide_watch_api::WatchKind;
+
+        let dir = config_temp_dir("watcher-remap");
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).expect("mkdir sub");
+        let file = sub.join("new.md");
+        std::fs::write(&file, "x").expect("seed");
+
+        // Outside the root entirely: ignored.
+        let outside_dir = config_temp_dir("watcher-outside");
+        let outside_file = outside_dir.join("x.md");
+        std::fs::write(&outside_file, "x").expect("seed outside");
+        let actions = watcher_actions(
+            &[watch_ev(WatchKind::Created, &[outside_file.as_path()])],
+            &dir,
+            None,
+        );
+        assert_eq!(actions, WatcherActions::default());
+
+        // Canonical event path against the lexical root: remapped
+        // back onto the lexical root form.
+        let canonical = file.canonicalize().expect("canonicalize fixture");
+        let actions = watcher_actions(
+            &[watch_ev(WatchKind::Created, &[canonical.as_path()])],
+            &dir,
+            None,
+        );
+        assert_eq!(actions.dirs_to_invalidate, vec![sub.clone()], "{actions:?}");
+        assert_eq!(actions.files_created, [file]);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside_dir);
+    }
+
+    fn sidebar_mouse_down(column: u16, row: u16) -> tide_terminal_api::TerminalEvent {
+        tide_terminal_api::TerminalEvent::Mouse(tide_terminal_api::MouseEvent {
+            kind: tide_terminal_api::MouseEventKind::Down(tide_terminal_api::MouseButton::Left),
+            column,
+            row,
+            modifiers: tide_terminal_api::Modifiers::from_bits(0),
+        })
+    }
+
+    #[test]
+    fn watcher_dispatch_invalidates_loaded_parent_and_ignores_unloaded() {
+        use tide_watch_api::WatchKind;
+
+        let dir = config_temp_dir("watcher-dispatch");
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).expect("mkdir sub");
+        std::fs::write(sub.join("nested.md"), "x").expect("seed nested");
+        let mut app = tide_bootstrap::build_app(Some(dir.clone()), 80, 24).expect("build app");
+
+        // Unloaded parent: mapping names it, but the app ignores
+        // the invalidation (fresh on first expand) — no request.
+        let fresh = sub.join("fresh.md");
+        std::fs::write(&fresh, "x").expect("seed fresh");
+        let actions = watcher_actions(
+            &[watch_ev(WatchKind::Created, &[fresh.as_path()])],
+            &dir,
+            app.path().map(PathBuf::as_path),
+        );
+        assert_eq!(actions.dirs_to_invalidate, vec![sub.clone()]);
+        for parent in &actions.dirs_to_invalidate {
+            assert!(!app.invalidate_dir(parent), "Unloaded must be ignored");
+        }
+        assert!(app.drain_dir_listing_requests().is_empty());
+
+        // Load `sub` through the real lister + apply flow.
+        app.handle_event(sidebar_mouse_down(0, 1))
+            .expect("expand sub");
+        let requests = app.drain_dir_listing_requests();
+        assert_eq!(requests.len(), 1);
+        let lister = tide_bootstrap::dir_lister(dir.clone());
+        let listing = lister(&requests[0].path).expect("list sub");
+        assert!(app.apply_dir_listing(&requests[0].path, Ok(listing), requests[0].request_id,));
+
+        // Loaded parent: the same mapping now queues a re-list.
+        let another = sub.join("another.md");
+        std::fs::write(&another, "x").expect("seed another");
+        let actions = watcher_actions(
+            &[watch_ev(WatchKind::Created, &[another.as_path()])],
+            &dir,
+            app.path().map(PathBuf::as_path),
+        );
+        for parent in &actions.dirs_to_invalidate {
+            assert!(app.invalidate_dir(parent), "Loaded must re-list");
+        }
+        let queued = app.drain_dir_listing_requests();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].path, sub);
+
+        // Rescan: every loaded dir (root + sub) re-requests.
+        assert!(app.invalidate_loaded_dirs() >= 2);
+        let queued = app.drain_dir_listing_requests();
+        assert!(queued.iter().any(|request| request.path == dir));
+        assert!(queued.iter().any(|request| request.path == sub));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn palette_index_patches_preserve_selection() {
+        use tide_terminal_api::{KeyCode, KeyEvent, Modifiers, TerminalEvent};
+
+        let dir = config_temp_dir("palette-patch");
+        for name in ["a.md", "b.md", "c.md"] {
+            std::fs::write(dir.join(name), "x").expect("seed");
+        }
+        let mut app = tide_bootstrap::build_app(Some(dir.clone()), 80, 24).expect("build app");
+        let press = |code: KeyCode, modifiers: Modifiers| {
+            TerminalEvent::Key(KeyEvent::press(code, modifiers))
+        };
+        app.handle_event(press(KeyCode::Char('p'), Modifiers::CONTROL))
+            .expect("open palette");
+        app.handle_event(press(KeyCode::Down, Modifiers::from_bits(0)))
+            .expect("select second");
+        let before = app.view().overlay.palette.clone().expect("palette open");
+        let selected_label = before.items[before.selected].clone();
+
+        // A created file landing in the index must not yank the
+        // selection; a removed one disappears from the matches.
+        app.index_file_created(&dir.join("a0.md"));
+        app.index_file_created(&dir.join("a0.md")); // dedupe
+        app.index_file_removed(&dir.join("a.md"));
+        let after = app.view().overlay.palette.clone().expect("palette open");
+        assert_eq!(
+            after.items[after.selected], selected_label,
+            "selection preserved by path: {before:?} -> {after:?}"
+        );
+        assert!(
+            after.items.iter().any(|item| item.ends_with("a0.md")),
+            "{after:?}"
+        );
+        assert!(
+            !after.items.iter().any(|item| item.ends_with("/a.md")),
+            "{after:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn palette_index_pump_applies_coalesced_batches_and_drops_stale() {
+        use tide_terminal_api::{KeyCode, KeyEvent, Modifiers, TerminalEvent};
+
+        let dir = config_temp_dir("index-pump");
+        for name in ["a.md", "b.md", "c.md"] {
+            std::fs::write(dir.join(name), "x").expect("seed");
+        }
+        let mut app = tide_bootstrap::build_app(Some(dir.clone()), 80, 24).expect("build app");
+        // Generation 1 begins over the startup root seed (a/b/c).
+        app.begin_files_reindex(1, false);
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut state = PaletteIndexState {
+            generation: 1,
+            cancel: None,
+            receiver: Some(receiver),
+        };
+        // Two same-generation batches (coalesced into one apply),
+        // a stale batch + stale finish from a superseded crawl,
+        // then the real finish.
+        sender
+            .send(IndexMsg::Batch {
+                generation: 1,
+                entries: vec![dir.join("a0.md"), dir.join("a.md")],
+            })
+            .expect("send batch 1");
+        sender
+            .send(IndexMsg::Batch {
+                generation: 1,
+                entries: vec![dir.join("d.md")],
+            })
+            .expect("send batch 2");
+        sender
+            .send(IndexMsg::Batch {
+                generation: 99,
+                entries: vec![dir.join("stale.md")],
+            })
+            .expect("send stale batch");
+        sender
+            .send(IndexMsg::Done {
+                generation: 99,
+                truncated: true,
+            })
+            .expect("send stale done");
+        sender
+            .send(IndexMsg::Done {
+                generation: 1,
+                truncated: false,
+            })
+            .expect("send done");
+
+        assert!(state.pump(&mut app), "accepted batch+done arm a redraw");
+        assert_eq!(app.files_generation(), 1);
+        assert!(!app.palette_indexing());
+        assert!(!app.files_truncated(), "stale finish must not truncate");
+
+        app.handle_event(TerminalEvent::Key(KeyEvent::press(
+            KeyCode::Char('p'),
+            Modifiers::CONTROL,
+        )))
+        .expect("open palette");
+        let palette = app.view().overlay.palette.clone().expect("palette open");
+        assert!(!palette.indexing);
+        assert_eq!(palette.indexed_files, 5, "{palette:?}");
+        for expected in ["a.md", "a0.md", "b.md", "c.md", "d.md"] {
+            assert!(
+                palette.items.iter().any(|item| item.ends_with(expected)),
+                "{expected} in {palette:?}"
+            );
+        }
+        assert!(
+            !palette.items.iter().any(|item| item.ends_with("stale.md")),
+            "stale batch dropped: {palette:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn palette_index_restart_bumps_generation_and_reindexes() {
+        let dir = config_temp_dir("index-restart");
+        for name in ["x.md", "y.md"] {
+            std::fs::write(dir.join(name), "x").expect("seed");
+        }
+        let mut app = tide_bootstrap::build_app(Some(dir.clone()), 80, 24).expect("build app");
+        let mut state = PaletteIndexState::new();
+
+        state.ensure_started(&mut app, &dir);
+        assert_eq!(state.generation, 1);
+        assert_eq!(app.files_generation(), 1);
+        assert!(app.palette_indexing());
+
+        // Rescan restart (doc §4.3): generation bumps, the list
+        // clears, and a fresh crawl streams in to completion.
+        state.restart(&mut app, &dir);
+        assert_eq!(state.generation, 2);
+        assert_eq!(app.files_generation(), 2);
+        assert!(app.palette_indexing(), "restart begins indexing");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.palette_indexing() {
+            state.pump(&mut app);
+            assert!(Instant::now() < deadline, "index crawl must finish");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!app.files_truncated());
+
+        // A late message from generation 1 is dropped by the pump.
+        state.ensure_started(&mut app, &dir); // no-op: generation stays 2
+        assert_eq!(app.files_generation(), 2);
+
+        use tide_terminal_api::{KeyCode, KeyEvent, Modifiers, TerminalEvent};
+        app.handle_event(TerminalEvent::Key(KeyEvent::press(
+            KeyCode::Char('p'),
+            Modifiers::CONTROL,
+        )))
+        .expect("open palette");
+        let palette = app.view().overlay.palette.clone().expect("palette open");
+        assert_eq!(palette.indexed_files, 2, "{palette:?}");
+        assert!(palette.items.iter().any(|item| item.ends_with("x.md")));
+        assert!(palette.items.iter().any(|item| item.ends_with("y.md")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dir_worker_barrier_expand_shows_loading_then_lands() {
+        use std::sync::{Arc, Condvar, Mutex};
+        use std::time::Duration as StdDuration;
+
+        let dir = config_temp_dir("dir-barrier");
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).expect("mkdir sub");
+        std::fs::write(sub.join("nested.md"), "x").expect("seed nested");
+        let mut app = tide_bootstrap::build_app(Some(dir.clone()), 80, 24).expect("build app");
+
+        // Gate-controlled lister: signals entry, blocks until
+        // released, then delegates to the real bootstrap lister.
+        struct Gate {
+            entered: bool,
+            released: bool,
+        }
+        let gate = Arc::new((
+            Mutex::new(Gate {
+                entered: false,
+                released: false,
+            }),
+            Condvar::new(),
+        ));
+        let real = tide_bootstrap::dir_lister(dir.clone());
+        let gate_lister: tide_bootstrap::DirLister = Arc::new({
+            let gate = Arc::clone(&gate);
+            move |path: &Path| {
+                let mut state = gate.0.lock().expect("gate lock");
+                state.entered = true;
+                gate.1.notify_all();
+                while !state.released {
+                    state = gate.1.wait(state).expect("gate wait");
+                }
+                drop(state);
+                real(path)
+            }
+        });
+        let (request_tx, request_rx) = std::sync::mpsc::channel();
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            tide_bootstrap::dir_listing_worker_loop(request_rx, result_tx, gate_lister);
+        });
+
+        // `sub/` is the only root entry (row 1) and preselected:
+        // the press expands it and queues one listing request.
+        app.handle_event(sidebar_mouse_down(0, 1))
+            .expect("sidebar press");
+        let requests = app.drain_dir_listing_requests();
+        assert_eq!(requests.len(), 1, "expand queues one request");
+        assert_eq!(requests[0].path, sub);
+        for request in requests {
+            request_tx.send(request).expect("forward to worker");
+        }
+
+        // While the gate is shut the worker is inside the lister
+        // and no result has been applied: the sidebar already
+        // renders (first-frame proxy) with a Loading row.
+        {
+            let mut state = gate.0.lock().expect("gate lock");
+            while !state.entered {
+                state = gate
+                    .1
+                    .wait_timeout(state, StdDuration::from_secs(10))
+                    .expect("gate wait_timeout")
+                    .0;
+                assert!(state.entered, "worker must enter the gated lister");
+            }
+        }
+        let texts: Vec<String> = app
+            .view()
+            .overlay
+            .sidebar
+            .iter()
+            .map(|row| row.text())
+            .collect();
+        assert!(texts.iter().any(|t| t.contains('…')), "{texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("nested.md")), "{texts:?}");
+
+        // Release the gate, apply the received result, and the
+        // child lands.
+        {
+            let mut state = gate.0.lock().expect("gate lock");
+            state.released = true;
+            gate.1.notify_all();
+        }
+        let result = result_rx.recv().expect("worker result");
+        assert!(app.apply_dir_listing(&result.path, result.result, result.request_id));
+        let texts: Vec<String> = app
+            .view()
+            .overlay
+            .sidebar
+            .iter()
+            .map(|row| row.text())
+            .collect();
+        assert!(texts.iter().any(|t| t.contains("nested.md")), "{texts:?}");
+        assert!(!texts.iter().any(|t| t.contains('…')), "{texts:?}");
+
+        drop(request_tx);
+        worker.join().expect("worker exits when requests close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_pump_spawns_worker_on_first_request_and_applies() {
+        // End-to-end slice-2/3 path: the production composition
+        // root opts into offload, a keystroke on a ≥512 KiB
+        // Markdown doc queues a render, and the pump lazily spawns
+        // the single worker thread, applies its result, and arms.
+        // §3.5 slice 3 removed the image gate: the DEFAULT config
+        // (`image_mode = auto`, production loader always wired)
+        // submits and applies — Auto first, then Card as a cheap
+        // regression pin that it still does.
+        use tide_terminal_api::{KeyCode, KeyEvent, Modifiers, TerminalEvent};
+
+        let dir = config_temp_dir("render-pump");
+        let doc = dir.join("big.md");
+        let mut source = String::from(
+            "# Title\n\n![x](https://badges.example.com/badge/build-passing-green)\n\n",
+        );
+        while source.len() < 600 * 1024 {
+            source.push_str("some words here\n");
+        }
+        std::fs::write(&doc, &source).expect("seed big doc");
+
+        for image_mode in ["auto", "card"] {
+            let mut config = tide_config_toml::Config::default();
+            config.editor.image_mode = image_mode.to_owned();
+            config.badges.endpoint = "https://badges.example.com".to_owned();
+            let badges_config = config.badges.clone();
+            let mut app = tide_bootstrap::build_app_with_config(Some(doc.clone()), config, 80, 24)
+                .expect("build app");
+            let press =
+                |code: KeyCode| TerminalEvent::Key(KeyEvent::press(code, Modifiers::from_bits(0)));
+            // Bound file starts in Normal; `i` enters Insert at 0,
+            // then typing `x` edits and (above the threshold)
+            // submits in both modes.
+            app.handle_event(press(KeyCode::Char('i')))
+                .expect("insert mode");
+            app.handle_event(press(KeyCode::Char('x'))).expect("type x");
+            assert_eq!(app.render_stats().submitted, 1, "mode {image_mode}");
+            assert_eq!(app.render_stats().applied, 0);
+
+            let mut request_tx: Option<Sender<tide_bootstrap::RenderRequest>> = None;
+            let mut result_rx: Option<Receiver<tide_bootstrap::RenderResult>> = None;
+            let mut pending: Option<tide_bootstrap::RenderRequest> = None;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while app.render_stats().applied == 0 {
+                assert!(Instant::now() < deadline, "render result must land");
+                pump_render_requests(
+                    &mut app,
+                    &mut request_tx,
+                    &mut result_rx,
+                    &mut pending,
+                    &badges_config,
+                );
+                if app.render_stats().applied == 0 {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            assert!(request_tx.is_some(), "worker spawned on first forward");
+            assert_eq!(app.render_stats().dropped_stale, 0);
+            assert!(app.buffer_text().starts_with("x# Title"));
+
+            // The pump-spawned worker recognised the custom-endpoint
+            // badge: its pill spans are in the applied outcome's
+            // model (under the default host the badge would degrade
+            // to a plain image with no pill colours). Checked before
+            // any mode switch triggers a sync re-parse with the app
+            // parser, which would mask the worker's own outcome.
+            let pill_texts: Vec<String> = app
+                .view()
+                .model
+                .lines
+                .iter()
+                .flat_map(|line| line.spans.iter())
+                .filter(|span| span.bg.is_some())
+                .map(|span| span.text.clone())
+                .collect();
+            assert!(
+                pill_texts.iter().any(|text| text.contains("passing")),
+                "custom-endpoint badge pill from worker outcome: {pill_texts:?}"
+            );
+
+            drop(request_tx);
+            drop(result_rx);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watcher_batch_due_waits_for_quiet_debounce() {
+        let t0 = Instant::now();
+        // Nothing pending: never due.
+        assert!(!watcher_batch_due(None, false, t0));
+        assert!(!watcher_batch_due(None, true, t0));
+        // New events this drain restart the wait even if aged.
+        assert!(!watcher_batch_due(
+            Some(t0),
+            true,
+            t0 + WATCHER_DEBOUNCE * 2
+        ));
+        // Quiet but too soon.
+        assert!(!watcher_batch_due(Some(t0), false, t0));
+        assert!(!watcher_batch_due(
+            Some(t0),
+            false,
+            t0 + WATCHER_DEBOUNCE - Duration::from_millis(1)
+        ));
+        // Quiet and aged exactly the debounce: due.
+        assert!(watcher_batch_due(Some(t0), false, t0 + WATCHER_DEBOUNCE));
+        assert!(watcher_batch_due(
+            Some(t0),
+            false,
+            t0 + WATCHER_DEBOUNCE * 4
+        ));
     }
 
     #[test]

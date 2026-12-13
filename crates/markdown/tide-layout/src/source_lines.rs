@@ -51,6 +51,28 @@ fn source_line_chunks<'a>(block: &Block, source: &'a str) -> Vec<(usize, &'a str
     chunks
 }
 
+/// Number of visual lines [`source_lines`] would emit for `block`:
+/// the [`source_line_chunks`] count over the char-boundary-clamped
+/// source slice, with the empty-slice case counting as the single
+/// blank line `source_lines` pushes. Counting `'\n'` bytes in the
+/// clamped slice (no chunk allocation) — `split_inclusive('\n')`
+/// yields one chunk per newline plus a final partial chunk iff the
+/// slice is non-empty and does not end with `'\n'`.
+pub(crate) fn source_line_count(block: &Block, source: &str) -> usize {
+    let start = floor_boundary(source, block.source.start.get());
+    let end = ceil_boundary(source, block.source.end.get());
+    let slice = &source[start..end];
+    if slice.is_empty() {
+        return 1;
+    }
+    let newlines = slice.bytes().filter(|&byte| byte == b'\n').count();
+    if slice.ends_with('\n') {
+        newlines
+    } else {
+        newlines + 1
+    }
+}
+
 /// Lays out a block verbatim from its source slice (syntax revealed).
 pub(crate) fn source_lines(
     block: &Block,
@@ -263,6 +285,9 @@ pub(crate) fn code_card_lines(
             styles: vec!["code_bg".to_owned(), style.to_owned()],
             source,
             destination: None,
+            fg: None,
+            bg: None,
+            bold: false,
         });
     }
     if !current.is_empty() || body.is_empty() {

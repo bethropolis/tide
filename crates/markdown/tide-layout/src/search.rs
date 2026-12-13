@@ -67,12 +67,14 @@ pub(crate) fn apply_search(line: &mut Line, matches: &[SourceRange], current: Op
         // changes (or the span ends).
         let mut run: Option<(Span, Option<&'static str>)> = None;
         let mut flush = |run: &mut Option<(Span, Option<&'static str>)>| {
-            if let Some((done, _)) = run.take() {
+            if let Some((mut done, _)) = run.take() {
+                done.compact_grapheme_sources();
                 new_spans.push(done);
             }
         };
-        for (i, grapheme) in span.text.graphemes(true).enumerate() {
-            let source = span.grapheme_sources.get(i).copied();
+        let mut sources = span.grapheme_sources.iter();
+        for grapheme in span.text.graphemes(true) {
+            let source = sources.next();
             let style = source.and_then(|range| search_style(range, matches, current));
             let same_run = run
                 .as_ref()
@@ -93,6 +95,9 @@ pub(crate) fn apply_search(line: &mut Line, matches: &[SourceRange], current: Op
                 let mut created = Span::new(String::new(), span_style.to_owned(), Vec::new());
                 created.styles = styles;
                 created.destination = span.destination.clone();
+                created.fg = span.fg;
+                created.bg = span.bg;
+                created.bold = span.bold;
                 run = Some((created, style));
             }
             if let Some((current, _)) = run.as_mut() {
@@ -105,4 +110,37 @@ pub(crate) fn apply_search(line: &mut Line, matches: &[SourceRange], current: Op
         flush(&mut run);
     }
     line.spans = new_spans;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tide_types::ByteOffset;
+
+    fn range(start: usize, end: usize) -> SourceRange {
+        SourceRange {
+            start: ByteOffset(start),
+            end: ByteOffset(end),
+        }
+    }
+
+    #[test]
+    fn search_split_preserves_explicit_colours_on_every_fragment() {
+        let mut line = Line::with_spans(vec![
+            Span::new("abcd", "text", (0..4).map(|i| range(i, i + 1)).collect()).with_colours(
+                Some((10, 20, 30)),
+                Some((40, 50, 60)),
+                true,
+            ),
+        ]);
+        apply_search(&mut line, &[range(1, 3)], None);
+        let texts: Vec<&str> = line.spans.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(texts, vec!["a", "bc", "d"]);
+        assert_eq!(line.spans[1].style, "search_match");
+        for span in &line.spans {
+            assert_eq!(span.fg, Some((10, 20, 30)), "{span:?}");
+            assert_eq!(span.bg, Some((40, 50, 60)), "{span:?}");
+            assert!(span.bold, "{span:?}");
+        }
+    }
 }

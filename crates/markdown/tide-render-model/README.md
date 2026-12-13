@@ -4,7 +4,10 @@ Framework-independent description of terminal content to draw. A
 `RenderModel` is a list of lines laid out for a specific terminal
 width; each `Span` carries its text, the semantic style name to resolve
 through the theme, and — per grapheme — the source range it came from
-(`grapheme_sources: Vec<SourceRange>`, whose `start`/`end` are
+(`grapheme_sources: GraphemeSources` — compact storage for the
+per-grapheme `Vec<SourceRange>` sequence: O(1) for contiguous ASCII /
+uniform-length and repeated synthetic spans, 1 byte/grapheme for
+other contiguous spans, explicit vector fallback otherwise; whose `start`/`end` are
 `tide_types::ByteOffset` UTF-8 byte offsets; see `Span::with_sources`,
 `Span::source`, and `Line::graphemes()`). That per-grapheme mapping is
 what lets hit-testing and cursor placement round-trip between screen

@@ -9,6 +9,11 @@ license.workspace = true
 name = "tide"
 path = "src/main.rs"
 
+[features]
+# Heap profiling (dev only, off by default — see
+# docs/architecture/dependency-rules.md). Never enable for release.
+dhat-heap = ["dep:dhat"]
+
 [dependencies]
 tide_app = { workspace = true }
 tide_bootstrap = { workspace = true }
@@ -18,6 +23,7 @@ tide_watch_api = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
 usage_rs = { workspace = true }
+dhat = { workspace = true, optional = true }
 
 [lints]
 workspace = true

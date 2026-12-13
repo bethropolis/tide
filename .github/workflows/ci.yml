@@ -13,3 +13,4 @@ jobs:
       - run: cargo test --workspace
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: bash scripts/check-dependency-boundaries.sh
+      - run: bash scripts/check-no-bundled-samples.sh

@@ -6,13 +6,25 @@ Provider-independent Markdown parser contract: implementations of
 `ParserCapabilities` (all flags default to `false`, CommonMark only).
 Parser-specific types (pulldown-cmark events, ranges, options) never
 appear in this API. `CachingParser` wraps a parser with a small cache
-keyed by (revision, source hash, length); any source change still
-reparses the full document — there is no incremental parse.
+keyed by (revision, source hash, length).
+
+Incremental reparse (dormant; design
+`docs/architecture/incremental-reparse.md`): `MarkdownParser::parse_windowed`
+is an additive defaulted trait method returning `Ok(None)` (decline ⇒
+whole parse) unless an implementor can prove a windowed result
+identical to the corresponding slice of a whole parse. `Some` carries a
+**window-only** document whose ranges are already in full-source
+coordinates; splicing it into the previous document is a later slice
+(`tide-document`). `window` expands an `EditSpan` hull to a safe
+reparse window (`expand_dirty_window`, `None` ⇒ whole parse), and
+`CachingParser::parse_cached_windowed` consults/delegates without ever
+retaining window-only results under the whole-source key.
 
 ## Layout
 
-- `parser` — the `MarkdownParser` trait, `ParseError`, `ParserCapabilities`
-- `cache` — `CachingParser`, `ParseCacheStats`
+- `parser` — the `MarkdownParser` trait, `ParseError`, `ParserCapabilities`, `WindowedParseRequest`
+- `window` — `EditSpan`, `expand_dirty_window`, safe-start/gap predicates, global triggers (§3.1a/§2.2)
+- `cache` — `CachingParser`, `ParseCacheStats`, `WindowedCacheStats`
 - `fingerprint` — shared cache identities (below)
 - `query` — read-only helpers (`blocks_in_range`, `tasks`, `table_rows`, …)
 

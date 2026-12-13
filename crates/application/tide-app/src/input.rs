@@ -3,11 +3,19 @@
 //!
 //! Dispatch order in `handle_key`:
 //!
-//! 1. The modal palette, outline or find bar (when open) claims every
-//!    key; they are mutually exclusive overlays.
+//! 1. The modal palette, outline, find bar, new-file prompt or
+//!    help overlay (when open) claims every key; they are mutually
+//!    exclusive overlays (help last of the five).
 //! 2. `Ctrl+E` (explorer toggle), `Ctrl+P` (palette), `Ctrl+O`
-//!    (outline) and `Ctrl+F` (find) are intercepted, in both modes
-//!    and either pane focus.
+//!    (outline), `Ctrl+F` (find), `Ctrl+G`/`F1` (help), `Ctrl+N`
+//!    (new file), `Ctrl+R` (edit-mode toggle — ruling B: also with
+//!    explorer focus) and `Ctrl+S`
+//!    on an unnamed buffer (Save As) are intercepted, in both
+//!    modes and either pane focus. The new-file prompt belongs to
+//!    the document pane, so opening it moves focus there (like
+//!    `Ctrl+F`); under a modal overlay `Ctrl+N`/`Ctrl+S` never
+//!    reach this step — the overlay claims them first (inside
+//!    find, `Ctrl+N` keeps its next-match meaning).
 //! 3. When the explorer pane is focused, global Ctrl commands and
 //!    `Alt+Enter` still run, then the explorer handler owns the key
 //!    (no fall-through document editing).
@@ -27,8 +35,9 @@ use tide_text::next_grapheme_boundary;
 use tide_types::ByteOffset;
 
 use crate::App;
+use crate::app::EditGroupKind;
 use crate::edit::source_line_bounds;
-use crate::types::{Action, AppError, EditorMode, PaneFocus};
+use crate::types::{Action, AppError, EditorMode, FileKind, NewFilePromptKind, PaneFocus};
 
 /// Editor actions derived from terminal events (input interpretation layer).
 ///
@@ -38,6 +47,11 @@ use crate::types::{Action, AppError, EditorMode, PaneFocus};
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum EditorAction {
     InsertText(String),
+    /// Typed Enter (Insert mode): inserts the buffer's cached
+    /// dominant line ending (B16) rather than a bare `"\n"`. Kept
+    /// distinct from `InsertText` so the ending is resolved at
+    /// execution time, where the cache lives.
+    InsertLineEnding,
     Backspace,
     Delete,
     MoveLeft(bool),
@@ -112,7 +126,7 @@ fn action_for(key: &KeyEvent) -> EditorAction {
         KeyCode::Tab if !ctrl => EditorAction::InsertText("\t".to_owned()),
         KeyCode::BackTab if !ctrl => EditorAction::InsertText("\t".to_owned()),
         KeyCode::Enter if alt => EditorAction::CopyLinkDestination,
-        KeyCode::Enter => EditorAction::InsertText("\n".to_owned()),
+        KeyCode::Enter => EditorAction::InsertLineEnding,
         KeyCode::Backspace => EditorAction::Backspace,
         KeyCode::Delete => EditorAction::Delete,
         KeyCode::Left => EditorAction::MoveLeft(extend),
@@ -158,18 +172,54 @@ fn global_ctrl_action(key: &KeyEvent) -> Option<EditorAction> {
 
 impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// Handles one terminal event.
+    ///
+    /// Two-step confirmations (dirty quit B12, external-change save
+    /// B13) arm on their first key and fire on the second
+    /// *consecutive* one: any other event disarms both. And a
+    /// recoverable I/O error escaping a handler is converted to a
+    /// status line + redraw here (B01) — `Err` is reserved for
+    /// invariant breaks (buffer/history/parse), the only failures
+    /// the terminal loop still treats as fatal.
     pub fn handle_event(&mut self, event: TerminalEvent) -> Result<Action, AppError> {
-        match event {
+        match &event {
+            TerminalEvent::Key(key) => {
+                let ctrl_char = |want: char| {
+                    key.modifiers.control()
+                        && matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&want))
+                };
+                if !ctrl_char('q') {
+                    self.pending_quit = false;
+                }
+                if !ctrl_char('s') {
+                    self.save_overwrite_armed = false;
+                }
+            }
+            _ => {
+                self.pending_quit = false;
+                self.save_overwrite_armed = false;
+            }
+        }
+        let result = match event {
             TerminalEvent::Resize { width, height } => {
                 self.width = width.max(1);
                 self.height = height.max(1);
-                self.refresh()?;
+                // Force-sync (off-thread doc §3.2 table): the width
+                // just changed, so the new frame lays out now, never
+                // stale; a render in flight from the old width is
+                // superseded by the sync adoption (and would drop on
+                // the width check besides).
+                self.refresh_force_sync()?;
                 // A new height changes how many palette/outline items fit.
                 self.ensure_palette_selection_visible();
                 self.ensure_outline_selection_visible();
+                self.ensure_help_selection_visible();
                 // ...and how many explorer entries fit: clamp the
                 // independent sidebar scroll offset to the new page.
                 self.clamp_explorer_scroll();
+                // B05: growing the window must clamp scroll_line to
+                // the last full window (no blank rows past the end),
+                // and shrinking must pull the cursor back into view.
+                self.ensure_cursor_visible();
                 Ok(Action::Redraw)
             }
             TerminalEvent::Paste(text) => {
@@ -183,12 +233,18 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                 if self.palette.is_some() {
                     self.paste_into_palette(&text);
                     Ok(Action::Redraw)
+                } else if self.newfile.is_some() {
+                    // Same single-line treatment as the palette:
+                    // paste extends the prompt text, never the buffer.
+                    self.paste_into_newfile(&text);
+                    Ok(Action::Redraw)
                 } else if self.find.is_some() {
                     self.paste_into_find(&text)?;
                     Ok(Action::Redraw)
-                } else if self.outline.is_some() {
-                    // The outline picker has no query: paste is ignored
-                    // rather than leaking into the buffer behind it.
+                } else if self.outline.is_some() || self.help.is_some() {
+                    // The outline picker / help overlay have no query:
+                    // paste is ignored rather than leaking into the
+                    // buffer behind them.
                     Ok(Action::None)
                 } else if self.focus == PaneFocus::Explorer {
                     self.status = "Explorer focused: paste ignored".to_owned();
@@ -200,6 +256,13 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             }
             TerminalEvent::Key(key) => self.handle_key(&key),
             TerminalEvent::Mouse(mouse) => self.handle_mouse(&mouse),
+        };
+        match result {
+            Err(AppError::Io(message)) => {
+                self.status = message;
+                Ok(Action::Redraw)
+            }
+            other => other,
         }
     }
 
@@ -227,6 +290,16 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         }
         if self.find.is_some() {
             return self.handle_find_key(key);
+        }
+        if self.newfile.is_some() {
+            return self.handle_newfile_key(key);
+        }
+        if self.help.is_some() {
+            // After palette/outline/find/newfile (they win — e.g.
+            // Ctrl+G inside find does nothing), before the global
+            // interceptions below: help's own handler closes help
+            // and delegates Ctrl+P/Ctrl+F/Ctrl+N/Ctrl+O.
+            return self.handle_help_key(key);
         }
         let ctrl = key.modifiers.control();
         if let KeyCode::Char(c) = key.code {
@@ -256,6 +329,42 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                 self.focus_document();
                 return self.open_find();
             }
+            if ctrl && c.eq_ignore_ascii_case(&'n') {
+                // New file (both modes, either pane; the prompt
+                // itself moves focus to the document). Unreached
+                // while a modal overlay is open — see step 1 above.
+                return Ok(self.open_newfile_prompt(NewFilePromptKind::New));
+            }
+            if ctrl && c.eq_ignore_ascii_case(&'g') {
+                // Help (plan §5: Ctrl+G primary, F1 alias below,
+                // `?` in Normal). Global like Ctrl+F: both modes
+                // and either pane focus. Unreached while another
+                // modal overlay is open (step 1 above wins).
+                return Ok(self.toggle_help());
+            }
+            if ctrl && c.eq_ignore_ascii_case(&'r') {
+                // Edit-mode toggle (plan §1 step 3): Normal -> Insert
+                // via `enter_insert_mode_at` (read-only refusal fires
+                // there unchanged), Insert -> Normal via the exact
+                // Esc path (`exit_insert_mode`). Intercepted here —
+                // after the modal claims above, before the
+                // explorer-focus dispatch — so it runs in both modes
+                // and either pane focus (ruling B) but is ignored
+                // while a modal overlay is open, and never reaches
+                // `action_for` as text.
+                return self.toggle_editor_mode();
+            }
+            if ctrl && c.eq_ignore_ascii_case(&'s') && self.path.is_none() {
+                // Save As: Ctrl+S on an unnamed buffer names it
+                // instead of the old dead-end status. A named
+                // buffer's Ctrl+S falls through to the usual save
+                // action below (including under explorer focus).
+                return Ok(self.open_newfile_prompt(NewFilePromptKind::SaveAs));
+            }
+        }
+        if key.code == KeyCode::F(1) {
+            // F1 alias for help (both modes, either pane; see Ctrl+G).
+            return Ok(self.toggle_help());
         }
         // Invariant guard: focus cannot rest on a hidden sidebar.
         if self.focus == PaneFocus::Explorer && !self.show_explorer {
@@ -283,12 +392,31 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// document start/end (via `action_for`).
     fn handle_insert_key(&mut self, key: &KeyEvent) -> Result<Action, AppError> {
         if key.code == KeyCode::Esc {
-            self.mode = EditorMode::Normal;
-            self.refresh()?;
-            self.ensure_cursor_visible();
-            return Ok(Action::Redraw);
+            return self.exit_insert_mode();
         }
         self.execute_document_action(action_for(key))
+    }
+
+    /// Leaves Insert mode for Normal, keeping cursor and selection
+    /// (the Esc-arm path in `handle_insert_key`; `Ctrl+R` in Insert
+    /// shares it exactly for behaviour parity).
+    fn exit_insert_mode(&mut self) -> Result<Action, AppError> {
+        self.mode = EditorMode::Normal;
+        self.end_edit_group();
+        self.refresh()?;
+        self.ensure_cursor_visible();
+        Ok(Action::Redraw)
+    }
+
+    /// `Ctrl+R` edit-mode toggle: Normal enters Insert at the cursor
+    /// (via `enter_insert_mode_at`, so a read-only file refuses with
+    /// its status hint and stays Normal); Insert exits to Normal via
+    /// the Esc path (`exit_insert_mode`).
+    fn toggle_editor_mode(&mut self) -> Result<Action, AppError> {
+        match self.mode {
+            EditorMode::Normal => self.enter_insert_mode_at(self.cursor),
+            EditorMode::Insert => self.exit_insert_mode(),
+        }
     }
 
     /// Normal-mode document keys. Global Ctrl commands run first;
@@ -302,7 +430,8 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// end; `i`/`a`/`I`/`A`/`o`/`O` enter Insert at the computed
     /// position; `u` undoes; `y` yanks (selection, else the code
     /// block under the cursor); `/` opens find; `n`/`N` repeat the
-    /// last find query. Every other printable key is ignored —
+    /// last find query; `p` toggles an opened image file between
+    /// Preview and Source (no-op otherwise). Every other printable key is ignored —
     /// Normal mode never inserts — as are Backspace/Delete.
     fn handle_normal_key(&mut self, key: &KeyEvent) -> Result<Action, AppError> {
         let ctrl = key.modifiers.control();
@@ -445,8 +574,27 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             'u' => self.execute_document_action(EditorAction::Undo),
             'y' => self.yank_selection_or_code_block(),
             '/' => self.open_find(),
+            // `?` opens help in Normal only (Insert types it via
+            // `action_for`); `n` below stays repeat-find (§5).
+            '?' => Ok(self.open_help()),
             'n' => self.repeat_find(true),
             'N' => self.repeat_find(false),
+            // `p` toggles an opened image file between its rendered
+            // Preview and its plain source view (SVG text; a raster's
+            // empty buffer). Image-only: a no-op everywhere else
+            // (preserving the previously unbound key's `None`).
+            // Both views stay read-only, so this can never enable
+            // editing — Insert entry is refused for images anyway.
+            'p' if self.file_kind == FileKind::Image => {
+                self.image_preview = !self.image_preview;
+                if self.image_preview {
+                    self.cursor = 0;
+                    self.selection_anchor = None;
+                }
+                self.refresh()?;
+                self.ensure_cursor_visible();
+                Ok(Action::Redraw)
+            }
             _ => Ok(Action::None),
         }
     }
@@ -465,8 +613,9 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         Ok(Action::Redraw)
     }
 
-    /// Normal-mode `o`: inserts `"\n"` at the current line's end and
-    /// enters Insert with the cursor after it, on the new line.
+    /// Normal-mode `o`: inserts the dominant line ending (B16) at
+    /// the current line's end and enters Insert with the cursor
+    /// after it, on the new line.
     fn open_line_below(&mut self) -> Result<Action, AppError> {
         if self.refuse_read_only() {
             return Ok(Action::Redraw);
@@ -476,15 +625,16 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         self.cursor = line_end;
         self.selection_anchor = None;
         self.mode = EditorMode::Insert;
-        self.insert_text("\n")?;
+        let line_ending = self.line_ending;
+        self.insert_text(line_ending)?;
         self.ensure_cursor_visible();
         Ok(Action::Redraw)
     }
 
-    /// Normal-mode `O`: inserts `"\n"` at the current line's start
-    /// and enters Insert with the cursor on the new blank line
-    /// above (i.e. back at the line start, before the inserted
-    /// newline).
+    /// Normal-mode `O`: inserts the dominant line ending (B16) at
+    /// the current line's start and enters Insert with the cursor
+    /// on the new blank line above (i.e. back at the line start,
+    /// before the inserted newline).
     fn open_line_above(&mut self) -> Result<Action, AppError> {
         if self.refuse_read_only() {
             return Ok(Action::Redraw);
@@ -494,7 +644,8 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         self.cursor = line_start;
         self.selection_anchor = None;
         self.mode = EditorMode::Insert;
-        self.insert_text("\n")?;
+        let line_ending = self.line_ending;
+        self.insert_text(line_ending)?;
         self.cursor = line_start;
         self.refresh()?;
         self.ensure_cursor_visible();
@@ -504,25 +655,59 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// Executes one document-pane editor action. Shared by the
     /// Insert-mode mapping and the Normal-mode/global commands.
     fn execute_document_action(&mut self, action: EditorAction) -> Result<Action, AppError> {
+        // B15: any action that is not itself a groupable edit (or
+        // the undo/redo/save paths, which commit the group in their
+        // own arm below) ends the open typing group — cursor moves,
+        // selection changes and commands each start a fresh undo
+        // step for whatever is typed next. InsertText/Backspace/
+        // Delete manage the group inside `insert_text`/their arms.
+        match &action {
+            EditorAction::InsertText(_)
+            | EditorAction::InsertLineEnding
+            | EditorAction::Backspace
+            | EditorAction::Delete
+            | EditorAction::Undo
+            | EditorAction::Redo
+            | EditorAction::Save
+            | EditorAction::Quit
+            | EditorAction::None => {}
+            _ => self.end_edit_group(),
+        }
         match action {
-            EditorAction::Quit => Ok(Action::Quit),
+            // B12: quitting with unsaved changes asks first; a
+            // second consecutive Ctrl+Q (any other event disarms —
+            // see `handle_event`) quits without saving.
+            EditorAction::Quit => {
+                if self.is_modified() && !self.pending_quit {
+                    self.pending_quit = true;
+                    self.status =
+                        "Unsaved changes — Ctrl+Q again to quit without saving".to_owned();
+                    Ok(Action::Redraw)
+                } else {
+                    Ok(Action::Quit)
+                }
+            }
             EditorAction::None => Ok(Action::None),
             EditorAction::Save => {
                 self.save()?;
                 Ok(Action::Redraw)
             }
             EditorAction::Undo => {
+                self.end_edit_group();
                 if let Some(cursor) = self.history.undo(&mut self.buffer)? {
                     self.cursor = cursor.get().min(self.buffer.byte_len());
                     self.selection_anchor = None;
+                    self.cursor_priority = true;
                     self.refresh()?;
                 }
                 Ok(Action::Redraw)
             }
             EditorAction::Redo => {
+                self.end_edit_group();
                 if let Some(cursor) = self.history.redo(&mut self.buffer)? {
                     self.cursor = cursor.get().min(self.buffer.byte_len());
                     self.selection_anchor = None;
+                    self.cursor_priority = true;
                     self.refresh()?;
                 }
                 Ok(Action::Redraw)
@@ -547,6 +732,14 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                 self.insert_text(&text)?;
                 Ok(Action::Redraw)
             }
+            EditorAction::InsertLineEnding => {
+                // B16: typed Enter inserts the cached dominant
+                // ending; `insert_text`'s paste normalisation is
+                // idempotent on it in both modes.
+                let line_ending = self.line_ending;
+                self.insert_text(line_ending)?;
+                Ok(Action::Redraw)
+            }
             EditorAction::Backspace => {
                 // Backspace with no selection edits through history
                 // directly, so the read-only guard lives here as well
@@ -567,6 +760,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                         .map(|b| b.get())
                         .unwrap_or(0);
                     if start < self.cursor {
+                        self.ensure_edit_group(EditGroupKind::Backspace);
                         self.history.delete(
                             &mut self.buffer,
                             SourceRange {
@@ -576,6 +770,8 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                             ByteOffset(self.cursor),
                         )?;
                         self.cursor = start;
+                        self.edit_group_end = start;
+                        self.cursor_priority = true;
                         self.refresh()?;
                     }
                 }
@@ -594,6 +790,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                         .map(|b| b.get())
                         .unwrap_or_else(|| self.buffer.byte_len());
                     if end > self.cursor {
+                        self.ensure_edit_group(EditGroupKind::DeleteForward);
                         self.history.delete(
                             &mut self.buffer,
                             SourceRange {
@@ -602,6 +799,8 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                             },
                             ByteOffset(self.cursor),
                         )?;
+                        self.edit_group_end = self.cursor;
+                        self.cursor_priority = true;
                         self.refresh()?;
                     }
                 }
@@ -649,6 +848,12 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             }
             EditorAction::MoveHome(extend) => {
                 self.prepare_move(extend);
+                // Model-reader force-sync (off-thread doc §3.2): the
+                // position/line-start below read `self.model`.
+                self.require_current_model()?;
+                // Windowed: the cursor's own line must be sliced in
+                // before its position is read (§3.3; no-op full).
+                self.ensure_cursor_materialized();
                 if let Some(pos) = position_of_source_snapped(&self.model, self.cursor)
                     // Column 0 may be sourceless content padding, so
                     // aim at the first source-backed cell (the same
@@ -661,6 +866,10 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             }
             EditorAction::MoveEnd(extend) => {
                 self.prepare_move(extend);
+                // Model-reader force-sync (off-thread doc §3.2):
+                // `source_at` below resolves against `self.model`.
+                self.require_current_model()?;
+                self.ensure_cursor_materialized();
                 let end = self.buffer.byte_len();
                 if let Some(pos) = position_of_source_snapped(&self.model, self.cursor) {
                     let col = self.model.width;
@@ -687,34 +896,26 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             }
             EditorAction::HalfPageUp(extend) => {
                 self.prepare_move(extend);
-                let steps = (self.body_rows() / 2).max(1);
-                for _ in 0..steps {
-                    self.move_visual(-1);
-                }
+                let steps = (self.body_rows() / 2).max(1) as isize;
+                self.move_visual_lines(-steps);
                 self.after_cursor_move()
             }
             EditorAction::HalfPageDown(extend) => {
                 self.prepare_move(extend);
-                let steps = (self.body_rows() / 2).max(1);
-                for _ in 0..steps {
-                    self.move_visual(1);
-                }
+                let steps = (self.body_rows() / 2).max(1) as isize;
+                self.move_visual_lines(steps);
                 self.after_cursor_move()
             }
             EditorAction::PageUp(extend) => {
                 self.prepare_move(extend);
                 let page = self.body_rows() as isize;
-                for _ in 0..page {
-                    self.move_visual(-1);
-                }
+                self.move_visual_lines(-page);
                 self.after_cursor_move()
             }
             EditorAction::PageDown(extend) => {
                 self.prepare_move(extend);
                 let page = self.body_rows() as isize;
-                for _ in 0..page {
-                    self.move_visual(1);
-                }
+                self.move_visual_lines(page);
                 self.after_cursor_move()
             }
         }

@@ -1,7 +1,7 @@
 //! Grapheme-cluster counting and byte-offset <-> grapheme-index conversion.
 
 use tide_types::{ByteOffset, GraphemeIndex, SourceRange};
-use unicode_segmentation::UnicodeSegmentation;
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
 /// Number of grapheme clusters in `text` (a count, not a position).
 #[must_use]
@@ -39,31 +39,134 @@ pub fn grapheme_to_byte(text: &str, grapheme: GraphemeIndex) -> ByteOffset {
 /// Byte offset of the next grapheme boundary strictly after `byte`.
 ///
 /// Returns `text.len()` when `byte` is at or past the last grapheme.
+///
+/// Windowed: [`GraphemeCursor`] walks forward only to the next
+/// boundary (plus the bounded pre-context a regional-indicator /
+/// emoji / Indic-conjunct decision may scan back over), instead of
+/// segmenting from the start of `text`. The former from-start loop
+/// is retained as a fallback if the cursor ever reports an error
+/// for a full-text chunk, so the result is unchanged either way.
 #[must_use]
 pub fn next_grapheme_boundary(text: &str, byte: ByteOffset) -> ByteOffset {
     let byte = snap_to_char_boundary(text, byte.get().min(text.len()));
-    for (start, cluster) in text.grapheme_indices(true) {
-        if start + cluster.len() > byte {
-            return ByteOffset(start + cluster.len());
+    if byte >= text.len() {
+        return ByteOffset(text.len());
+    }
+    let mut cursor = GraphemeCursor::new(byte, text.len(), true);
+    match cursor.next_boundary(text, 0) {
+        Ok(Some(end)) => ByteOffset(end),
+        Ok(None) => ByteOffset(text.len()),
+        Err(_) => {
+            for (start, cluster) in text.grapheme_indices(true) {
+                if start + cluster.len() > byte {
+                    return ByteOffset(start + cluster.len());
+                }
+            }
+            ByteOffset(text.len())
         }
     }
-    ByteOffset(text.len())
 }
 
 /// Byte offset of the grapheme boundary immediately before `byte`.
 ///
 /// Returns `0` when `byte` is at the start of the text.
+///
+/// Windowed like [`next_grapheme_boundary`]: the cursor walks
+/// backward only over the grapheme containing `byte` (plus bounded
+/// pre-context), with the former from-start loop as fallback.
 #[must_use]
 pub fn prev_grapheme_boundary(text: &str, byte: ByteOffset) -> ByteOffset {
     let byte = snap_to_char_boundary(text, byte.get().min(text.len()));
-    let mut prev = 0;
-    for (start, _) in text.grapheme_indices(true) {
-        if start >= byte {
+    if byte == 0 {
+        return ByteOffset(0);
+    }
+    let mut cursor = GraphemeCursor::new(byte, text.len(), true);
+    match cursor.prev_boundary(text, 0) {
+        Ok(Some(start)) => ByteOffset(start),
+        Ok(None) => ByteOffset(0),
+        Err(_) => {
+            let mut prev = 0;
+            for (start, _) in text.grapheme_indices(true) {
+                if start >= byte {
+                    break;
+                }
+                prev = start;
+            }
+            ByteOffset(prev)
+        }
+    }
+}
+
+/// First backward window tried by [`snap_down_to_grapheme_boundary`]
+/// (bytes before the snapped offset).
+const SNAP_BACKWARD_INITIAL_WINDOW: usize = 64;
+
+/// Largest backward window [`snap_down_to_grapheme_boundary`] tries
+/// before falling back to the from-start scan (bytes).
+const SNAP_BACKWARD_MAX_WINDOW: usize = 1024;
+
+/// Snaps `byte` *down* to the nearest grapheme boundary at or before
+/// it (the start of the grapheme containing it); `0` and offsets at
+/// or past the end stay at `0` / `text.len()`.
+///
+/// Windowed so a cursor snap after a text change is not an O(n)
+/// from-start segmentation: a [`GraphemeCursor`] is asked whether
+/// the char-snapped offset is itself a boundary and, if not, walks
+/// backward to the containing cluster's start, over a chunk that
+/// begins at most [`SNAP_BACKWARD_MAX_WINDOW`] bytes before the
+/// offset (doubling from [`SNAP_BACKWARD_INITIAL_WINDOW`]). The
+/// cursor is only trusted when its decision was made inside the
+/// chunk: pair decisions (GB3–GB9b) need only the neighbouring
+/// scalars, and the context-dependent decisions (regional-indicator
+/// parity GB12/13, emoji GB11, Indic conjunct GB9c) report
+/// `PreContext`/`PrevChunk` rather than guessing when their
+/// lookbehind reaches the chunk edge — the window then doubles.
+///
+/// Worst case: a cluster (or RI/Extend/ZWJ/GB11 pre-context run)
+/// longer than the maximum window (e.g. thousands of combining
+/// marks in one cluster) exhausts the windows and falls back to
+/// the former from-start [`grapheme_at_byte`] + [`grapheme_to_byte`]
+/// scan — O(n) for that pathological input only, never for
+/// ordinary text whose containing cluster is short.
+#[must_use]
+pub fn snap_down_to_grapheme_boundary(text: &str, byte: ByteOffset) -> ByteOffset {
+    let len = text.len();
+    let at = snap_to_char_boundary(text, byte.get().min(len));
+    if at == 0 || at == len {
+        return ByteOffset(at);
+    }
+    // The boundary decision at `at` needs the scalar starting there.
+    let after_end = (at + text[at..].chars().next().map_or(1, char::len_utf8)).min(len);
+    let mut window = SNAP_BACKWARD_INITIAL_WINDOW;
+    loop {
+        let start = snap_to_char_boundary(text, at.saturating_sub(window));
+        let chunk = &text[start..after_end];
+        let mut cursor = GraphemeCursor::new(at, len, true);
+        match cursor.is_boundary(chunk, start) {
+            Ok(true) => return ByteOffset(at),
+            Ok(false) => {
+                let mut prev_cursor = GraphemeCursor::new(at, len, true);
+                match prev_cursor.prev_boundary(chunk, start) {
+                    Ok(Some(found)) => return ByteOffset(found.min(at)),
+                    Ok(None) => return ByteOffset(0),
+                    // The containing cluster starts before this
+                    // chunk: retry with a wider window (or fall
+                    // back below once the widest window is tried).
+                    Err(_) => {}
+                }
+            }
+            // Pre-context (RI parity / GB11 emoji / InCB lookbehind)
+            // reaches before this chunk: widen and retry.
+            Err(_) => {}
+        }
+        if start == 0 || window >= SNAP_BACKWARD_MAX_WINDOW {
             break;
         }
-        prev = start;
+        window = (window.saturating_mul(2)).min(SNAP_BACKWARD_MAX_WINDOW);
     }
-    ByteOffset(prev)
+    // Pathological cluster/run longer than the widest window: the
+    // former from-start scan, correct for every input.
+    grapheme_to_byte(text, grapheme_at_byte(text, ByteOffset(at)))
 }
 
 /// Index of the grapheme containing `byte`.
@@ -329,5 +432,110 @@ mod tests {
         assert_eq!(byte_to_display_col("", ByteOffset(0), 4), CellColumn(0));
         assert_eq!(byte_to_display_col("", ByteOffset(9), 4), CellColumn(0));
         assert_eq!(display_col_to_byte("", CellColumn(0), 4), ByteOffset(0));
+    }
+
+    /// Former from-start implementations, kept as test oracles so the
+    /// windowed cursor paths must match them at every byte offset.
+    fn oracle_snap_down(text: &str, byte: usize) -> ByteOffset {
+        let byte = byte.min(text.len());
+        if byte == text.len() || text.is_empty() {
+            return ByteOffset(byte);
+        }
+        grapheme_to_byte(text, grapheme_at_byte(text, ByteOffset(byte)))
+    }
+
+    fn oracle_next(text: &str, byte: usize) -> ByteOffset {
+        let byte = snap_to_char_boundary(text, byte.min(text.len()));
+        for (start, cluster) in text.grapheme_indices(true) {
+            if start + cluster.len() > byte {
+                return ByteOffset(start + cluster.len());
+            }
+        }
+        ByteOffset(text.len())
+    }
+
+    fn oracle_prev(text: &str, byte: usize) -> ByteOffset {
+        let byte = snap_to_char_boundary(text, byte.min(text.len()));
+        let mut prev = 0;
+        for (start, _) in text.grapheme_indices(true) {
+            if start >= byte {
+                break;
+            }
+            prev = start;
+        }
+        ByteOffset(prev)
+    }
+
+    #[test]
+    fn windowed_boundaries_match_from_start_oracles() {
+        // Clusters/runs wider than the snap window (1024 bytes) are
+        // included so the documented fallback path is exercised:
+        // a ~1600-byte combining cluster, a 400-RI run (1600 bytes)
+        // and a long ZWJ emoji chain.
+        let giant_combining = format!("xe{}y\nnext\n", "\u{301}".repeat(800));
+        let giant_ri = "\u{1F1E6}".repeat(400);
+        let giant_zwj = format!("{}\u{200D}{}x", "\u{1F600}".repeat(300), "\u{1F600}");
+        let corpora: Vec<String> = vec![
+            String::new(),
+            "a".to_owned(),
+            "hello\nworld\r\n".to_owned(),
+            "e\u{301}x€".to_owned(),
+            "👨\u{200d}👩\u{200d}👧x".to_owned(),
+            "\u{1F1E6}\u{1F1E7}\u{1F1E8}\u{1F1E9}\u{1F1EA}\nmid".to_owned(),
+            "\u{1100}\u{1161}\u{11A8}\u{AC00}\u{3099}".to_owned(),
+            "हिन्दी\n".to_owned(),
+            giant_combining,
+            giant_ri,
+            giant_zwj,
+        ];
+        for text in &corpora {
+            for at in 0..=text.len() + 2 {
+                assert_eq!(
+                    snap_down_to_grapheme_boundary(text, ByteOffset(at)),
+                    oracle_snap_down(text, at),
+                    "snap_down mismatch at {at} in {text:?}"
+                );
+                assert_eq!(
+                    next_grapheme_boundary(text, ByteOffset(at)),
+                    oracle_next(text, at),
+                    "next mismatch at {at} in {text:?}"
+                );
+                assert_eq!(
+                    prev_grapheme_boundary(text, ByteOffset(at)),
+                    oracle_prev(text, at),
+                    "prev mismatch at {at} in {text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn snap_down_edges() {
+        assert_eq!(
+            snap_down_to_grapheme_boundary("", ByteOffset(0)),
+            ByteOffset(0)
+        );
+        assert_eq!(
+            snap_down_to_grapheme_boundary("", ByteOffset(9)),
+            ByteOffset(0)
+        );
+        // Mid-scalar and mid-cluster offsets floor to the cluster start.
+        let s = "e\u{301}x";
+        assert_eq!(
+            snap_down_to_grapheme_boundary(s, ByteOffset(1)),
+            ByteOffset(0)
+        );
+        assert_eq!(
+            snap_down_to_grapheme_boundary(s, ByteOffset(2)),
+            ByteOffset(0)
+        );
+        assert_eq!(
+            snap_down_to_grapheme_boundary(s, ByteOffset(3)),
+            ByteOffset(3)
+        );
+        assert_eq!(
+            snap_down_to_grapheme_boundary(s, ByteOffset(99)),
+            ByteOffset(3 + 1)
+        );
     }
 }

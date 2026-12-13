@@ -17,6 +17,14 @@ pub struct PaletteData {
     /// [`PaletteData::visible_window`] (which clamps and guarantees
     /// the selection is shown) rather than slicing raw.
     pub scroll_offset: usize,
+    /// Whether the background palette file index is still being
+    /// built (generation-tagged batches may still arrive and grow
+    /// `items` under an open palette). Rendered as a prompt-line
+    /// suffix; carries no geometry change (lazy-explorer doc §3.4).
+    pub indexing: bool,
+    /// Number of files indexed so far (`items` may be far fewer
+    /// while a query filters the partial index).
+    pub indexed_files: usize,
 }
 
 impl PaletteData {
@@ -95,6 +103,86 @@ pub struct FindBarData {
     pub current: Option<usize>,
 }
 
+/// Modal new-file / Save-As prompt state drawn on the status row
+/// (`Ctrl+N`, or `Ctrl+S` on an unnamed buffer): the prompt label
+/// (`"New file:"` / `"Save as:"`, chosen by the application from the
+/// flow that opened it) and the single-line path text being edited.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NewFilePromptData {
+    /// Prompt label shown before the query (e.g. `"New file:"`).
+    pub label: String,
+    /// Path text typed so far (prefilled by the application).
+    pub query: String,
+}
+
+/// Which empty-state variant applies: the wired explorer root has no
+/// entries at all (`EmptyFolder`), or it has entries but none is open
+/// (`HasFiles` — the hint list additionally offers opening/explorer).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EmptyStateVariant {
+    /// No entries in the wired tree (or no tree wired): empty folder.
+    #[default]
+    EmptyFolder,
+    /// Tree has root entries, but no file is open in the buffer.
+    HasFiles,
+}
+
+/// Empty-state landing block shown in place of an empty unnamed
+/// buffer (plan §1.1/§1.2/§5): built-in constants only, assembled by
+/// the application (title/tagline/footer and the mode-dependent
+/// `(key, description)` hint list); renderers never read files.
+///
+/// `one_line` is the small-window fallback text, already chosen by
+/// the application for the current editor mode (§5), e.g.
+/// `"Tide — type to write · Ctrl+N new · Ctrl+G help · Ctrl+Q quit"`.
+/// An empty `one_line` asks the renderer to synthesise the generic
+/// Insert-safe fallback (`Tide — Ctrl+N new file · …`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EmptyStateData {
+    /// Empty-folder vs has-files variant.
+    pub variant: EmptyStateVariant,
+    /// Explorer root display label (tree root, or `"."` unwired).
+    pub root_label: String,
+    /// Title line (e.g. `"Tide"`).
+    pub title: String,
+    /// Tagline under the title.
+    pub tagline: String,
+    /// Dim footer line (e.g. `"<root> — empty folder"`).
+    pub footer: String,
+    /// Mode-dependent `(key, description)` hint rows.
+    pub hints: Vec<(String, String)>,
+    /// One-line small-window fallback (mode-specific; see above).
+    pub one_line: String,
+}
+
+/// Modal help overlay state (Ctrl+G / F1 / `?` in Normal): static
+/// `(key, action)` rows with an outline-style selection window, so
+/// small terminals page instead of truncating.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HelpData {
+    /// `(key, action)` rows.
+    pub rows: Vec<(String, String)>,
+    /// Selected row index.
+    pub selected: usize,
+    /// First visible row index.
+    pub scroll_offset: usize,
+}
+
+impl HelpData {
+    /// The `(start, end)` window of `rows` to draw for `capacity`
+    /// visible rows. See [`visible_window`].
+    #[must_use]
+    pub fn visible_window(&self, capacity: usize) -> (usize, usize) {
+        visible_window(self.rows.len(), self.selected, self.scroll_offset, capacity)
+    }
+
+    /// `selected` clamped into the row list (`0` when empty).
+    #[must_use]
+    pub fn clamped_selected(&self) -> usize {
+        self.selected.min(self.rows.len().saturating_sub(1))
+    }
+}
+
 /// One structured sidebar (explorer) row.
 ///
 /// `segments` are `(text, style_name)` runs in left-to-right order;
@@ -171,6 +259,16 @@ pub struct OverlayData {
     pub outline: Option<OutlineData>,
     /// Find bar, when searching: replaces the status row text.
     pub find: Option<FindBarData>,
+    /// New-file / Save-As prompt, when open: replaces the status row
+    /// text (and takes precedence over `find` if both are set, which
+    /// the application never does — the overlays are exclusive).
+    pub newfile: Option<NewFilePromptData>,
+    /// Empty-state landing block, when the buffer is empty and
+    /// unnamed and no modal overlay is open (mutually exclusive in
+    /// practice: the application builds it only then).
+    pub empty_state: Option<EmptyStateData>,
+    /// Help overlay, when open (modal, like the outline).
+    pub help: Option<HelpData>,
 }
 
 /// Computes the visible `(start, end)` slice of a list of
@@ -366,6 +464,8 @@ mod tests {
             items: (0..items).map(|i| i.to_string()).collect(),
             selected,
             scroll_offset,
+            indexing: false,
+            indexed_files: items,
         }
     }
 
@@ -413,6 +513,51 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn overlay_data_defaults_to_no_newfile_prompt() {
+        assert_eq!(OverlayData::default().newfile, None);
+        let prompt = NewFilePromptData {
+            label: "New file:".to_owned(),
+            query: "./untitled.md".to_owned(),
+        };
+        assert_eq!(prompt.label, "New file:");
+        assert_eq!(prompt.query, "./untitled.md");
+        let overlay = OverlayData {
+            newfile: Some(prompt),
+            ..Default::default()
+        };
+        assert_eq!(
+            overlay.newfile.as_ref().map(|data| data.label.as_str()),
+            Some("New file:")
+        );
+    }
+
+    #[test]
+    fn overlay_data_defaults_to_no_empty_state_or_help() {
+        let overlay = OverlayData::default();
+        assert_eq!(overlay.empty_state, None);
+        assert_eq!(overlay.help, None);
+        let empty = EmptyStateData {
+            variant: EmptyStateVariant::HasFiles,
+            root_label: "/tmp/proj".to_owned(),
+            title: "Tide".to_owned(),
+            tagline: "Markdown-first terminal workspace".to_owned(),
+            footer: "/tmp/proj".to_owned(),
+            hints: vec![("Ctrl+N".to_owned(), "New file".to_owned())],
+            one_line: "Tide — Ctrl+N new file · Ctrl+G help · Ctrl+Q quit".to_owned(),
+        };
+        assert_eq!(empty.variant, EmptyStateVariant::HasFiles);
+        assert_eq!(empty.hints[0].0, "Ctrl+N");
+        let help = HelpData {
+            rows: vec![("Ctrl+G".to_owned(), "Help".to_owned())],
+            selected: 9,
+            scroll_offset: 0,
+        };
+        assert_eq!(help.visible_window(4), (0, 1));
+        assert_eq!(help.clamped_selected(), 0);
+        assert_eq!(HelpData::default().clamped_selected(), 0);
     }
 
     #[test]

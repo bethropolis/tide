@@ -1,0 +1,19 @@
+[package]
+name = "tide-badge-curl"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "tide_badge_curl"
+path = "src/lib.rs"
+
+[dependencies]
+tide_badge = { workspace = true }
+tide_badge_api = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

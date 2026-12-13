@@ -14,11 +14,16 @@
 //! behaviour is unchanged from the former single-file layout):
 //!
 //! - `app` — struct definition, construction, accessors, wiring builders.
+//! - `badges` — app-owned badge resolver state (endpoint, spec map, epoch).
 //! - `input` — key mapping and top-level event dispatch.
 //! - `mouse` — pointer handling (click/drag/wheel, sidebar & palette).
 //! - `palette` — fuzzy palette filtering, paging, modal keys/clicks.
 //! - `outline` — heading picker collection, paging, modal keys/clicks.
 //! - `find` — inline find bar matching, cycling, accept/cancel, n/N repeat.
+//! - `newfile` — new-file / Save-As prompt (Ctrl+N, Ctrl+S on an unnamed buffer).
+//! - `help` — static keymap overlay (Ctrl+G / F1 / `?` in Normal).
+//! - `images` — shared block-image resolver (loader + decode cache)
+//!   used by both the sync refresh path and the render worker.
 //! - `explorer` — explorer sidebar tree, navigation, refresh.
 //! - `session` — per-document view-state restore/save.
 //! - `workspace` — multi-root workspace state restore/save.
@@ -27,11 +32,15 @@
 //! - `types` — [`AppError`], [`Action`], and palette state.
 
 mod app;
+mod badges;
 mod edit;
 mod explorer;
 mod find;
+mod help;
+mod images;
 mod input;
 mod mouse;
+mod newfile;
 mod outline;
 mod palette;
 mod session;
@@ -41,7 +50,51 @@ mod workspace;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_badges;
+#[cfg(test)]
+mod tests_badges_net;
+#[cfg(test)]
+mod tests_click_edit;
+#[cfg(test)]
+mod tests_empty_help;
+#[cfg(test)]
+mod tests_fuzz;
+#[cfg(test)]
+mod tests_html_headers;
+#[cfg(test)]
+mod tests_incremental;
+#[cfg(test)]
+mod tests_lazy;
+#[cfg(test)]
+mod tests_line_endings;
+#[cfg(test)]
+mod tests_newfile;
+#[cfg(test)]
+mod tests_palette_index;
+#[cfg(test)]
+mod tests_pending_edit;
+#[cfg(test)]
+mod tests_prompt_render;
+#[cfg(test)]
+mod tests_render_offload;
+#[cfg(test)]
+mod tests_svg;
+#[cfg(test)]
+mod tests_theme_scheme;
+#[cfg(test)]
+mod tests_windowed;
+#[cfg(test)]
+mod tests_windowed_plain;
 
 pub use app::App;
-pub use types::{Action, AppError, EditorMode, ImageLoader, PaneFocus};
+pub use badges::{
+    BadgeCacheEntry, BadgeFetchData, BadgeFetchKind, BadgeRequest, BadgeResult, BadgesMode,
+    default_badge_cache_path, load_badge_cache, save_badge_cache,
+};
+pub use images::ImageResolver;
+pub use types::{
+    Action, AppError, DirLister, DirListingRequest, DirListingResult, EditorMode, ImageLoader,
+    ImageSource, PaneFocus, RenderOutcome, RenderRequest, RenderResult, RenderStats,
+};
 pub use view::AppView;

@@ -1,0 +1,165 @@
+name: Bench
+
+# Non-gating perf bench (Phase 4 guardrail, docs/plans/performance.md).
+#
+# Triggers: ci.yml fires on every push/PR, but that job is a debug
+# check/test/clippy pass. This job adds a full release build, and its
+# pty timings on shared runners are inherently noisy, so running it on
+# every PR would be slow and flaky for a signal that is non-gating
+# anyway. Instead: manually (workflow_dispatch), on push to dev (the
+# integration branch), and weekly via schedule (note: GitHub only runs
+# scheduled workflows from the default branch, so the cron starts
+# firing once this file reaches main).
+#
+# Non-gating by construction: every bench run step has
+# continue-on-error, and the verdict step always exits 0 — it only
+# prints PASS/WARN lines (plus a step summary). Thresholds are
+# regression tripwires set far above measured values (see
+# docs/architecture/perf-budget.md, "CI bench"), not the perf budget
+# itself. To promote this to a gating job later: drop continue-on-error
+# and exit 1 on WARN once runner baselines are stable.
+on:
+  workflow_dispatch:
+  push:
+    branches: [dev]
+  schedule:
+    - cron: "23 6 * * 1" # Mondays 06:23 UTC
+
+permissions:
+  contents: read
+
+env:
+  TERM: xterm-256color
+  # Fresh per-runner directory: no-arg launches restore the last
+  # session, so bench runs must never inherit a real config dir.
+  XDG_CONFIG_HOME: ${{ runner.temp }}/tide-bench-config
+
+jobs:
+  bench:
+    name: Perf bench (non-gating)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.0
+        # No rustfmt/clippy components: ci.yml owns those checks.
+
+      - name: Prepare isolated env and 1 MiB doc
+        run: |
+          mkdir -p "$XDG_CONFIG_HOME" "$RUNNER_TEMP/bench"
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          target = 1024 * 1024
+          chunk = (
+              "# Generated 1 MiB bench document\n\n"
+              + ("Tide bench paragraph: deterministic filler text for a generated Markdown document.\n" * 4)
+              + "\n"
+          )
+          out = (chunk * (target // len(chunk) + 1))[:target]
+          assert len(out.encode()) == target  # chunk is ASCII-only
+          p = Path(os.environ["RUNNER_TEMP"]) / "bench" / "big.md"
+          p.write_text(out)
+          print(f"generated {p} ({p.stat().st_size} bytes)")
+          PY
+
+      - name: Build release tide-cli
+        run: cargo build --release -p tide-cli
+
+      # first-frame.py chdirs to argv[2] BEFORE execv(argv[1]), and
+      # execv does not search PATH — the binary path must be absolute.
+      - name: First frame, repo cwd
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          BIN="$PWD/target/release/tide"
+          test -x "$BIN"
+          timeout 120 python3 scripts/bench/first-frame.py "$BIN" "$PWD" 2>&1 \
+            | tee "$RUNNER_TEMP/bench/first-frame-repo.txt"
+
+      # The cwd regression that mattered: no-arg launch in $HOME used
+      # to take >= 4 s (unbounded explorer walk); now ~10 ms locally.
+      - name: First frame, $HOME cwd
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          BIN="$PWD/target/release/tide"
+          test -x "$BIN"
+          timeout 120 python3 scripts/bench/first-frame.py "$BIN" "$HOME" 2>&1 \
+            | tee "$RUNNER_TEMP/bench/first-frame-home.txt"
+
+      - name: First frame, 1 MiB doc
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          BIN="$PWD/target/release/tide"
+          test -x "$BIN"
+          timeout 120 python3 scripts/bench/first-frame.py "$BIN" "$RUNNER_TEMP/bench" "$RUNNER_TEMP/bench/big.md" 2>&1 \
+            | tee "$RUNNER_TEMP/bench/first-frame-doc.txt"
+
+      - name: RSS/CPU, 1 MiB doc
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          BIN="$PWD/target/release/tide"
+          test -x "$BIN"
+          timeout 180 python3 scripts/bench/mem-cpu.py "$BIN" "$RUNNER_TEMP/bench" "$RUNNER_TEMP/bench/big.md" 2>&1 \
+            | tee "$RUNNER_TEMP/bench/mem-cpu.txt"
+
+      - name: Verdict (non-gating, always exits 0)
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import os, re, statistics, sys
+          from pathlib import Path
+          base = Path(os.environ["RUNNER_TEMP"]) / "bench"
+          lines = ["## Perf bench verdict (non-gating)"]
+          # Thresholds (median of the harness's 3 runs) sit far above
+          # the 2026-12-13 local measurements in perf-budget.md:
+          #   repo cwd   warm 28-33 ms (cold first run 1500 ms) -> 2000
+          #   $HOME cwd  9-10 ms (pre-fix regression >= 4000 ms) -> 500
+          #   1 MiB doc  0.84 MB measured 412-433 ms            -> 5000
+          #   RSS        budget 20+5x1 MiB is unmet (0.5 MB doc ->
+          #              129 MiB baseline implies ~200 MiB here) -> 512
+          def first_frame(name):
+              p = base / name
+              if not p.exists():
+                  return []
+              return [int(x) for x in re.findall(r"first-output (\d+) ms", p.read_text(errors="replace"))]
+          def verdict(label, values, threshold):
+              # The harness prints "0 ms" when no output >200 bytes was
+              # seen; treat that (or a short run list) as WARN, not PASS.
+              if len(values) != 3 or 0 in values:
+                  lines.append(f"- WARN {label}: expected 3 non-zero runs, got {values} (threshold {threshold} ms)")
+                  return
+              med = statistics.median(values)
+              status = "PASS" if med <= threshold else "WARN"
+              lines.append(f"- {status} {label}: median {med:.0f} ms (threshold {threshold} ms, runs {values})")
+          verdict("first-frame repo cwd", first_frame("first-frame-repo.txt"), 2000)
+          verdict("first-frame $HOME cwd", first_frame("first-frame-home.txt"), 500)
+          verdict("first-frame 1 MiB doc", first_frame("first-frame-doc.txt"), 5000)
+          mp = base / "mem-cpu.txt"
+          m = re.search(r"after-start rss=([0-9.]+)MiB", mp.read_text(errors="replace")) if mp.exists() else None
+          if m:
+              rss = float(m.group(1))
+              status = "PASS" if rss <= 512 else "WARN"
+              lines.append(f"- {status} RSS 1 MiB doc (after-start): {rss:.1f} MiB (threshold 512 MiB)")
+          else:
+              lines.append("- WARN RSS 1 MiB doc: no parseable mem-cpu output (threshold 512 MiB)")
+          text = "\n".join(lines)
+          print(text)
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary:
+              Path(summary).write_text(text + "\n")
+          sys.exit(0)
+          PY
+
+      - name: Upload bench logs
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-bench-${{ github.run_id }}
+          path: ${{ runner.temp }}/bench/*.txt
+          if-no-files-found: warn
+          retention-days: 14

@@ -8,18 +8,26 @@ mod cache;
 mod fingerprint;
 mod parser;
 mod query;
+mod window;
 
-pub use cache::{CachingParser, DEFAULT_PARSE_CACHE_CAPACITY, ParseCacheStats};
+pub use cache::{
+    CachingParser, DEFAULT_PARSE_CACHE_BYTE_BUDGET, DEFAULT_PARSE_CACHE_CAPACITY,
+    PARSE_CACHE_LARGE_SOURCE_BYTES, ParseCacheStats, WindowedCacheStats,
+};
 pub use fingerprint::{SourceFingerprint, document_fingerprint};
-pub use parser::{MarkdownParser, ParseError, ParserCapabilities};
+pub use parser::{MarkdownParser, ParseError, ParserCapabilities, WindowedParseRequest};
 pub use query::{
     blocks_in_range, heading_level, inlines_of_kind, links_in_block, table_rows, tasks,
 };
 pub use tide_document::{
-    Block, BlockKind, Document, InlineKind, InlineSpan, QuoteKind, TableAlign, TableCellInfo,
-    TaskState,
+    Block, BlockKind, Document, InlineKind, InlineSpan, QuoteKind, SpliceInfo, TableAlign,
+    TableCellInfo, TaskState,
 };
 pub use tide_types::{ByteOffset, GraphemeIndex, Revision, SourceRange};
+pub use window::{
+    EditSpan, expand_dirty_window, gap_has_blank_line, gap_has_blank_line_between, is_line_start,
+    is_safe_start_block, text_has_ref_definition_line, window_has_global_trigger,
+};
 
 #[cfg(test)]
 mod tests {

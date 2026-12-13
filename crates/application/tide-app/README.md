@@ -23,16 +23,28 @@ elsewhere while the palette is open are ignored).
 - Startup mode: `App::new` with a bound path starts in **Normal**;
   with no path (empty unnamed buffer) it starts in **Insert**.
   `with_restored_session` on an app bound to a path (re)sets Normal.
-  Other builders preserve the mode. Opening a file
-  (`open_file`, via palette/explorer/link) does not change pane
-  focus; it keeps the current mode for Markdown files and forces
-  Normal for code files (they are read-only, see below).
+  Other builders preserve the mode. Successfully opening a file
+  (`open_file`, via palette/explorer/link) always lands in
+  **Normal**, for Markdown and code alike (code files are
+  read-only, see below), whatever the mode was before. `Ctrl+R`
+  toggles Normal ⇄ Insert in either pane (ignored while a modal
+  overlay is open; refused on read-only files), and `Esc` also
+  exits Insert to Normal. If the current buffer has unsaved
+  changes, or the target cannot be read, the open is refused with
+  a status line and nothing changes (buffer, path, mode and
+  history are untouched);
+  the palette stays open in that case so another file can be picked.
 - Focus transitions: opening the explorer (`Ctrl+E`, or
   `with_explorer_open(true)` at startup) leaves/becomes **Document**
   focus. Closing it while explorer-focused returns focus to the
-  document. A sidebar mouse click (or wheel over the sidebar) focuses
-  the explorer; a document mouse click focuses the document. Hiding
-  the sidebar can never leave focus on the explorer.
+  document. A single sidebar mouse click on a file row selects and
+  opens it and focuses the document (a refused open, e.g. unsaved
+  changes, keeps explorer focus with a status hint; clicking the
+  already-open file only focuses it, never reloads); a click on a
+  directory row toggles expand/collapse and keeps explorer focus,
+  as do a header-row click and the sidebar wheel. A document mouse
+  click focuses the document. Hiding the sidebar can never leave
+  focus on the explorer.
 - Reveal follows the mode: in Insert the active block renders its raw
   source (`LayoutOptions::reveal_active_block`); in Normal every
   block renders. Switching mode re-lays out, so the change is
@@ -55,8 +67,9 @@ from the document.
 The bound path's extension decides how the app treats it
 (`FileKind::from_path`, case-insensitive): `md`, `markdown`, `mdown`,
 `mkd`, `mdx`, `mdwn`, `mdtxt`, `mdtext` and `rmd` are **Markdown**;
-every other extension, and an extensionless path, is **Code**. An
-unnamed buffer counts as Markdown.
+`svg`, `svgz`, `png`, `jpg`, `jpeg`, `gif`, `webp` and `bmp` are
+**Image**; every other extension, and an extensionless path, is
+**Code**. An unnamed buffer counts as Markdown.
 
 - Markdown files use the rich renderer and stay editable.
   `App::is_markdown()` reports this kind. Layout gets one cell of
@@ -67,15 +80,92 @@ unnamed buffer counts as Markdown.
   `plain_language`). They get no left padding (the gutter is the
   margin) and one trailing cell. Markdown syntax is literal there:
   `#` lines are not headings and `![x](y)` is not an image slot.
-- Code files are **read-only** (`App::is_read_only()`): `open_file`
-  re-derives the kind and forces Normal mode, and
-  `refuse_read_only` blocks insertion/deletion (`insert_text`,
-  `delete_selection`, Backspace/Delete), cut, task toggling
-  (`Ctrl+T`) and every Insert entry (`i`/`a`/`I`/`A`/`o`/`O`, and the
-  Normal Enter fallback), with the status `Read-only: code file`.
-  Navigation, selections, find, outline, palette, explorer, details
-  folding and link activation remain available. Undo/redo need no
-  guard because opening a file clears history.
+- Dynamic badges fetch under the `[badges]` policy (`mode`
+  `strict`/`off`, default `strict`; `endpoint` https URL, default
+  `https://img.shields.io`; `allow_hosts` extra bare hostnames;
+  `cache_ttl_secs`, default 3600): only allow-listed https hosts are
+  contacted, lazily for badges near the viewport, on a background
+  worker via the CLI pump (`drain_badge_requests` /
+  `apply_badge_result`); results are disk-cached stale-while-
+  revalidate. A per-workspace `badges_mode` (`workspace.toml`)
+  overrides the config default; pressing `b` in the help overlay
+  toggles the effective mode for the workspace root. Blocked/off
+  dynamic badges render a lock marker, failed fetches `?`; static
+  badges never enqueue. (Custom-endpoint badges are not yet
+  *recognised* as badges at parse time — recognition uses the
+  default hosts; the configured endpoint host is used for fetch
+  routing of recognised badges.)
+- A Markdown file larger than `editor.max_markdown_bytes` (default
+  16 MiB) opens as **Code** instead: plain source, no Markdown
+  semantics, and **read-only** (it is necessarily non-empty, so the
+  non-empty-Code rule applies — guarding the buffer cost of a huge
+  document also guards its edit cost). The status line persistently
+  hints `plain: Markdown exceeds <limit>-byte limit`, and refused
+  edits say so too. `App::over_markdown_limit()` reports this state
+  and `App::is_markdown()` is `false` for such a file. The limit is
+  applied when a file is loaded (`App::new` under the default limit,
+  `open_file` and external reload under the configured limit) and
+  re-derived by `with_config` against the open buffer (lowering the
+  limit flips an open file plain; raising it restores Markdown); it
+  is not re-applied retroactively while typing grows a buffer.
+- Code files **with contents** are **read-only**
+  (`App::is_read_only()`): `open_file` re-derives the kind and
+  forces Normal mode, and `refuse_read_only` blocks
+  insertion/deletion (`insert_text`, `delete_selection`,
+  Backspace/Delete), cut, task toggling (`Ctrl+T`) and every Insert
+  entry (`i`/`a`/`I`/`A`/`o`/`O`, and the Normal Enter fallback),
+  with the status `Read-only: code file`. An *empty/new* code file
+  (`tide todo.txt`, `tide Makefile`) is editable, so it can be
+  created by typing and saving. Code files carry no Markdown
+  document semantics at all: the outline reports itself unavailable
+  (no `#` comment lines as headings), and details folding, task
+  toggling, link activation/copy and the code-block yank have
+  nothing to act on. Navigation, selections, find, palette and
+  explorer remain available. Undo/redo need no guard for genuinely
+  read-only files because opening a file clears history (a newly
+  created code file's edits undo normally until it is reopened).
+
+- Image files are **always read-only** (both views below; the
+  Markdown size limit never downgrades them). Opening one defaults
+  to **Preview**: a synthetic one-line Markdown document naming
+  the file is laid out instead of the buffer, so the ordinary
+  block-image pipeline renders the picture (a decode failure shows
+  the usual card). Raster buffers are empty (the binary payload is
+  never read as text); `.svg` buffers hold the XML text and
+  `.svgz` buffers hold the decompressed XML (the status line notes
+  `compressed, preview only`). `p` in Normal mode toggles between
+  Preview and the plain **Source** view (line-number gutter, as for
+  Code; an empty plain view for rasters); the status line hints
+  `p: toggle preview/source` while an image is bound. The toggle
+  can never enable editing: Insert entry, typing, deletion and
+  saving are all refused (`Read-only: image file`), in both views,
+  so a raster can never be truncated by a save and an `.svgz` never
+  rewritten as plain XML. Preview is session-volatile (a reopened
+  image defaults to Preview again). Block images in Markdown also
+  accept `data:` destinations (`image/svg+xml` base64 or
+  percent-encoded, `image/png|jpeg|gif|webp` base64): the raw URI
+  is forwarded to the loader and decoded by the composition root
+  (remote URLs are still never fetched); oversize URIs are
+  rejected before queueing. Local block-image destinations get
+  the same normalisation as link targets: any `?query` is dropped
+  and the path percent-decoded (`my%20pic.png?v=2` resolves to
+  `my pic.png`; malformed escapes stay literal and `+` is a
+  literal plus).
+
+Saving is atomic (temp sibling + rename, permissions and symlink
+preserved) and, when the file changed on disk since it was opened,
+the first `Ctrl+S` only warns — a second consecutive `Ctrl+S`
+overwrites. `Ctrl+Q` with unsaved changes likewise asks first: a
+second consecutive `Ctrl+Q` quits without saving. The `[+]`
+modified marker tracks the history save point, so undoing back to
+exactly the saved text clears it. Consecutive typed characters,
+Backspaces and Deletes coalesce into single undo steps (a cursor
+move, whitespace, paste or any command breaks the run).
+
+Large Markdown files (≥512 KiB) may show the previous frame briefly
+while parse/layout completes on a worker thread; buffer, cursor and
+status stay current. Until image offload lands, this applies only
+in Card image mode — Auto/HalfBlock documents render synchronously.
 
 ## Keymap
 
@@ -91,8 +181,10 @@ palette/outline/find bar still wins).
 
 | Key | Action |
 |---|---|
-| `Ctrl+Q` | Quit (the only quit key from the document) |
-| `Ctrl+S` | Save |
+| `Ctrl+Q` | Quit (the only quit key from the document); with unsaved changes, the first press warns and a second consecutive press quits |
+| `Ctrl+S` | Save (atomically); if the file changed on disk since it was opened, the first press warns and a second consecutive press overwrites. On an unnamed buffer it opens the Save-As prompt instead |
+| `Ctrl+N` | Open the new-file prompt (prefilled `<explorer-root>/untitled.md`, or `./untitled.md` unwired); Enter creates and binds the file, Esc cancels |
+| `Ctrl+G` / `F1` | Open the help overlay (static keymap; `?` in Normal mode is an alias). While open: Esc/Ctrl+G/F1 closes, arrows/`j`/`k`/PgUp/PgDn/Home/End page, `Ctrl+P`/`Ctrl+F`/`Ctrl+N`/`Ctrl+O` close it and open that overlay |
 | `Ctrl+E` | Toggle explorer sidebar (ends on document focus) |
 | `Ctrl+P` | Open fuzzy palette |
 | `Ctrl+O` | Toggle document outline picker |
@@ -103,12 +195,17 @@ palette/outline/find bar still wins).
 | `Ctrl+Z` | Undo |
 | `Ctrl+Y`, `Ctrl+Shift+Z` | Redo |
 | `Ctrl+A` | Select all |
+| `Ctrl+R` | Toggle edit mode (Normal ⇄ Insert; either pane focus, ignored while a modal overlay is open; refused on read-only files) |
 
 ### Insert mode (document pane)
 
 Exactly the pre-modal behaviour, except `Esc` → Normal and
 `Ctrl+Home`/`Ctrl+End` (below) — i.e. printable keys and Space insert,
-Enter inserts `\n`, Tab/BackTab insert `\t`, Backspace/Delete edit,
+Enter inserts the file's dominant line ending (`\n`, or `\r\n` when
+CRLF endings strictly outnumber lone LFs in the text as loaded;
+recomputed on open/reload, not mid-session — pasted newlines are
+normalised to the same ending), Tab/BackTab insert `\t`,
+Backspace/Delete edit,
 arrows/Home/End (visual line) and PageUp/PageDown move (Shift
 extends the selection), plus the global commands.
 
@@ -134,19 +231,34 @@ offsets, excluding the line terminator).
 | `i` | Enter Insert at the cursor |
 | `a` | One grapheme right (clamped to line end), then Insert |
 | `I` / `A` | Line start / line end, then Insert |
-| `o` | Insert `"\n"` at line end, cursor on the new line, then Insert |
-| `O` | Insert `"\n"` at line start, cursor on the new blank line above, then Insert |
+| `o` | Insert the dominant line ending (above) at line end, cursor on the new line, then Insert |
+| `O` | Insert the dominant line ending (above) at line start, cursor on the new blank line above, then Insert |
 | `u` | Undo |
 | `y` | Yank: the selection if any; else, with no selection and the cursor inside a fenced/indented code block, that block's exact source slice; else a "Nothing selected" status hint |
 | `Enter` / `Space` | Contextual, in order: toggle task under cursor → fold/unfold `<details>` under cursor → activate link under cursor → enter Insert (inserting nothing) |
 | `Esc` | Clear the selection |
 | `Tab` / `BackTab` | Focus the explorer if the sidebar is shown, else a status hint (no-op) |
 | `/` | Open the inline find bar with an empty query |
-| `n` / `N` | Repeat the last accepted find query: next / previous match (wraps) |
+| `?` | Open the help overlay (Insert mode types `?` instead) |
+| `n` / `N` | Repeat the last accepted find query: next / previous match (wraps) — `n` is never "new file" (that is `Ctrl+N`) |
+| `p` | Toggle an opened image file between Preview and Source view (no-op for other files; both views stay read-only) |
 | Other printable keys (incl. `q`, `x`, `:`) | Ignored (no edit) |
 | `Backspace` / `Delete` | Ignored in Normal mode |
 
 `i`/`a`/`I`/`A`/`o`/`O` collapse any selection before taking effect.
+
+Empty state: an empty, unnamed, unmodified buffer with no modal open
+shows a centred landing block (title, tagline, mode-dependent hints —
+Insert: `Type`, `Ctrl+N`, `Ctrl+G`, `Ctrl+Q`; Normal: `i`, `Ctrl+N`,
+`? / Ctrl+G`, `Ctrl+Q`; variant B with explorer entries adds `Ctrl+P`
+and `Ctrl+E` first — plus a dim root footer, `"<root> — empty folder"`
+when the wired tree has no entries; unwired, the root label is `.`).
+It collapses to one line below height 8 or width 36, hides on the
+first typed character (and stays hidden after deleting back to empty,
+since the buffer is then modified), never shows for a named empty
+file, and is hidden while the palette/outline/find/new-file/help modal
+is open. Finishing a mouse selection auto-copies it when
+`editor.copy_on_select` is enabled (the default).
 
 ### Explorer-focused (sidebar shown, either editor mode)
 
@@ -176,13 +288,20 @@ last sidebar column is the divider. The entry capacity is
 `body_rows() - 1` (at least 1).
 
 - A sidebar entry click selects the entry drawn on that row
-  (mapped through the current scroll offset), and clicking the
-  already-selected row activates it like Enter (the sidebar stays
-  open); it also focuses the explorer pane. A header-row click
+  (mapped through the current scroll offset) and activates it on
+  that single click, like Enter (the sidebar stays open): a
+  directory toggles in place, a file that opens focuses the
+  document, a refused open keeps explorer focus, and clicking the
+  already-open bound file only focuses the document (no
+  re-open/reload). A header-row click
   focuses the explorer without changing the selection. A document
   click places the cursor/starts a drag exactly as before and
   focuses the document. Clicks on blank sidebar rows or the status
-  row are ignored.
+  row are ignored. Releasing a document drag (or a Shift+click) with
+  a non-empty selection auto-copies it (yank + clipboard,
+  `Copied N chars`) when `editor.copy_on_select` is enabled (the
+  default); a plain click copies nothing, and keyboard selections
+  never auto-copy.
 - The explorer has an independent scroll offset (the first drawn
   entry; see `App::explorer_scroll_offset`): the wheel over the
   sidebar focuses the explorer and scrolls that offset by 3

@@ -118,7 +118,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             .map(|anchor| snap_to_grapheme_boundary(&source, anchor.get()));
         self.scroll_line = state.scroll_line;
         self.refresh()?;
-        let max_scroll = self.model.line_count().saturating_sub(self.body_rows());
+        let max_scroll = self.virtual_line_count().saturating_sub(self.body_rows());
         self.scroll_line = self.scroll_line.min(max_scroll);
         self.ensure_cursor_visible();
         Ok(())

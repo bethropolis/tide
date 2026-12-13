@@ -9,14 +9,107 @@
 
 use tide_document::Document;
 use tide_markdown_api::{SourceFingerprint, document_fingerprint};
-use tide_render_model::{DecodedPixels, RenderModel};
+use tide_render_model::{DecodedPixels, ImageSlot, Line, RenderModel, Span};
 use tide_syntax_api::SyntaxHighlighter;
 use tide_types::{ByteOffset, SourceRange};
 
-use crate::{LayoutImageMode, LayoutOptions, layout_with_syntax};
+use crate::{ColorScheme, LayoutImageMode, LayoutOptions, layout_with_syntax};
 
 /// Default number of recent layout results a [`LayoutCache`] retains.
 pub const DEFAULT_LAYOUT_CACHE_CAPACITY: usize = 4;
+
+/// Default budget, in estimated bytes, for the models a
+/// [`LayoutCache`] retains (see the size estimator below).
+///
+/// Entry-count capacity alone is a poor bound on memory: a retained
+/// [`RenderModel`] duplicates the document's text as span text and
+/// carries a per-grapheme `SourceRange` map, so four entries can
+/// mean several times a multi-megabyte document's size. This budget
+/// caps the *total* estimated retained bytes instead: inserting past
+/// it evicts least-recently-used entries first. 32 MiB keeps the
+/// small-document behaviour (a handful of kilobyte-sized models)
+/// untouched while stopping large models from stacking. A single
+/// entry larger than the budget is still retained alone — the
+/// most-recent entry is never evicted by the budget — because the
+/// cursor-move hot path depends on hitting the retained model for
+/// the active document, and re-laying-out a huge document per move
+/// is far costlier than retaining one model. `0` disables retention.
+pub const DEFAULT_LAYOUT_CACHE_BYTE_BUDGET: usize = 32 * 1024 * 1024;
+
+/// Estimated retained bytes of one laid-out `model` produced from a
+/// source of `source_len` bytes.
+///
+/// Computed once on the insert path — never on a hit — from O(1)
+/// lengths/capacities plus one walk over lines, spans, and image
+/// slots: cheap relative to the layout pass that produced the model
+/// and with no per-character scanning. Components:
+///
+/// - `source_len` (from the entry key's [`SourceFingerprint`], O(1)):
+///   a retained model is only usable alongside the caller's document
+///   and source, so counting the source keeps the budget a
+///   conservative bound on the pipeline footprint one retained model
+///   represents.
+/// - `size_of` slots for the `lines`/`spans`/`styles`/`images`
+///   vectors, charged at *capacity* (the allocator footprint
+///   actually held), plus each span's grapheme-source storage via
+///   [`GraphemeSources::heap_bytes`](tide_render_model::GraphemeSources::heap_bytes)
+///   (compact contiguous/repeated spans charge ~0; Mixed vectors
+///   charge capacity × `size_of::<SourceRange>()` as before).
+/// - Heap capacities of every retained string (span text/style/
+///   styles/destination, slot destination/alt), the fixed
+///   `ImageSlot`/`Span`/`Line` struct sizes via the vector slots
+///   above, and each image slot's pixel `rgba` capacity.
+///
+/// Deliberately an estimate, not an exact allocation audit:
+/// capacities are allocator-truthful lower bounds for the payloads
+/// counted, and the cache's own small bookkeeping is excluded as
+/// negligible next to them.
+fn estimate_render_model_bytes(model: &RenderModel, source_len: usize) -> usize {
+    let mut total = source_len;
+    total = total.saturating_add(
+        model
+            .lines
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Line>()),
+    );
+    for line in &model.lines {
+        total = total.saturating_add(
+            line.spans
+                .capacity()
+                .saturating_mul(std::mem::size_of::<Span>()),
+        );
+        for span in &line.spans {
+            total = total.saturating_add(span.text.capacity());
+            total = total.saturating_add(span.style.capacity());
+            total = total.saturating_add(
+                span.styles
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<String>()),
+            );
+            for style in &span.styles {
+                total = total.saturating_add(style.capacity());
+            }
+            if let Some(destination) = &span.destination {
+                total = total.saturating_add(destination.capacity());
+            }
+            total = total.saturating_add(span.grapheme_sources.heap_bytes());
+        }
+    }
+    total = total.saturating_add(
+        model
+            .images
+            .capacity()
+            .saturating_mul(std::mem::size_of::<ImageSlot>()),
+    );
+    for slot in &model.images {
+        total = total.saturating_add(slot.destination.capacity());
+        total = total.saturating_add(slot.alt.capacity());
+        if let Some(pixels) = &slot.pixels {
+            total = total.saturating_add(pixels.rgba.capacity());
+        }
+    }
+    total
+}
 
 /// The `LayoutCacheKey::cursor_blocks` component for one call: the
 /// indexes of blocks containing `cursor` when reveal is active, else
@@ -198,23 +291,42 @@ struct LayoutCacheKey {
     left_padding: usize,
     /// Blank cells reserved after content.
     right_padding: usize,
+    /// Badge-state epoch from `LayoutOptions` (see its docs): the
+    /// resolver is an opaque `&dyn` that cannot be hashed, so its
+    /// effective specs are identified purely by this epoch plus
+    /// presence/`file_icons` below — callers MUST bump the epoch
+    /// when resolver answers change, exactly as for
+    /// `syntax_epoch`.
+    badge_epoch: u64,
+    badge_resolver_present: bool,
+    badge_file_icons: bool,
+    /// Active colour scheme (see `LayoutOptions::color_scheme`):
+    /// `<picture>` candidate choice is part of layout identity.
+    color_scheme: ColorScheme,
 }
 
 #[derive(Debug, Clone)]
 struct LayoutCacheEntry {
     key: LayoutCacheKey,
     model: RenderModel,
+    /// Insert-time size estimate (see [`estimate_render_model_bytes`]),
+    /// stored so the hit path and budget enforcement never recount.
+    estimated_bytes: usize,
 }
 
 /// Small LRU cache over [`crate::layout_with_syntax`] results, with
 /// counters.
 ///
 /// Retains up to a fixed number of recent models (default
-/// [`DEFAULT_LAYOUT_CACHE_CAPACITY`]). A call whose key matches a
-/// retained entry returns a clone of its model (a hit); any mismatch
-/// recomputes (a miss). Hits promote their entry to
-/// most-recently-used; inserting past capacity evicts the
-/// least-recently-used entry.
+/// [`DEFAULT_LAYOUT_CACHE_CAPACITY`]), subject to a total
+/// estimated-byte budget ([`DEFAULT_LAYOUT_CACHE_BYTE_BUDGET`]). A
+/// call whose key matches a retained entry returns a clone of its
+/// model (a hit); any mismatch recomputes (a miss). Hits promote
+/// their entry to most-recently-used; inserting past capacity or
+/// past the byte budget evicts the least-recently-used entry first.
+/// The most-recent entry is never evicted by the budget alone (a
+/// single oversized model is retained by itself), and a byte budget
+/// of `0` disables retention.
 ///
 /// Staleness contract: a highlighter is an opaque `&dyn`; it cannot be
 /// hashed, so callers MUST bump `syntax_epoch` whenever the effective
@@ -227,8 +339,12 @@ struct LayoutCacheEntry {
 #[derive(Debug, Clone)]
 pub struct LayoutCache {
     capacity: usize,
+    byte_budget: usize,
     /// Front is least-recently-used, back is most-recently-used.
     entries: Vec<LayoutCacheEntry>,
+    /// Sum of the retained entries' estimates, maintained on
+    /// insert/evict/clear so budget checks are O(1).
+    retained_bytes: usize,
     hits: u64,
     misses: u64,
 }
@@ -247,13 +363,28 @@ impl LayoutCache {
         Self::with_capacity(DEFAULT_LAYOUT_CACHE_CAPACITY)
     }
 
-    /// Creates an empty cache retaining up to `capacity` results.
-    /// `capacity == 0` disables retention.
+    /// Creates an empty cache retaining up to `capacity` results,
+    /// under the default byte budget
+    /// ([`DEFAULT_LAYOUT_CACHE_BYTE_BUDGET`]). `capacity == 0`
+    /// disables retention.
     #[must_use]
     pub fn with_capacity(capacity: usize) -> Self {
+        Self::with_capacity_and_byte_budget(capacity, DEFAULT_LAYOUT_CACHE_BYTE_BUDGET)
+    }
+
+    /// Creates an empty cache retaining up to `capacity` results
+    /// with a total estimated-byte budget of `byte_budget` for
+    /// retained models (see [`DEFAULT_LAYOUT_CACHE_BYTE_BUDGET`] for
+    /// how the budget interacts with entry capacity and the
+    /// single-entry floor). `capacity == 0` or `byte_budget == 0`
+    /// disables retention.
+    #[must_use]
+    pub fn with_capacity_and_byte_budget(capacity: usize, byte_budget: usize) -> Self {
         Self {
             capacity,
+            byte_budget,
             entries: Vec::new(),
+            retained_bytes: 0,
             hits: 0,
             misses: 0,
         }
@@ -263,6 +394,32 @@ impl LayoutCache {
     #[must_use]
     pub fn capacity(&self) -> usize {
         self.capacity
+    }
+
+    /// Total estimated-byte budget for retained models. `0`
+    /// disables retention; a single retained entry may exceed a
+    /// non-zero budget alone (see
+    /// [`DEFAULT_LAYOUT_CACHE_BYTE_BUDGET`]).
+    #[must_use]
+    pub fn byte_budget(&self) -> usize {
+        self.byte_budget
+    }
+
+    /// Estimated bytes currently retained, per this module's
+    /// insert-time size estimator (see the budget constant's docs).
+    /// Maintained incrementally; never recomputed on this call.
+    #[must_use]
+    pub fn retained_bytes(&self) -> usize {
+        self.retained_bytes
+    }
+
+    /// Evicts the least-recently-used entry (the front), keeping
+    /// `retained_bytes` in sync.
+    fn evict_least_recent(&mut self) {
+        if !self.entries.is_empty() {
+            let evicted = self.entries.remove(0);
+            self.retained_bytes = self.retained_bytes.saturating_sub(evicted.estimated_bytes);
+        }
     }
 
     /// Cumulative hit/miss counters and current entry count.
@@ -279,6 +436,7 @@ impl LayoutCache {
     /// The capacity is preserved.
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.retained_bytes = 0;
         self.hits = 0;
         self.misses = 0;
     }
@@ -290,7 +448,10 @@ impl LayoutCache {
     /// MUST bump it whenever the highlighter or its language state
     /// changes in a way that could alter output for otherwise identical
     /// inputs. `0` is a fine constant while highlighting never changes
-    /// (see [`LayoutCache::layout_cached_without_syntax`]).
+    /// (see [`LayoutCache::layout_cached_without_syntax`]). The same
+    /// contract applies to `opts.badge_epoch` for the opaque badge
+    /// resolver: bump it whenever resolver specs or its `file_icons`
+    /// answer change.
     ///
     /// The cursor contributes only its containing-block set (see the
     /// `cursor_blocks` key field): moving it within a block —
@@ -325,6 +486,10 @@ impl LayoutCache {
             plain_language: opts.plain_language.clone(),
             left_padding: opts.left_padding,
             right_padding: opts.right_padding,
+            badge_epoch: opts.badge_epoch,
+            badge_resolver_present: opts.badge_resolver.is_some(),
+            badge_file_icons: crate::badge::file_icons(opts.badge_resolver.as_deref()),
+            color_scheme: opts.color_scheme,
         };
         if let Some(index) = self.entries.iter().position(|entry| entry.key == key) {
             self.hits = self.hits.saturating_add(1);
@@ -336,13 +501,25 @@ impl LayoutCache {
 
         self.misses = self.misses.saturating_add(1);
         let model = layout_with_syntax(document, source, cursor, opts, highlighter);
-        if self.capacity > 0 {
+        if self.capacity > 0 && self.byte_budget > 0 {
+            // Size estimate is computed once, here on the insert
+            // path; the hit path above never recounts retained
+            // text or grapheme maps.
+            let estimated_bytes = estimate_render_model_bytes(&model, key.source.source_len());
+            self.retained_bytes = self.retained_bytes.saturating_add(estimated_bytes);
             self.entries.push(LayoutCacheEntry {
                 key,
                 model: model.clone(),
+                estimated_bytes,
             });
             while self.entries.len() > self.capacity {
-                self.entries.remove(0);
+                self.evict_least_recent();
+            }
+            // Byte budget, least-recently-used first. The `> 1`
+            // floor keeps the most-recent entry even when it alone
+            // exceeds the budget (see the budget constant's docs).
+            while self.retained_bytes > self.byte_budget && self.entries.len() > 1 {
+                self.evict_least_recent();
             }
         }
         model
@@ -359,5 +536,157 @@ impl LayoutCache {
         opts: LayoutOptions,
     ) -> RenderModel {
         self.layout_cached(document, source, cursor, opts, None, 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tide_markdown_api::MarkdownParser;
+    use tide_markdown_pulldown::PulldownParser;
+    use tide_types::Revision;
+
+    use super::*;
+
+    fn parse_doc(source: &str) -> Document {
+        PulldownParser::new()
+            .parse(source, Revision::INITIAL)
+            .expect("parse")
+    }
+
+    fn lay(cache: &mut LayoutCache, document: &Document, source: &str, width: usize) {
+        let _ =
+            cache.layout_cached_without_syntax(document, source, None, LayoutOptions::new(width));
+    }
+
+    fn assert_counters(cache: &LayoutCache, hits: u64, misses: u64, entries: usize) {
+        assert_eq!(
+            cache.stats(),
+            CacheStats {
+                hits,
+                misses,
+                entries,
+            }
+        );
+    }
+
+    fn estimated_at_width(document: &Document, source: &str, width: usize) -> usize {
+        let model = layout_with_syntax(document, source, None, LayoutOptions::new(width), None);
+        estimate_render_model_bytes(&model, source.len())
+    }
+
+    #[test]
+    fn estimator_counts_span_grapheme_map() {
+        let make = |graphemes: Vec<SourceRange>| {
+            let mut model = RenderModel::new(Revision::INITIAL, 40);
+            model
+                .lines
+                .push(Line::with_spans(vec![Span::new("abcd", "text", graphemes)]));
+            model
+        };
+        // Distinct, non-contiguous ranges stay Mixed (explicit Vec)
+        // and are charged at capacity; contiguous/repeated spans now
+        // compact to O(1) and charge ~0 (see heap_bytes docs).
+        let disjoint = [
+            SourceRange::from_usize_pair(0, 1),
+            SourceRange::from_usize_pair(5, 6),
+            SourceRange::from_usize_pair(9, 10),
+            SourceRange::from_usize_pair(20, 21),
+        ]
+        .to_vec();
+        let bare = estimate_render_model_bytes(&make(Vec::new()), 4);
+        let mapped = estimate_render_model_bytes(&make(disjoint), 4);
+        assert_eq!(
+            mapped - bare,
+            4 * std::mem::size_of::<SourceRange>(),
+            "the explicit per-grapheme map is charged at capacity"
+        );
+    }
+
+    #[test]
+    fn byte_budget_evicts_least_recently_used_until_under_budget() {
+        // Budget fitting any two of the three width variants, with
+        // capacity (8) deliberately not the limiting factor.
+        let source = "Hello brave world";
+        let doc = parse_doc(source);
+        let ests = [
+            estimated_at_width(&doc, source, 40),
+            estimated_at_width(&doc, source, 41),
+            estimated_at_width(&doc, source, 42),
+        ];
+        let smallest = ests.iter().min().expect("widths");
+        let budget: usize = ests.iter().sum::<usize>().saturating_sub(*smallest);
+        assert!(budget > 0);
+        let mut cache = LayoutCache::with_capacity_and_byte_budget(8, budget);
+        assert_eq!(cache.capacity(), 8);
+        assert_eq!(cache.byte_budget(), budget);
+
+        lay(&mut cache, &doc, source, 40);
+        lay(&mut cache, &doc, source, 41);
+        assert_counters(&cache, 0, 2, 2);
+        assert!(cache.retained_bytes() <= cache.byte_budget());
+
+        // Touching width 40 makes width 41 the least-recently-used.
+        lay(&mut cache, &doc, source, 40);
+        assert_counters(&cache, 1, 2, 2);
+
+        // Inserting width 42 exceeds the byte budget and evicts
+        // width 41 (LRU), not the just-touched width 40.
+        lay(&mut cache, &doc, source, 42);
+        assert_counters(&cache, 1, 3, 2);
+        assert!(cache.retained_bytes() <= cache.byte_budget());
+        lay(&mut cache, &doc, source, 40);
+        assert_counters(&cache, 2, 3, 2);
+        lay(&mut cache, &doc, source, 41);
+        assert_counters(&cache, 2, 4, 2);
+        assert!(cache.retained_bytes() <= cache.byte_budget());
+    }
+
+    #[test]
+    fn entry_larger_than_budget_is_retained_alone() {
+        // A 1-byte budget fits no model, yet the most-recent entry
+        // is retained by itself (the single-entry floor): the
+        // active huge document keeps hitting instead of re-laying
+        // out on every cursor move, and older models never stack
+        // next to it.
+        let source = "Hello brave world";
+        let doc = parse_doc(source);
+        let mut cache = LayoutCache::with_capacity_and_byte_budget(4, 1);
+
+        lay(&mut cache, &doc, source, 40);
+        assert_counters(&cache, 0, 1, 1);
+        assert!(cache.retained_bytes() > cache.byte_budget());
+        lay(&mut cache, &doc, source, 40);
+        assert_counters(&cache, 1, 1, 1);
+
+        lay(&mut cache, &doc, source, 41);
+        assert_counters(&cache, 1, 2, 1);
+        lay(&mut cache, &doc, source, 40);
+        assert_counters(&cache, 1, 3, 1);
+    }
+
+    #[test]
+    fn under_budget_default_cache_behaves_as_before() {
+        let source = "Hello world";
+        let doc = parse_doc(source);
+        let mut cache = LayoutCache::new();
+        assert_eq!(cache.capacity(), DEFAULT_LAYOUT_CACHE_CAPACITY);
+        assert_eq!(cache.byte_budget(), DEFAULT_LAYOUT_CACHE_BYTE_BUDGET);
+
+        lay(&mut cache, &doc, source, 40);
+        lay(&mut cache, &doc, source, 40);
+        assert_counters(&cache, 1, 1, 1);
+        assert!(cache.retained_bytes() > 0);
+        assert!(cache.retained_bytes() <= cache.byte_budget());
+    }
+
+    #[test]
+    fn zero_byte_budget_disables_retention() {
+        let source = "Hello world";
+        let doc = parse_doc(source);
+        let mut cache = LayoutCache::with_capacity_and_byte_budget(4, 0);
+        lay(&mut cache, &doc, source, 40);
+        lay(&mut cache, &doc, source, 40);
+        assert_counters(&cache, 0, 2, 0);
+        assert_eq!(cache.retained_bytes(), 0);
     }
 }

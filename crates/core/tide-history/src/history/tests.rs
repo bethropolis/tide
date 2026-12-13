@@ -531,3 +531,464 @@ fn committed_transaction_clears_redo_and_reports_count() {
     assert!(!hist.can_redo(), "commit clears redo");
     assert_eq!(hist.end_transaction(), 0, "second end commits nothing");
 }
+
+#[test]
+fn save_point_tracks_undo_and_redo_back_to_saved_state() {
+    // B14: undoing back to the exact saved text is clean again, and
+    // redoing away from it is modified again.
+    let mut buf = CropBuffer::from_text("");
+    let mut hist = History::new();
+    assert!(hist.is_at_saved_point(), "fresh history starts clean");
+
+    hist.insert(&mut buf, ByteOffset(0), "a", ByteOffset(0))
+        .expect("insert a");
+    assert!(!hist.is_at_saved_point());
+    hist.mark_saved();
+    assert!(hist.is_at_saved_point());
+
+    hist.insert(&mut buf, ByteOffset(1), "b", ByteOffset(1))
+        .expect("insert b");
+    assert!(!hist.is_at_saved_point());
+    assert!(hist.undo(&mut buf).expect("undo b").is_some());
+    assert_eq!(buf.text(), "a");
+    assert!(hist.is_at_saved_point(), "undo back to saved text is clean");
+    assert!(hist.undo(&mut buf).expect("undo a").is_some());
+    assert!(
+        !hist.is_at_saved_point(),
+        "before the save point is modified"
+    );
+    assert!(hist.redo(&mut buf).expect("redo a").is_some());
+    assert!(hist.is_at_saved_point(), "redo back to saved text is clean");
+    assert!(hist.redo(&mut buf).expect("redo b").is_some());
+    assert!(!hist.is_at_saved_point());
+}
+
+#[test]
+fn save_point_new_branch_at_same_depth_is_not_saved() {
+    // Undo past the save point and edit a new branch: the stack
+    // returns to the saved depth but with a different group on top,
+    // which must still report modified (depth alone is not enough).
+    let mut buf = CropBuffer::from_text("");
+    let mut hist = History::new();
+    hist.insert(&mut buf, ByteOffset(0), "a", ByteOffset(0))
+        .expect("insert a");
+    hist.mark_saved();
+    assert!(hist.undo(&mut buf).expect("undo a").is_some());
+    hist.insert(&mut buf, ByteOffset(0), "b", ByteOffset(0))
+        .expect("insert b on new branch");
+    assert_eq!(buf.text(), "b");
+    assert!(
+        !hist.is_at_saved_point(),
+        "new branch is not the saved state"
+    );
+    // And it never becomes clean by undoing the new branch either:
+    // empty is before the (non-empty) save point.
+    assert!(hist.undo(&mut buf).expect("undo b").is_some());
+    assert!(!hist.is_at_saved_point());
+}
+
+#[test]
+fn save_point_at_empty_and_after_clear() {
+    let mut buf = CropBuffer::from_text("x");
+    let mut hist = History::new();
+    hist.delete(
+        &mut buf,
+        SourceRange {
+            start: ByteOffset(0),
+            end: ByteOffset(1),
+        },
+        ByteOffset(0),
+    )
+    .expect("delete x");
+    assert!(!hist.is_at_saved_point());
+    assert!(hist.undo(&mut buf).expect("undo").is_some());
+    assert_eq!(buf.text(), "x");
+    assert!(
+        hist.is_at_saved_point(),
+        "undo to the initial state is clean"
+    );
+
+    hist.insert(&mut buf, ByteOffset(1), "y", ByteOffset(1))
+        .expect("insert y");
+    hist.clear();
+    assert!(hist.is_at_saved_point(), "cleared history is clean");
+    assert!(!hist.can_undo() && !hist.can_redo());
+}
+
+// ---------------------------------------------------------------------
+// AppliedEdit / take_last_applied (incremental-reparse plumbing, §3.1).
+// Ranges are post-edit (current-buffer) coordinates; len_delta is the
+// total signed length change since the previous take.
+
+fn span_range(start: usize, end: usize) -> SourceRange {
+    SourceRange {
+        start: ByteOffset(start),
+        end: ByteOffset(end),
+    }
+}
+
+fn applied_edit(start: usize, end: usize, len_delta: isize) -> AppliedEdit {
+    AppliedEdit {
+        range: span_range(start, end),
+        len_delta,
+    }
+}
+
+#[test]
+fn applied_span_single_insert_and_take_resets() {
+    let mut buf = CropBuffer::from_text("hello");
+    let mut hist = History::new();
+    assert_eq!(hist.take_last_applied(), None, "fresh history: no span");
+
+    hist.insert(&mut buf, ByteOffset(5), " world", ByteOffset(5))
+        .expect("insert");
+    assert_eq!(buf.text(), "hello world");
+    assert_eq!(
+        hist.take_last_applied(),
+        Some(applied_edit(5, 11, 6)),
+        "inserted_range hull, post-edit coords"
+    );
+    assert_eq!(hist.take_last_applied(), None, "take resets");
+}
+
+#[test]
+fn applied_span_multiple_inserts_accumulate_hull() {
+    let mut buf = CropBuffer::from_text("ab");
+    let mut hist = History::new();
+    // "aXb": X at [1,2).
+    hist.insert(&mut buf, ByteOffset(1), "X", ByteOffset(1))
+        .expect("insert X");
+    // "YaXb": the earlier X region shifts +1 to [2,3); hull [0,3).
+    hist.insert(&mut buf, ByteOffset(0), "Y", ByteOffset(0))
+        .expect("insert Y");
+    // "YaXbZ": appended at the end; hull grows to [0,5).
+    hist.insert(&mut buf, ByteOffset(4), "Z", ByteOffset(4))
+        .expect("insert Z");
+    assert_eq!(buf.text(), "YaXbZ");
+    assert_eq!(
+        hist.take_last_applied(),
+        Some(applied_edit(0, 5, 3)),
+        "hull spans all three inserts, deltas summed"
+    );
+    assert_eq!(hist.take_last_applied(), None);
+}
+
+#[test]
+fn applied_span_delete_collapses_to_point() {
+    let mut buf = CropBuffer::from_text("hello world");
+    let mut hist = History::new();
+    hist.delete(&mut buf, span_range(5, 11), ByteOffset(11))
+        .expect("delete");
+    assert_eq!(buf.text(), "hello");
+    assert_eq!(
+        hist.take_last_applied(),
+        Some(applied_edit(5, 5, -6)),
+        "pure deletion: empty point at the deletion start, negative delta"
+    );
+}
+
+#[test]
+fn applied_span_replace_and_zero_delta_replace() {
+    let mut buf = CropBuffer::from_text("hello");
+    let mut hist = History::new();
+    hist.replace(&mut buf, span_range(0, 5), "bye", ByteOffset(0))
+        .expect("replace");
+    assert_eq!(
+        hist.take_last_applied(),
+        Some(applied_edit(0, 3, -2)),
+        "replacement occupies [0,3) post-edit"
+    );
+    // Equal-length replacement: delta 0 but still a real span.
+    let mut buf = CropBuffer::from_text("abcd");
+    hist.replace(&mut buf, span_range(2, 4), "XY", ByteOffset(2))
+        .expect("same-length replace");
+    assert_eq!(buf.text(), "abXY");
+    assert_eq!(hist.take_last_applied(), Some(applied_edit(2, 4, 0)));
+}
+
+#[test]
+fn applied_span_transaction_later_edit_before_earlier_shifts_hull() {
+    // Coordinate-transform correctness: the second member inserts
+    // *before* the first member's bytes, so the first member's region
+    // moves +5 in post-commit coords. A naive union of the members'
+    // era inserted_ranges ([10,12) and [0,5) => [0,12)) would miss
+    // bytes [12,17) of the final buffer.
+    let mut buf = CropBuffer::from_text("0123456789ABCDEF");
+    let mut hist = History::new();
+    hist.begin_transaction();
+    hist.insert(&mut buf, ByteOffset(10), "XX", ByteOffset(10))
+        .expect("insert XX");
+    hist.insert(&mut buf, ByteOffset(0), "YYYYY", ByteOffset(0))
+        .expect("insert YYYYY");
+    assert_eq!(hist.end_transaction(), 2);
+    assert_eq!(buf.text(), "YYYYY0123456789XXABCDEF");
+    assert_eq!(
+        hist.take_last_applied(),
+        Some(applied_edit(0, 17, 7)),
+        "XX lands at [15,17) post-commit; hull covers both inserts"
+    );
+}
+
+#[test]
+fn applied_span_transaction_later_edit_after_earlier_does_not_shift_it() {
+    // The second member inserts *after* the first member's bytes, so
+    // the first region must not move. (Adding the Σ-later-deltas
+    // unconditionally — the design doc's shorthand — would shift the
+    // XX region to [1,3) and miss byte 0; the sequential transform
+    // only shifts bytes at/after the later edit.)
+    let mut buf = CropBuffer::from_text("0123456789");
+    let mut hist = History::new();
+    hist.begin_transaction();
+    hist.insert(&mut buf, ByteOffset(0), "XX", ByteOffset(0))
+        .expect("insert XX");
+    hist.insert(&mut buf, ByteOffset(8), "Y", ByteOffset(8))
+        .expect("insert Y");
+    assert_eq!(hist.end_transaction(), 2);
+    assert_eq!(buf.text(), "XX012345Y6789");
+    assert_eq!(
+        hist.take_last_applied(),
+        Some(applied_edit(0, 9, 3)),
+        "XX stays [0,2), Y at [8,9); hull [0,9)"
+    );
+}
+
+#[test]
+fn applied_span_transaction_delete_then_insert_at_same_point() {
+    // Join-lines shape: delete "\n" at [2,3), then insert " " there.
+    // Net delta 0; the hull is the inserted space's range.
+    let mut buf = CropBuffer::from_text("ab\ncd");
+    let mut hist = History::new();
+    hist.begin_transaction();
+    hist.delete(&mut buf, span_range(2, 3), ByteOffset(3))
+        .expect("delete newline");
+    hist.insert(&mut buf, ByteOffset(2), " ", ByteOffset(2))
+        .expect("insert space");
+    assert_eq!(hist.end_transaction(), 2);
+    assert_eq!(buf.text(), "ab cd");
+    assert_eq!(hist.take_last_applied(), Some(applied_edit(2, 3, 0)));
+
+    // Undoing the group reverts to the same hull (deltas cancel).
+    assert!(hist.undo(&mut buf).expect("undo").is_some());
+    assert_eq!(buf.text(), "ab\ncd");
+    assert_eq!(hist.take_last_applied(), Some(applied_edit(2, 3, 0)));
+}
+
+#[test]
+fn applied_span_undo_and_redo_single_change() {
+    let mut buf = CropBuffer::from_text("hello");
+    let mut hist = History::new();
+    hist.insert(&mut buf, ByteOffset(5), "!", ByteOffset(5))
+        .expect("insert");
+    assert_eq!(hist.take_last_applied(), Some(applied_edit(5, 6, 1)));
+
+    assert!(hist.undo(&mut buf).expect("undo").is_some());
+    assert_eq!(buf.text(), "hello");
+    assert_eq!(
+        hist.take_last_applied(),
+        Some(applied_edit(5, 5, -1)),
+        "reverted insert collapses to the point it occupied"
+    );
+
+    assert!(hist.redo(&mut buf).expect("redo").is_some());
+    assert_eq!(buf.text(), "hello!");
+    assert_eq!(
+        hist.take_last_applied(),
+        Some(applied_edit(5, 6, 1)),
+        "reapplied insert occupies its range again"
+    );
+}
+
+#[test]
+fn applied_span_undo_and_redo_group_hulls() {
+    let mut buf = CropBuffer::from_text("0123456789ABCDEF");
+    let mut hist = History::new();
+    hist.begin_transaction();
+    hist.insert(&mut buf, ByteOffset(10), "XX", ByteOffset(10))
+        .expect("insert XX");
+    hist.insert(&mut buf, ByteOffset(0), "YYYYY", ByteOffset(0))
+        .expect("insert YYYYY");
+    hist.end_transaction();
+    assert_eq!(hist.take_last_applied(), Some(applied_edit(0, 17, 7)));
+
+    // Undo: the YYYYY removal collapses to point 0, the XX removal
+    // (at 10..12 in the partially-reverted buffer, i.e. post-undo
+    // point 10 after the -5 shift from the first revert) — hull
+    // [0,10), total delta -7.
+    assert!(hist.undo(&mut buf).expect("undo").is_some());
+    assert_eq!(buf.text(), "0123456789ABCDEF");
+    assert_eq!(hist.take_last_applied(), Some(applied_edit(0, 10, -7)));
+
+    // Redo replays the group forward: same hull as the original commit.
+    assert!(hist.redo(&mut buf).expect("redo").is_some());
+    assert_eq!(buf.text(), "YYYYY0123456789XXABCDEF");
+    assert_eq!(hist.take_last_applied(), Some(applied_edit(0, 17, 7)));
+}
+
+#[test]
+fn applied_span_take_then_edit_then_undo() {
+    // The accumulator spans a take boundary correctly: edits drained
+    // by a take are excluded; a later insert+undo pair nets to delta
+    // 0 at the touched point.
+    let mut buf = CropBuffer::from_text("abcd");
+    let mut hist = History::new();
+    hist.insert(&mut buf, ByteOffset(2), "X", ByteOffset(2))
+        .expect("insert X");
+    assert_eq!(
+        hist.take_last_applied(),
+        Some(applied_edit(2, 3, 1)),
+        "drained span describes the X insert"
+    );
+    hist.insert(&mut buf, ByteOffset(0), "YY", ByteOffset(0))
+        .expect("insert YY");
+    assert!(hist.undo(&mut buf).expect("undo YY").is_some());
+    assert_eq!(buf.text(), "abXcd");
+    assert_eq!(
+        hist.take_last_applied(),
+        Some(applied_edit(0, 0, 0)),
+        "only the YY insert+undo since the take"
+    );
+}
+
+#[test]
+fn applied_span_clear_resets_and_history_stays_usable() {
+    let mut buf = CropBuffer::from_text("x");
+    let mut hist = History::new();
+    hist.insert(&mut buf, ByteOffset(1), "y", ByteOffset(1))
+        .expect("insert y");
+    hist.clear();
+    assert_eq!(
+        hist.take_last_applied(),
+        None,
+        "post-clear take is None (whole-buffer), not a stale span"
+    );
+    hist.insert(&mut buf, ByteOffset(2), "z", ByteOffset(2))
+        .expect("insert z after clear");
+    assert_eq!(hist.take_last_applied(), Some(applied_edit(2, 3, 1)));
+}
+
+#[test]
+fn applied_span_noop_and_empty_transaction_create_none() {
+    let mut buf = CropBuffer::from_text("x");
+    let mut hist = History::new();
+    // Empty transaction.
+    hist.begin_transaction();
+    assert_eq!(hist.end_transaction(), 0);
+    assert_eq!(hist.take_last_applied(), None);
+    // Transaction containing only a noop edit.
+    hist.begin_transaction();
+    hist.insert(&mut buf, ByteOffset(1), "", ByteOffset(1))
+        .expect("empty insert in txn");
+    assert_eq!(hist.end_transaction(), 0);
+    assert_eq!(hist.take_last_applied(), None);
+    // Noop record / empty insert / empty delete outside a transaction.
+    hist.record(Change {
+        range: SourceRange::point(ByteOffset(1)),
+        deleted: String::new(),
+        inserted: String::new(),
+        cursor_before: ByteOffset(1),
+    });
+    hist.insert(&mut buf, ByteOffset(1), "", ByteOffset(1))
+        .expect("empty insert");
+    hist.delete(&mut buf, SourceRange::point(ByteOffset(1)), ByteOffset(1))
+        .expect("empty delete");
+    assert_eq!(hist.take_last_applied(), None, "noops create no span");
+    // Undo/redo with nothing to do applies nothing.
+    assert!(hist.undo(&mut buf).expect("undo none").is_none());
+    assert!(hist.redo(&mut buf).expect("redo none").is_none());
+    assert_eq!(hist.take_last_applied(), None);
+    assert_eq!(buf.text(), "x");
+}
+
+#[test]
+fn applied_span_failed_undo_and_redo_clear_accumulator() {
+    // Failed undo (buffer too short for the recorded range): the
+    // accumulator is cleared so consumers fall back to whole-buffer.
+    let mut hist = History::new();
+    hist.record(Change {
+        range: SourceRange {
+            start: ByteOffset(90),
+            end: ByteOffset(90),
+        },
+        deleted: String::new(),
+        inserted: "nope".to_owned(),
+        cursor_before: ByteOffset(90),
+    });
+    let mut short = CropBuffer::from_text("short");
+    assert!(hist.undo(&mut short).is_err());
+    assert!(hist.can_undo(), "step preserved, as before");
+    assert_eq!(hist.take_last_applied(), None, "cleared on Err");
+
+    // Failed redo likewise, then a successful retry repopulates.
+    let mut buf = CropBuffer::from_text("hello");
+    let mut hist = History::new();
+    hist.insert(&mut buf, ByteOffset(5), " world", ByteOffset(5))
+        .expect("insert");
+    assert!(hist.undo(&mut buf).expect("undo").is_some());
+    // Accumulator now holds the undo span; a failed redo must clear it.
+    let mut hi = CropBuffer::from_text("hi");
+    assert!(hist.redo(&mut hi).is_err());
+    assert!(hist.can_redo(), "step preserved, as before");
+    assert_eq!(hist.take_last_applied(), None, "cleared on Err");
+    assert!(hist.redo(&mut buf).expect("retry redo").is_some());
+    assert_eq!(buf.text(), "hello world");
+    assert_eq!(hist.take_last_applied(), Some(applied_edit(5, 11, 6)));
+}
+
+#[test]
+fn applied_span_open_transaction_rejection_and_discard_keep_span() {
+    let mut buf = CropBuffer::from_text("x");
+    let mut hist = History::new();
+    hist.begin_transaction();
+    hist.insert(&mut buf, ByteOffset(1), "z", ByteOffset(1))
+        .expect("txn insert");
+    // Rejected before any buffer access: no edit applied, span kept.
+    assert_eq!(
+        hist.undo(&mut buf),
+        Err(HistoryError::OpenTransaction { operation: "undo" })
+    );
+    assert_eq!(
+        hist.take_last_applied(),
+        Some(applied_edit(1, 2, 1)),
+        "the txn insert really happened; its span survives"
+    );
+    // Discarding drops undoability, not the span.
+    assert_eq!(hist.discard_open_transaction(), 1);
+    hist.begin_transaction();
+    hist.insert(&mut buf, ByteOffset(2), "q", ByteOffset(2))
+        .expect("txn insert q");
+    assert_eq!(hist.discard_open_transaction(), 1);
+    assert_eq!(buf.text(), "xzq");
+    assert_eq!(hist.take_last_applied(), Some(applied_edit(2, 3, 1)));
+    assert!(!hist.can_undo(), "discarded edits are not undoable");
+}
+
+#[test]
+fn applied_span_failed_buffer_edit_creates_no_span() {
+    let mut buf = CropBuffer::from_text("x");
+    let mut hist = History::new();
+    assert!(
+        hist.insert(&mut buf, ByteOffset(99), "y", ByteOffset(99))
+            .is_err()
+    );
+    assert!(
+        hist.delete(&mut buf, span_range(0, 99), ByteOffset(0))
+            .is_err()
+    );
+    assert!(
+        hist.replace(&mut buf, span_range(5, 9), "y", ByteOffset(5))
+            .is_err()
+    );
+    assert_eq!(hist.take_last_applied(), None);
+}
+
+#[test]
+fn applied_span_zero_limit_still_reports_span() {
+    // Limit 0 retains no undo step, but the edit still happened, so
+    // its span is still reported.
+    let mut buf = CropBuffer::from_text("x");
+    let mut hist = History::with_limit(0);
+    hist.insert(&mut buf, ByteOffset(1), "y", ByteOffset(1))
+        .expect("insert");
+    assert!(!hist.can_undo());
+    assert_eq!(hist.take_last_applied(), Some(applied_edit(1, 2, 1)));
+}
