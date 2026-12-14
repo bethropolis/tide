@@ -36,6 +36,13 @@ fn ctrl_key(c: char) -> TerminalEvent {
     ))
 }
 
+fn ctrl_special(code: KC) -> TerminalEvent {
+    TerminalEvent::Key(KE::press(
+        code,
+        tide_terminal_api::Modifiers::from_bits(0).union(tide_terminal_api::Modifiers::CONTROL),
+    ))
+}
+
 fn shift_key(code: KC) -> TerminalEvent {
     TerminalEvent::Key(KE::press(
         code,
@@ -171,24 +178,24 @@ fn windowed_plain_activation_bounds_the_slice() {
 }
 
 #[test]
-fn windowed_plain_g_and_gg_jumps_land_exactly() {
+fn windowed_plain_ctrl_home_end_jumps_land_exactly() {
     let source = big_code(600);
     let mut app = big_app(&source);
 
-    send(&mut app, key(KC::Char('G')));
+    send(&mut app, ctrl_special(KC::End));
     assert_eq!(app.cursor_byte(), source.len(), "G lands at EOF");
     assert_eq!(cursor_line(&app), 599, "last row line");
     assert_cursor_visible(&app);
     assert!(app.model.line_offset > 0, "slice moved to the end");
     assert!(app.model.lines.len() < 300);
 
-    send(&mut app, key(KC::Char('g')));
+    send(&mut app, ctrl_special(KC::Home));
     assert_eq!(app.cursor_byte(), 0);
     assert_eq!(cursor_line(&app), 0);
     assert_cursor_visible(&app);
     assert_eq!(app.model.line_offset, 0);
 
-    send(&mut app, key(KC::Char('G')));
+    send(&mut app, ctrl_special(KC::End));
     assert_eq!(app.cursor_byte(), source.len());
     assert_eq!(cursor_line(&app), 599);
     assert_cursor_visible(&app);
@@ -198,7 +205,7 @@ fn windowed_plain_g_and_gg_jumps_land_exactly() {
 fn windowed_plain_home_end_on_last_line() {
     let source = big_code(600);
     let mut app = big_app(&source);
-    send(&mut app, key(KC::Char('G')));
+    send(&mut app, ctrl_special(KC::End));
 
     send(&mut app, key(KC::Home));
     assert_eq!(
@@ -215,13 +222,13 @@ fn windowed_plain_home_end_on_last_line() {
 }
 
 #[test]
-fn windowed_plain_page_and_half_page_materialize_destination() {
+fn windowed_plain_page_materialize_destination() {
     let source = big_code(600);
     let mut app = big_app(&source);
 
     // Goal column: gutter (4 cells) + 3 cells of "fn ".
     for _ in 0..3 {
-        send(&mut app, key(KC::Char('l')));
+        send(&mut app, key(KC::Right));
     }
     let column = app.view().cursor.expect("cursor").1;
     assert_eq!(column, 7, "gutter 4 + 3 content cells");
@@ -245,15 +252,6 @@ fn windowed_plain_page_and_half_page_materialize_destination() {
     );
 
     send(&mut app, key(KC::PageUp));
-    assert_eq!(cursor_line(&app), 36);
-    assert_cursor_visible(&app);
-
-    // Half page = 9/2 = 4 steps.
-    send(&mut app, ctrl_key('d'));
-    assert_eq!(cursor_line(&app), 40);
-    assert_cursor_visible(&app);
-
-    send(&mut app, ctrl_key('u'));
     assert_eq!(cursor_line(&app), 36);
     assert_cursor_visible(&app);
 }
@@ -328,7 +326,7 @@ fn windowed_plain_wrapped_rows_move_by_visual_line() {
         assert_cursor_visible(&app);
     }
 
-    send(&mut app, key(KC::Char('G')));
+    send(&mut app, ctrl_special(KC::End));
     assert_eq!(cursor_line(&app), 1199, "last continuation line");
     assert_cursor_visible(&app);
 }
@@ -337,7 +335,7 @@ fn windowed_plain_wrapped_rows_move_by_visual_line() {
 fn windowed_plain_resize_clamps_scroll_both_ways() {
     let source = big_code(600);
     let mut app = big_app(&source);
-    send(&mut app, key(KC::Char('G')));
+    send(&mut app, ctrl_special(KC::End));
     assert_cursor_visible(&app);
     let total = app.virtual_line_count();
     assert_eq!(total, 600);
@@ -437,7 +435,7 @@ fn windowed_plain_find_accept_and_repeat_land() {
         .expect("second needle");
 
     let mut app = big_app(&source);
-    send(&mut app, key(KC::Char('/')));
+    send(&mut app, ctrl_key('f'));
     for c in "needle".chars() {
         send(&mut app, key(KC::Char(c)));
     }
@@ -532,7 +530,7 @@ fn windowed_plain_click_after_wheel_materializes_far_row() {
     // Wheel far away from the cursor (past any hull cap): the
     // visible window still materializes and the caret hides rather
     // than misplacing; a click there lands on the drawn row.
-    send(&mut app, key(KC::Char('g')));
+    send(&mut app, ctrl_special(KC::Home));
     for _ in 0..200 {
         send(&mut app, wheel_down());
     }

@@ -1,7 +1,7 @@
 //! Empty-state + help-overlay tests (plan §1.1/§1.4/§1.5/§5):
 //! empty unnamed buffer shows variant A/B per explorer entries,
 //! typing/naming/modals hide it, mode-dependent hint lists, and the
-//! Ctrl+G/F1/`?` help bindings with modal exclusivity.
+//! F1 help binding with modal exclusivity.
 
 use std::path::PathBuf;
 
@@ -62,10 +62,10 @@ fn empty_unnamed_shows_variant_a_with_insert_hints() {
     assert!(data.footer.contains("empty folder"), "{:?}", data.footer);
     assert_eq!(
         hint_keys(&data),
-        vec!["Type", "Ctrl+N", "Ctrl+G", "Ctrl+Q"],
+        vec!["Type", "Ctrl+N", "F1", "Ctrl+C"],
         "Insert variant A per §5; `n` is never advertised"
     );
-    assert!(data.one_line.contains("Ctrl+G"), "{:?}", data.one_line);
+    assert!(data.one_line.contains("F1"), "{:?}", data.one_line);
     assert!(!app.is_help_open());
 }
 
@@ -121,7 +121,7 @@ fn variant_b_with_tree_containing_files() {
     assert_eq!(data.root_label, dir.display().to_string());
     assert_eq!(
         hint_keys(&data),
-        vec!["Ctrl+P", "Ctrl+E", "Type", "Ctrl+N", "Ctrl+G", "Ctrl+Q"],
+        vec!["Ctrl+P", "Ctrl+E", "Type", "Ctrl+N", "F1", "Ctrl+C"],
         "Insert variant B per §5"
     );
     assert!(!data.footer.contains("empty folder"), "{:?}", data.footer);
@@ -146,10 +146,10 @@ fn normal_vs_insert_hint_lists_differ_per_section_5() {
     let normal = empty_state(&app);
     assert_eq!(
         hint_keys(&normal),
-        vec!["i", "Ctrl+N", "? / Ctrl+G", "Ctrl+Q"],
+        vec!["i", "Ctrl+N", "F1", "Ctrl+C"],
         "Normal variant A per §5"
     );
-    assert!(normal.one_line.contains('?'), "{:?}", normal.one_line);
+    assert!(normal.one_line.contains("F1"), "{:?}", normal.one_line);
     assert_ne!(hint_keys(&insert), hint_keys(&normal));
     // `n` in Normal still repeats find — never "new file".
     send(&mut app, key(KC::Char('n')));
@@ -163,10 +163,10 @@ fn normal_vs_insert_hint_lists_differ_per_section_5() {
 }
 
 #[test]
-fn ctrl_g_opens_help_and_esc_closes() {
+fn f1_opens_help_and_esc_closes() {
     let mut app = make_app("hello");
-    send(&mut app, ctrl_key('g'));
-    assert!(app.is_help_open(), "Ctrl+G opens help from Insert mode");
+    send(&mut app, key(KC::F(1)));
+    assert!(app.is_help_open(), "F1 opens help from Insert mode");
     assert!(app.view().overlay.help.is_some());
     assert_eq!(app.view().overlay.empty_state, None);
     send(&mut app, key(KC::Esc));
@@ -174,24 +174,26 @@ fn ctrl_g_opens_help_and_esc_closes() {
 }
 
 #[test]
-fn f1_alias_opens_and_closes_help_in_both_modes() {
+fn f1_opens_help_in_both_modes_and_esc_closes() {
     let mut app = make_app("");
-    // Insert mode (unnamed start): F1 opens, F1 closes.
+    // Insert mode (unnamed start): F1 opens; F1 again does nothing.
     send(&mut app, key(KC::F(1)));
     assert!(app.is_help_open(), "F1 opens in Insert");
     send(&mut app, key(KC::F(1)));
-    assert!(!app.is_help_open(), "F1 closes in Insert");
+    assert!(app.is_help_open(), "F1 while open is ignored (Esc closes)");
+    send(&mut app, key(KC::Esc));
+    assert!(!app.is_help_open(), "Esc closes in Insert");
     // Normal mode.
     send(&mut app, key(KC::Esc));
     assert_eq!(app.mode(), EditorMode::Normal);
     send(&mut app, key(KC::F(1)));
     assert!(app.is_help_open(), "F1 opens in Normal");
-    send(&mut app, ctrl_key('g'));
-    assert!(!app.is_help_open(), "Ctrl+G closes in Normal");
+    send(&mut app, key(KC::Esc));
+    assert!(!app.is_help_open(), "Esc closes in Normal");
 }
 
 #[test]
-fn question_mark_opens_help_in_normal_but_types_in_insert() {
+fn question_mark_types_in_insert_and_is_ignored_in_normal() {
     let mut app = make_app("");
     send(&mut app, key(KC::Char('?')));
     assert_eq!(app.buffer_text(), "?", "Insert ? types");
@@ -200,16 +202,14 @@ fn question_mark_opens_help_in_normal_but_types_in_insert() {
     let mut app = make_app("");
     send(&mut app, key(KC::Esc)); // Normal
     send(&mut app, key(KC::Char('?')));
-    assert!(app.is_help_open(), "? opens help in Normal");
+    assert!(!app.is_help_open(), "? no longer opens help in Normal");
     assert_eq!(app.buffer_text(), "", "no insertion in Normal");
-    send(&mut app, key(KC::Esc));
-    assert!(!app.is_help_open());
 }
 
 #[test]
 fn help_closes_when_palette_opens() {
     let mut app = make_app("");
-    send(&mut app, ctrl_key('g'));
+    send(&mut app, key(KC::F(1)));
     assert!(app.is_help_open());
     send(&mut app, ctrl_key('p'));
     assert!(!app.is_help_open(), "opening palette closes help");
@@ -217,12 +217,12 @@ fn help_closes_when_palette_opens() {
 }
 
 #[test]
-fn ctrl_g_while_find_open_does_nothing() {
+fn f1_while_find_open_does_nothing() {
     let mut app = make_app("hello");
     send(&mut app, ctrl_key('f'));
     assert!(app.is_find_open());
-    send(&mut app, ctrl_key('g'));
-    assert!(app.is_find_open(), "find modal wins over Ctrl+G");
+    send(&mut app, key(KC::F(1)));
+    assert!(app.is_find_open(), "find modal wins over F1");
     assert!(!app.is_help_open());
     send(&mut app, key(KC::Esc));
     assert!(!app.is_find_open());
@@ -231,7 +231,7 @@ fn ctrl_g_while_find_open_does_nothing() {
 #[test]
 fn help_open_hides_empty_state_and_suppresses_typing() {
     let mut app = make_app("");
-    send(&mut app, ctrl_key('g'));
+    send(&mut app, key(KC::F(1)));
     assert!(app.is_help_open());
     assert_eq!(app.view().overlay.empty_state, None);
     send(&mut app, key(KC::Char('x')));
@@ -242,7 +242,7 @@ fn help_open_hides_empty_state_and_suppresses_typing() {
 #[test]
 fn help_paging_moves_selection() {
     let mut app = make_app("hello");
-    send(&mut app, ctrl_key('g'));
+    send(&mut app, key(KC::F(1)));
     let before = app.help.as_ref().expect("help state").selected;
     send(&mut app, key(KC::PageDown));
     let after = app.help.as_ref().expect("help state").selected;
@@ -267,7 +267,7 @@ fn help_mouse_wheel_pages_and_clicks_are_ignored() {
     };
     let mut app = make_app("alpha\n\nbeta\n\ngamma\n");
     send(&mut app, key(KC::Esc));
-    send(&mut app, ctrl_key('g'));
+    send(&mut app, key(KC::F(1)));
     assert!(app.is_help_open());
     let selected = |app: &TestApp| app.help.as_ref().expect("help state").selected;
     assert_eq!(selected(&app), 0);

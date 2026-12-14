@@ -184,7 +184,7 @@ fn undo_redo_via_keys() {
     assert_eq!(app.buffer_text(), "abc");
     app.handle_event(ctrl_key('z')).expect("undo");
     assert_eq!(app.buffer_text(), "ab");
-    app.handle_event(ctrl_key('y')).expect("redo");
+    app.handle_event(ctrl_key('Z')).expect("redo");
     assert_eq!(app.buffer_text(), "abc");
 }
 
@@ -212,7 +212,7 @@ fn ctrl_q_quits_and_ctrl_s_saves() {
     app.handle_event(ctrl_key('s')).expect("save");
     assert!(!app.is_modified());
     assert_eq!(std::fs::read_to_string(&path).expect("saved"), "# Hi\n!");
-    assert_eq!(app.handle_event(ctrl_key('q')).expect("quit"), Action::Quit);
+    assert_eq!(app.handle_event(ctrl_key('c')).expect("quit"), Action::Quit);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -252,7 +252,7 @@ fn typing_replaces_selection_and_undoes_atomically() {
     assert_eq!(app.cursor_byte(), "hX".len());
     app.handle_event(ctrl_key('z')).expect("undo");
     assert_eq!(app.buffer_text(), "hello");
-    app.handle_event(ctrl_key('y')).expect("redo");
+    app.handle_event(ctrl_key('Z')).expect("redo");
     assert_eq!(app.buffer_text(), "hXlo");
 }
 
@@ -426,18 +426,34 @@ fn failing_provider_falls_back_to_yank() {
 #[test]
 fn copy_cut_and_paste_without_selection_or_text_are_noops() {
     let mut app = make_app("x");
-    app.handle_event(ctrl_key('c')).expect("copy noop");
-    assert!(
-        app.status().contains("Nothing selected"),
-        "{}",
-        app.status()
-    );
+    // Ctrl+C with no selection is quit, not copy — see
+    // `ctrl_c_quits_in_both_modes_and_either_focus`.
     app.handle_event(ctrl_key('x')).expect("cut noop");
     assert_eq!(app.buffer_text(), "x");
     assert!(!app.is_modified());
     app.handle_event(ctrl_key('v')).expect("paste noop");
     assert_eq!(app.buffer_text(), "x");
     assert!(!app.is_modified());
+}
+
+#[test]
+fn ctrl_c_copies_with_selection_and_quits_without() {
+    let mut app = make_named_app("hello");
+    select_range(&mut app, 2);
+    app.handle_event(ctrl_key('c'))
+        .expect("copy with selection");
+    assert_eq!(app.yanked_text(), "he");
+    assert_eq!(
+        app.selected_text(),
+        "he",
+        "Ctrl+C with a selection copies (and keeps it), never quits"
+    );
+    app.handle_event(key(KC::Esc)).expect("clear selection");
+    assert_eq!(
+        app.handle_event(ctrl_key('c')).expect("ctrl+c quit"),
+        Action::Quit,
+        "Ctrl+C with no selection quits"
+    );
 }
 
 #[test]
@@ -922,9 +938,9 @@ fn outline_up_down_page_keys_clamp() {
     app.handle_event(ctrl_key('o')).expect("open");
     app.handle_event(key(KC::Up)).expect("up clamps at first");
     assert_eq!(outline_data(&app).selected, 0);
-    app.handle_event(key(KC::Char('j'))).expect("j down");
+    app.handle_event(key(KC::Down)).expect("j down");
     assert_eq!(outline_data(&app).selected, 1);
-    app.handle_event(key(KC::Char('k'))).expect("k up");
+    app.handle_event(key(KC::Up)).expect("k up");
     assert_eq!(outline_data(&app).selected, 0);
     for _ in 0..10 {
         app.handle_event(key(KC::Down))
@@ -952,7 +968,7 @@ fn outline_enter_jumps_to_heading_source_and_closes() {
 }
 
 #[test]
-fn outline_esc_closes_without_moving_cursor_and_ctrl_o_toggles() {
+fn outline_esc_closes_without_moving_cursor_and_ctrl_o_does_not_close() {
     let mut app = make_app("# A\n\n## B\n");
     app.handle_event(ctrl_key('o')).expect("open");
     assert!(app.is_outline_open());
@@ -960,10 +976,12 @@ fn outline_esc_closes_without_moving_cursor_and_ctrl_o_toggles() {
     app.handle_event(key(KC::Esc)).expect("close");
     assert!(!app.is_outline_open());
     assert_eq!(app.cursor_byte(), 0, "Esc must not move the cursor");
-    // Ctrl+O toggles: open, then close.
+    // Ctrl+O while open does not close (Esc is the only close key).
     app.handle_event(ctrl_key('o')).expect("open again");
     assert!(app.is_outline_open());
-    app.handle_event(ctrl_key('o')).expect("toggle closed");
+    app.handle_event(ctrl_key('o')).expect("ctrl+o while open");
+    assert!(app.is_outline_open(), "only Esc closes the outline");
+    app.handle_event(key(KC::Esc)).expect("esc closes");
     assert!(!app.is_outline_open());
 }
 
@@ -1020,14 +1038,14 @@ fn find_data(app: &App<CropBuffer, PulldownParser>) -> tide_render_model::FindBa
 }
 
 #[test]
-fn find_opens_via_slash_in_normal_and_ctrl_f_in_insert() {
+fn find_opens_via_ctrl_f_in_both_modes() {
     let mut app = make_named_app("one two");
-    app.handle_event(key(KC::Char('/'))).expect("slash opens");
+    app.handle_event(ctrl_key('f')).expect("ctrl+f opens");
     assert!(app.is_find_open());
     assert_eq!(find_data(&app).query, "", "opens with an empty query");
     app.handle_event(key(KC::Esc)).expect("cancel");
 
-    // Insert mode keeps inserting '/': only Ctrl+F opens the bar.
+    // Insert mode: '/' still inserts text; Ctrl+F opens the bar.
     let mut app = make_app("one two");
     assert_eq!(app.mode(), EditorMode::Insert);
     app.handle_event(key(KC::Char('/'))).expect("slash inserts");
@@ -1047,7 +1065,7 @@ fn find_typing_updates_match_count_without_moving_cursor() {
         app.handle_event(key(KC::Right)).expect("right");
     }
     let cursor = app.cursor_byte();
-    app.handle_event(key(KC::Char('/'))).expect("open");
+    app.handle_event(ctrl_key('f')).expect("open");
     type_chars(&mut app, "one");
     let data = find_data(&app);
     assert_eq!(data.query, "one");
@@ -1063,7 +1081,7 @@ fn find_typing_updates_match_count_without_moving_cursor() {
 #[test]
 fn find_backspace_removes_last_grapheme() {
     let mut app = make_named_app("aé");
-    app.handle_event(key(KC::Char('/'))).expect("open");
+    app.handle_event(ctrl_key('f')).expect("open");
     type_chars(&mut app, "aé");
     assert_eq!(find_data(&app).query, "aé");
     app.handle_event(key(KC::Backspace)).expect("backspace");
@@ -1076,7 +1094,7 @@ fn find_current_starts_at_nearest_match_at_or_after_cursor() {
     app.handle_event(key(KC::Right)).expect("right");
     app.handle_event(key(KC::Right)).expect("right");
     assert_eq!(app.cursor_byte(), 2);
-    app.handle_event(key(KC::Char('/'))).expect("open");
+    app.handle_event(ctrl_key('f')).expect("open");
     type_chars(&mut app, "ab");
     // Matches start at 0, 3 and 6: cursor 2 selects the one at 3.
     assert_eq!(find_data(&app).current, Some(1));
@@ -1087,7 +1105,7 @@ fn find_current_starts_at_nearest_match_at_or_after_cursor() {
         app.handle_event(key(KC::Right)).expect("right");
     }
     assert_eq!(app.cursor_byte(), 7);
-    app.handle_event(key(KC::Char('/'))).expect("open");
+    app.handle_event(ctrl_key('f')).expect("open");
     type_chars(&mut app, "ab");
     assert_eq!(find_data(&app).current, Some(0));
 }
@@ -1096,7 +1114,7 @@ fn find_current_starts_at_nearest_match_at_or_after_cursor() {
 fn find_down_up_cycle_with_wrap_and_keep_cursor() {
     let mut app = make_named_app("x x x");
     let cursor = app.cursor_byte();
-    app.handle_event(key(KC::Char('/'))).expect("open");
+    app.handle_event(ctrl_key('f')).expect("open");
     type_chars(&mut app, "x");
     assert_eq!(find_data(&app).current, Some(0));
     app.handle_event(key(KC::Down)).expect("down");
@@ -1107,9 +1125,8 @@ fn find_down_up_cycle_with_wrap_and_keep_cursor() {
     assert_eq!(find_data(&app).current, Some(0));
     app.handle_event(key(KC::Up)).expect("up wraps");
     assert_eq!(find_data(&app).current, Some(2));
-    app.handle_event(ctrl_key('n')).expect("ctrl+n");
-    assert_eq!(find_data(&app).current, Some(0));
-    app.handle_event(ctrl_key('p')).expect("ctrl+p");
+    // Ctrl+N/Ctrl+P are unbound inside the find bar (arrows only).
+    app.handle_event(ctrl_key('n')).expect("ctrl+n ignored");
     assert_eq!(find_data(&app).current, Some(2));
     assert_eq!(app.cursor_byte(), cursor, "cycling never moves the cursor");
 }
@@ -1125,7 +1142,7 @@ fn find_enter_accepts_match_start_and_clears_selection() {
             end: ByteOffset(1),
         })
     );
-    app.handle_event(key(KC::Char('/'))).expect("open");
+    app.handle_event(ctrl_key('f')).expect("open");
     type_chars(&mut app, "abc");
     // Saved cursor is 1: the nearest match at/after it starts at 4.
     assert_eq!(find_data(&app).current, Some(1));
@@ -1149,7 +1166,7 @@ fn find_esc_restores_cursor_and_anchor() {
             end: ByteOffset(3),
         })
     );
-    app.handle_event(key(KC::Char('/'))).expect("open");
+    app.handle_event(ctrl_key('f')).expect("open");
     type_chars(&mut app, "world");
     assert_eq!(find_data(&app).current, Some(0));
     app.handle_event(key(KC::Esc)).expect("cancel");
@@ -1168,7 +1185,7 @@ fn find_esc_restores_cursor_and_anchor() {
 #[test]
 fn find_n_and_shift_n_repeat_after_accept_with_wrap() {
     let mut app = make_named_app("a b a b a");
-    app.handle_event(key(KC::Char('/'))).expect("open");
+    app.handle_event(ctrl_key('f')).expect("open");
     type_chars(&mut app, "a");
     app.handle_event(key(KC::Enter)).expect("accept first");
     assert_eq!(app.cursor_byte(), 0);
@@ -1190,7 +1207,7 @@ fn find_no_previous_search_status() {
     app.handle_event(key(KC::Char('n'))).expect("n");
     assert_eq!(app.status(), "No previous search");
     // A remembered query with no matches reports the same.
-    app.handle_event(key(KC::Char('/'))).expect("open");
+    app.handle_event(ctrl_key('f')).expect("open");
     type_chars(&mut app, "zzz");
     app.handle_event(key(KC::Enter)).expect("accept empty");
     assert!(!app.is_find_open());
@@ -1201,7 +1218,7 @@ fn find_no_previous_search_status() {
 #[test]
 fn find_empty_query_has_no_matches() {
     let mut app = make_named_app("abc");
-    app.handle_event(key(KC::Char('/'))).expect("open");
+    app.handle_event(ctrl_key('f')).expect("open");
     let data = find_data(&app);
     assert_eq!(data.match_count, 0);
     assert_eq!(data.current, None);
@@ -1210,7 +1227,7 @@ fn find_empty_query_has_no_matches() {
 #[test]
 fn find_matches_are_ascii_case_insensitive_and_non_overlapping() {
     let mut app = make_named_app("AbC abc ABC aaa é É");
-    app.handle_event(key(KC::Char('/'))).expect("open");
+    app.handle_event(ctrl_key('f')).expect("open");
     type_chars(&mut app, "abc");
     let matches = app.find.as_ref().expect("find").matches.clone();
     assert_eq!(
@@ -1219,7 +1236,7 @@ fn find_matches_are_ascii_case_insensitive_and_non_overlapping() {
         "ASCII case folded, document order"
     );
     app.handle_event(key(KC::Esc)).expect("cancel");
-    app.handle_event(key(KC::Char('/'))).expect("open");
+    app.handle_event(ctrl_key('f')).expect("open");
     type_chars(&mut app, "aa");
     let matches = app.find.as_ref().expect("find").matches.clone();
     assert_eq!(
@@ -1228,7 +1245,7 @@ fn find_matches_are_ascii_case_insensitive_and_non_overlapping() {
         "non-overlapping left to right"
     );
     app.handle_event(key(KC::Esc)).expect("cancel");
-    app.handle_event(key(KC::Char('/'))).expect("open");
+    app.handle_event(ctrl_key('f')).expect("open");
     type_chars(&mut app, "é");
     let matches = app.find.as_ref().expect("find").matches.clone();
     assert_eq!(
@@ -1241,7 +1258,7 @@ fn find_matches_are_ascii_case_insensitive_and_non_overlapping() {
 #[test]
 fn find_paste_appends_sanitized_query_without_editing_buffer() {
     let mut app = make_named_app("alpha");
-    app.handle_event(key(KC::Char('/'))).expect("open");
+    app.handle_event(ctrl_key('f')).expect("open");
     app.handle_event(TerminalEvent::Paste("al\npha\r\n".to_owned()))
         .expect("paste");
     assert_eq!(find_data(&app).query, "alpha");
@@ -2347,7 +2364,7 @@ fn ctrl_t_toggles_task_marker_back_and_forth_with_undo() {
     // toggle went through the ordinary history path.
     app.handle_event(ctrl_key('z')).expect("undo");
     assert_eq!(app.buffer_text(), "- [x] todo\n- [x] done\n");
-    app.handle_event(ctrl_key('y')).expect("redo");
+    app.handle_event(ctrl_key('Z')).expect("redo");
     assert_eq!(app.buffer_text(), "- [ ] todo\n- [x] done\n");
     // The second task toggles independently, checked -> unchecked.
     app.handle_event(key(KC::Down)).expect("down to done");
@@ -3085,7 +3102,7 @@ fn startup_mode_depends_on_bound_path_and_restored_session() {
 }
 
 #[test]
-fn normal_printable_keys_never_insert_and_hjkl_navigate() {
+fn normal_printable_keys_never_insert_and_arrows_navigate() {
     let source = "ab\n\ncd\n\nef";
     let mut app = make_named_app(source);
     assert_eq!(app.mode(), EditorMode::Normal);
@@ -3102,7 +3119,7 @@ fn normal_printable_keys_never_insert_and_hjkl_navigate() {
     assert_eq!(app.cursor_byte(), 0);
     // `/` opens the find bar instead of inserting; Esc closes it
     // without touching the buffer or cursor.
-    app.handle_event(key(KC::Char('/'))).expect("open find");
+    app.handle_event(ctrl_key('f')).expect("open find");
     app.handle_event(key(KC::Esc)).expect("close find");
     assert_eq!(app.buffer_text(), source);
     assert_eq!(app.cursor_byte(), 0);
@@ -3112,28 +3129,29 @@ fn normal_printable_keys_never_insert_and_hjkl_navigate() {
     app.handle_event(key(KC::Delete)).expect("delete ignored");
     assert_eq!(app.buffer_text(), source);
 
-    // l/h move by grapheme; j/k move visually (here: paragraph to
-    // paragraph, skipping the blank separator line).
-    app.handle_event(key(KC::Char('l'))).expect("l right");
+    // Left/Right move by grapheme; Down/Up move visually (here:
+    // paragraph to paragraph, skipping the blank separator line).
+    app.handle_event(key(KC::Right)).expect("l right");
     assert_eq!(app.cursor_byte(), 1);
-    app.handle_event(key(KC::Char('h'))).expect("h left");
+    app.handle_event(key(KC::Left)).expect("h left");
     assert_eq!(app.cursor_byte(), 0);
-    app.handle_event(key(KC::Char('j'))).expect("j down");
+    app.handle_event(key(KC::Down)).expect("j down");
     assert_eq!(app.cursor_byte(), 4, "start of the cd paragraph");
-    app.handle_event(key(KC::Char('k'))).expect("k up");
+    app.handle_event(key(KC::Up)).expect("k up");
     assert_eq!(app.cursor_byte(), 0);
 
-    // G / g are single-key document end/start.
-    app.handle_event(key(KC::Char('G'))).expect("G end");
+    // Ctrl+End / Ctrl+Home are document end/start.
+    app.handle_event(ctrl_special(KC::End)).expect("ctrl+end");
     assert_eq!(app.cursor_byte(), source.len());
-    app.handle_event(key(KC::Char('g'))).expect("g start");
+    app.handle_event(ctrl_special(KC::Home)).expect("ctrl+home");
     assert_eq!(app.cursor_byte(), 0);
 
-    // hjkl with Shift (either spelling) extends the selection.
-    app.handle_event(shift_key(KC::Char('l')))
+    // Shift+arrows extend the selection.
+    app.handle_event(shift_key(KC::Right))
         .expect("shift+l extend");
     assert_eq!(app.selected_text(), "a");
-    app.handle_event(key(KC::Char('L'))).expect("L extend");
+    app.handle_event(shift_key(KC::Right))
+        .expect("shift+right extend");
     assert_eq!(app.selected_text(), "ab");
 }
 
@@ -3141,7 +3159,7 @@ fn normal_printable_keys_never_insert_and_hjkl_navigate() {
 fn normal_insert_entry_keys_place_cursor_for_typing() {
     // i: Insert at the cursor.
     let mut app = make_named_app("abcd");
-    app.handle_event(key(KC::Char('l'))).expect("right");
+    app.handle_event(key(KC::Right)).expect("right");
     app.handle_event(key(KC::Char('i'))).expect("i");
     assert_eq!(app.mode(), EditorMode::Insert);
     assert_eq!(app.cursor_byte(), 1);
@@ -3159,9 +3177,8 @@ fn normal_insert_entry_keys_place_cursor_for_typing() {
 
     // a at the line end clamps to the line end (before the newline).
     let mut app = make_named_app("ab\ncd");
-    app.handle_event(key(KC::Char('l'))).expect("right");
-    app.handle_event(key(KC::Char('l')))
-        .expect("right to line end");
+    app.handle_event(key(KC::Right)).expect("right");
+    app.handle_event(key(KC::Right)).expect("right to line end");
     assert_eq!(app.cursor_byte(), 2);
     app.handle_event(key(KC::Char('a'))).expect("a clamped");
     assert_eq!(app.cursor_byte(), 2);
@@ -3170,8 +3187,8 @@ fn normal_insert_entry_keys_place_cursor_for_typing() {
 
     // I: line start + Insert.
     let mut app = make_named_app("abcd");
-    app.handle_event(key(KC::Char('l'))).expect("right");
-    app.handle_event(key(KC::Char('l'))).expect("right");
+    app.handle_event(key(KC::Right)).expect("right");
+    app.handle_event(key(KC::Right)).expect("right");
     app.handle_event(key(KC::Char('I'))).expect("I");
     assert_eq!(app.cursor_byte(), 0);
     type_chars(&mut app, "X");
@@ -3195,7 +3212,7 @@ fn normal_insert_entry_keys_place_cursor_for_typing() {
 
     // O: open a line above; cursor on the new blank line.
     let mut app = make_named_app("ab\ncd");
-    app.handle_event(key(KC::Char('l'))).expect("right");
+    app.handle_event(key(KC::Right)).expect("right");
     app.handle_event(key(KC::Char('O'))).expect("O");
     assert_eq!(app.buffer_text(), "\nab\ncd");
     assert_eq!(app.cursor_byte(), 0, "cursor on the new blank line");
@@ -3205,7 +3222,7 @@ fn normal_insert_entry_keys_place_cursor_for_typing() {
     // O from the second line opens above that line.
     let mut app = make_named_app("ab\ncd");
     for _ in 0..3 {
-        app.handle_event(key(KC::Char('l')))
+        app.handle_event(key(KC::Right))
             .expect("right over newline");
     }
     assert_eq!(app.cursor_byte(), 3);
@@ -3248,15 +3265,15 @@ fn esc_switches_modes_clears_selection_and_never_quits() {
 }
 
 #[test]
-fn ctrl_q_quits_in_both_modes_and_either_focus() {
+fn ctrl_c_quits_in_both_modes_and_either_focus() {
     let mut normal = make_named_app("x");
     assert_eq!(
-        normal.handle_event(ctrl_key('q')).expect("quit normal"),
+        normal.handle_event(ctrl_key('c')).expect("quit normal"),
         Action::Quit
     );
     let mut insert = make_app("x");
     assert_eq!(
-        insert.handle_event(ctrl_key('q')).expect("quit insert"),
+        insert.handle_event(ctrl_key('c')).expect("quit insert"),
         Action::Quit
     );
     // Global interception also applies while the explorer is focused.
@@ -3266,7 +3283,7 @@ fn ctrl_q_quits_in_both_modes_and_either_focus() {
     app.handle_event(ctrl_key('e')).expect("open explorer");
     app.focus_explorer();
     assert_eq!(
-        app.handle_event(ctrl_key('q'))
+        app.handle_event(ctrl_key('c'))
             .expect("quit explorer-focused"),
         Action::Quit
     );
@@ -3305,11 +3322,11 @@ fn undo_across_mode_switch_and_normal_selection_extend() {
     type_chars(&mut app, "X");
     assert_eq!(app.buffer_text(), "Xab");
     app.handle_event(key(KC::Esc)).expect("normal");
-    // u undoes in Normal; Ctrl+Y redoes globally.
-    app.handle_event(key(KC::Char('u'))).expect("u undo");
+    // Ctrl+Z undoes in Normal; Ctrl+Shift+Z redoes globally.
+    app.handle_event(ctrl_key('z')).expect("ctrl+z undo");
     assert_eq!(app.buffer_text(), "ab");
     assert_eq!(app.mode(), EditorMode::Normal);
-    app.handle_event(ctrl_key('y')).expect("redo");
+    app.handle_event(ctrl_key('Z')).expect("redo");
     assert_eq!(app.buffer_text(), "Xab");
     app.handle_event(ctrl_key('z')).expect("undo global");
     assert_eq!(app.buffer_text(), "ab");
@@ -3357,15 +3374,14 @@ fn tab_switches_focus_only_in_normal_mode() {
     assert_eq!(app.cursor_byte(), cursor);
     assert_eq!(app.view().cursor, None, "document cursor hidden");
 
-    // Tab again (explorer-focused) returns to the document.
+    // Tab again (explorer-focused) is ignored — Esc returns focus.
     app.handle_event(key(KC::Tab))
-        .expect("tab back to document");
-    assert_eq!(app.focus(), PaneFocus::Document);
+        .expect("tab in explorer ignored");
+    assert_eq!(app.focus(), PaneFocus::Explorer);
     assert_eq!(app.buffer_text(), "\thello");
 
-    // BackTab mirrors Tab in Normal mode.
-    app.handle_event(key(KC::BackTab))
-        .expect("backtab focuses explorer");
+    // BackTab is likewise unbound.
+    app.handle_event(key(KC::BackTab)).expect("backtab ignored");
     assert_eq!(app.focus(), PaneFocus::Explorer);
     app.handle_event(key(KC::Esc))
         .expect("esc focuses document");
@@ -3413,29 +3429,29 @@ fn explorer_focused_keys_never_edit_and_esc_returns_focus() {
     app.handle_event(key(KC::Down)).expect("explorer down");
     assert_eq!(app.view().overlay.sidebar_selected, 1);
     assert_eq!(app.cursor_byte(), 0, "document cursor unmoved");
-    app.handle_event(key(KC::Char('k')))
-        .expect("k up in explorer");
+    app.handle_event(key(KC::Up)).expect("k up in explorer");
     assert_eq!(app.view().overlay.sidebar_selected, 0);
-    app.handle_event(key(KC::Char('j')))
-        .expect("j down in explorer");
+    app.handle_event(key(KC::Down)).expect("j down in explorer");
     assert_eq!(app.view().overlay.sidebar_selected, 1);
     app.handle_event(key(KC::Up)).expect("up in explorer");
     assert_eq!(app.view().overlay.sidebar_selected, 0);
 
     // h/Left collapse, l/Right expand (selected row 0 is src/).
-    app.handle_event(key(KC::Char('h'))).expect("h collapse");
+    app.handle_event(key(KC::Left)).expect("h collapse");
     assert_eq!(app.view().overlay.sidebar.len(), 3);
-    app.handle_event(key(KC::Char('l'))).expect("l expand");
+    app.handle_event(key(KC::Right)).expect("l expand");
     assert_eq!(app.view().overlay.sidebar.len(), 4);
     app.handle_event(key(KC::Left)).expect("left collapse");
     assert_eq!(app.view().overlay.sidebar.len(), 3);
     app.handle_event(key(KC::Right)).expect("right expand");
     assert_eq!(app.view().overlay.sidebar.len(), 4);
-    // Enter and Space both activate (toggle the directory here).
+    // Enter activates (toggles the directory here); Space does not.
     app.handle_event(key(KC::Enter)).expect("enter toggles");
     assert_eq!(app.view().overlay.sidebar.len(), 3);
-    app.handle_event(key(KC::Char(' ')))
-        .expect("space toggles back");
+    app.handle_event(key(KC::Char(' '))).expect("space ignored");
+    assert_eq!(app.view().overlay.sidebar.len(), 3);
+    app.handle_event(key(KC::Enter))
+        .expect("enter toggles back");
     assert_eq!(app.view().overlay.sidebar.len(), 4);
 
     // Printable non-navigation keys are ignored: no edits, no mode
@@ -3460,17 +3476,9 @@ fn explorer_focused_keys_never_edit_and_esc_returns_focus() {
 }
 
 #[test]
-fn ctrl_d_ctrl_u_half_page_and_ctrl_home_end() {
-    // One paragraph per block (8 source bytes each), so visual
-    // lines here are the paragraph lines.
+fn ctrl_home_end_in_both_modes() {
     let source: String = (0..30).map(|i| format!("line{i:02}\n\n")).collect();
     let mut app = make_named_app(&source); // Normal; body is 9 rows
-    app.handle_event(ctrl_key('d'))
-        .expect("ctrl+d half page down");
-    assert_eq!(app.cursor_byte(), 32, "half page (4 lines) down");
-    app.handle_event(ctrl_key('u'))
-        .expect("ctrl+u half page up");
-    assert_eq!(app.cursor_byte(), 0);
 
     // Ctrl+End/Ctrl+Home in Normal: document end/start.
     app.handle_event(ctrl_special(KC::End)).expect("ctrl+end");
@@ -3478,7 +3486,7 @@ fn ctrl_d_ctrl_u_half_page_and_ctrl_home_end() {
     app.handle_event(ctrl_special(KC::Home)).expect("ctrl+home");
     assert_eq!(app.cursor_byte(), 0);
 
-    // Same in Insert; Ctrl+D is a no-op there (as before).
+    // Same in Insert; unbound Ctrl+D is a no-op there.
     let mut app = make_app("ab\ncd");
     app.handle_event(ctrl_special(KC::End))
         .expect("insert ctrl+end");
@@ -3492,33 +3500,29 @@ fn ctrl_d_ctrl_u_half_page_and_ctrl_home_end() {
 }
 
 #[test]
-fn normal_enter_on_task_toggles_and_plain_text_enters_insert() {
+fn normal_enter_on_task_is_noop_and_plain_text_stays_normal() {
+    // Task toggling is Ctrl+T only; Enter on a task does nothing.
     let mut app = make_named_app("- [ ] todo\n- [x] done\n");
-    app.handle_event(key(KC::Enter))
-        .expect("enter toggles task");
-    assert_eq!(app.buffer_text(), "- [x] todo\n- [x] done\n");
-    assert_eq!(app.mode(), EditorMode::Normal);
-    assert_eq!(app.cursor_byte(), 0);
-    // Space is contextual the same way.
-    app.handle_event(key(KC::Char(' ')))
-        .expect("space toggles back");
+    assert_eq!(
+        app.handle_event(key(KC::Enter)).expect("enter on task"),
+        Action::None
+    );
     assert_eq!(app.buffer_text(), "- [ ] todo\n- [x] done\n");
     assert_eq!(app.mode(), EditorMode::Normal);
-
-    // Plain text: Enter/Space enter Insert without inserting.
-    let mut app = make_named_app("plain text\n");
-    app.handle_event(key(KC::Enter))
-        .expect("enter enters insert");
-    assert_eq!(app.mode(), EditorMode::Insert);
-    assert_eq!(app.buffer_text(), "plain text\n");
     assert_eq!(app.cursor_byte(), 0);
-    type_chars(&mut app, "X");
-    assert_eq!(app.buffer_text(), "Xplain text\n");
-    app.handle_event(key(KC::Esc)).expect("to normal");
-    app.handle_event(key(KC::Char(' ')))
-        .expect("space enters insert");
-    assert_eq!(app.mode(), EditorMode::Insert);
-    assert_eq!(app.buffer_text(), "Xplain text\n", "no space inserted");
+
+    // Plain text: Enter does not enter Insert (that is `i`) and
+    // inserts nothing; Space is an ignored printable in Normal.
+    let mut app = make_named_app("plain text\n");
+    assert_eq!(
+        app.handle_event(key(KC::Enter)).expect("enter plain"),
+        Action::None
+    );
+    assert_eq!(app.mode(), EditorMode::Normal);
+    assert_eq!(app.buffer_text(), "plain text\n");
+    app.handle_event(key(KC::Char(' '))).expect("space ignored");
+    assert_eq!(app.mode(), EditorMode::Normal);
+    assert_eq!(app.buffer_text(), "plain text\n", "no space inserted");
 }
 
 fn details_view_texts(app: &App<CropBuffer, PulldownParser>) -> Vec<String> {
@@ -3582,12 +3586,13 @@ fn normal_enter_on_details_summary_toggles_fold_without_editing() {
         "re-expanded: {reexpanded:?}"
     );
 
-    // The Open line (document start) toggles too: `g` jumps to 0,
-    // which is inside the `<details>` Open block.
-    app.handle_event(key(KC::Char('g'))).expect("g to start");
+    // The Open line (document start) toggles too: Ctrl+Home jumps
+    // to 0, which is inside the `<details>` Open block.
+    app.handle_event(ctrl_special(KC::Home))
+        .expect("ctrl+home to start");
     assert_eq!(app.cursor_byte(), 0);
-    app.handle_event(key(KC::Char(' ')))
-        .expect("space on open folds");
+    app.handle_event(key(KC::Enter))
+        .expect("enter on open folds");
     assert!(app.collapsed_details().contains(&1));
     assert_eq!(app.mode(), EditorMode::Normal);
     assert_eq!(app.buffer_text(), DETAILS_APP_SOURCE);
@@ -3608,13 +3613,13 @@ fn normal_enter_on_details_body_does_not_toggle() {
     }
     assert_eq!(app.cursor_byte(), body_at);
     app.handle_event(key(KC::Enter)).expect("enter on body");
-    // No task, no summary fold, no link under the cursor: the
-    // contextual fallback enters Insert and nothing is folded.
+    // No summary fold and no link under the cursor: Enter is a
+    // no-op (Insert entry is `i`) and nothing is folded.
     assert!(
         app.collapsed_details().is_empty(),
         "body Enter must not fold"
     );
-    assert_eq!(app.mode(), EditorMode::Insert);
+    assert_eq!(app.mode(), EditorMode::Normal);
     assert_eq!(app.buffer_text(), DETAILS_APP_SOURCE);
     assert!(
         details_view_texts(&app)
@@ -3760,49 +3765,24 @@ fn normal_enter_on_image_span_is_not_activated() {
     app.handle_event(key(KC::Right)).expect("right onto alt");
     app.handle_event(key(KC::Enter))
         .expect("enter on image falls through");
-    // Images are not activated: the contextual fallback (Insert)
-    // applies, and nothing is opened or edited.
-    assert_eq!(app.mode(), EditorMode::Insert);
+    // Images are not activated: Enter falls through to a no-op
+    // (Insert entry is `i`), and nothing is opened or edited.
+    assert_eq!(app.mode(), EditorMode::Normal);
     assert_eq!(app.buffer_text(), "![alt](img.png)\n");
     assert_eq!(app.path(), Some(&PathBuf::from("/work/doc.md")));
 }
 
 #[test]
-fn normal_y_copies_selection_or_code_block() {
-    let source = "intro\n\n```\ncode line\n```\n\nafter\n";
-    let mut app = make_named_app(source);
-    // No selection, not in a code block: a hint, yank untouched.
-    app.handle_event(key(KC::Char('y'))).expect("y noop");
-    assert_eq!(app.yanked_text(), "");
-    assert_eq!(app.status(), "Nothing selected");
-    // Move into the code block: in Normal mode the first visual line is
-    // the code card's top border, whose graphemes point at the block
-    // start (the opening fence) — inside the block's source range.
-    app.handle_event(key(KC::Down)).expect("down into code");
-    assert_eq!(
-        app.cursor_byte(),
-        source.find("```").expect("fence"),
-        "cursor on the code card border (block start)"
-    );
-    app.handle_event(key(KC::Char('y')))
-        .expect("y copies code block");
-    assert!(
-        app.yanked_text().contains("```\ncode line\n```"),
-        "exact block source yanked: {:?}",
-        app.yanked_text()
-    );
-    assert_eq!(app.buffer_text(), source, "yank must not edit");
-    assert_eq!(app.selection(), None);
-
-    // With a selection, y copies the selection (code rule aside).
+fn normal_y_is_unbound() {
+    // `y` was dropped: copying a selection is Ctrl+C (covered by
+    // `ctrl_c_copies_with_selection_and_quits_without`).
     let mut app = make_named_app("hello");
     app.handle_event(shift_key(KC::Right)).expect("extend");
     app.handle_event(shift_key(KC::Right)).expect("extend");
-    app.handle_event(key(KC::Char('y')))
-        .expect("y copies selection");
-    assert_eq!(app.yanked_text(), "he");
+    app.handle_event(key(KC::Char('y'))).expect("y ignored");
+    assert_eq!(app.yanked_text(), "", "y copies nothing");
     assert_eq!(app.buffer_text(), "hello");
-    assert_eq!(app.selected_text(), "he", "copy keeps the selection");
+    assert_eq!(app.selected_text(), "he", "selection untouched");
 }
 
 #[test]
@@ -5128,6 +5108,9 @@ fn bug_b08_code_file_enter_does_not_activate_link_text() {
     assert_eq!(app.buffer_text(), source);
     assert_eq!(app.path(), Some(&PathBuf::from("/work/s.sh")));
     assert_eq!(app.mode(), EditorMode::Normal);
+    // Enter does not activate the link text; Insert entry is refused.
+    app.handle_event(key(KC::Char('i'))).expect("i refused");
+    assert_eq!(app.mode(), EditorMode::Normal);
     assert!(app.status().contains("Read-only"), "{}", app.status());
 }
 
@@ -5164,21 +5147,21 @@ fn bug_b09_existing_nonempty_code_file_stays_read_only() {
 }
 
 #[test]
-fn bug_b12_ctrl_q_with_unsaved_changes_asks_first() {
+fn bug_b12_ctrl_c_with_unsaved_changes_asks_first() {
     let mut app = make_app("");
     type_chars(&mut app, "x");
     assert!(app.is_modified());
-    let first = app.handle_event(ctrl_key('q')).expect("first ctrl+q");
-    assert_eq!(first, Action::Redraw, "first Ctrl+Q must not quit");
-    assert!(app.status().contains("Ctrl+Q again"), "{}", app.status());
-    let second = app.handle_event(ctrl_key('q')).expect("second ctrl+q");
-    assert_eq!(second, Action::Quit, "second consecutive Ctrl+Q quits");
+    let first = app.handle_event(ctrl_key('c')).expect("first ctrl+c");
+    assert_eq!(first, Action::Redraw, "first Ctrl+C must not quit");
+    assert!(app.status().contains("Ctrl+C again"), "{}", app.status());
+    let second = app.handle_event(ctrl_key('c')).expect("second ctrl+c");
+    assert_eq!(second, Action::Quit, "second consecutive Ctrl+C quits");
 
     // Clean buffers quit immediately.
     let mut clean = make_named_app("hi\n");
     assert!(!clean.is_modified());
     assert_eq!(
-        clean.handle_event(ctrl_key('q')).expect("ctrl+q"),
+        clean.handle_event(ctrl_key('c')).expect("ctrl+c"),
         Action::Quit
     );
 }

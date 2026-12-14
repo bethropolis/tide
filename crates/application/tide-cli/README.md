@@ -15,5 +15,5 @@ configuration, builds the terminal and application via
 multi-root workspace on clean exit (warnings only on failure). After
 each frame it applies the view's cursor shape (`Hidden` when none).
 Startup opens an existing file in Normal mode and starts in Insert
-mode with no file; Esc no longer quits (Ctrl+Q quits). External links
+mode with no file; Esc no longer quits (Ctrl+C quits when nothing is selected). External links
 open via `xdg-open` on Unix.

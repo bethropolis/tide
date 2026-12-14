@@ -46,19 +46,21 @@ pub(crate) enum EditGroupKind {
 
 /// Layout colour scheme for a configured theme name: the built-in
 /// theme the name resolves to (`tide_theme::Theme::by_name` — the
-/// same trim/case folding and `"light"`/`"dark"`/`"default"`
-/// vocabulary the composition root selects the rendered theme
-/// with), classified light/dark by its editor-background luminance
-/// (`Theme::is_light`); the result is mapped onto layout's
+/// same trim/case folding and `"dark"`/`"default"` vocabulary the
+/// composition root selects the rendered theme with; only the dark
+/// built-in exists), classified light/dark by its editor-background
+/// luminance (`Theme::is_light`); the result is mapped onto layout's
 /// [`ColorScheme`] here, in the layer that depends on both crates
 /// (the theme crate must not depend on layout).
 ///
-/// An unknown name yields [`ColorScheme::Dark`]. That is also the
-/// scheme the renderer itself ends up with for such a name: the
-/// composition root resolves every non-built-in name to the dark
-/// theme, and no custom theme-file loading exists today — so a
-/// future custom theme name would need its resolved `Theme`
-/// plumbed to this layer before its scheme could be derived here.
+/// An unknown name — including `"light"`, which is no longer a
+/// built-in name and yields `None` from `by_name` — yields
+/// [`ColorScheme::Dark`]. That is also the scheme the renderer
+/// itself ends up with for such a name: the composition root
+/// resolves every non-built-in name to the dark theme, and no
+/// custom theme-file loading exists today — so a future custom
+/// theme name would need its resolved `Theme` plumbed to this
+/// layer before its scheme could be derived here.
 fn color_scheme_for_theme_name(name: &str) -> ColorScheme {
     match tide_theme::Theme::by_name(name) {
         Some(theme) if theme.is_light() => ColorScheme::Light,
@@ -144,8 +146,9 @@ pub struct App<B: TextBuffer, P: MarkdownParser> {
     /// echo (B19). An external rewrite that preserves both length
     /// and mtime slips past both checks — a documented limitation.
     pub(crate) saved_disk_state: Option<(SystemTime, u64)>,
-    /// First Ctrl+Q with unsaved changes arms this instead of
-    /// quitting (B12); a second consecutive Ctrl+Q quits. Cleared by
+    /// First Ctrl+C (with nothing selected) with unsaved changes
+    /// arms this instead of quitting (B12); a second consecutive
+    /// Ctrl+C quits. Cleared by
     /// any other event (see `handle_event`).
     pub(crate) pending_quit: bool,
     /// First Ctrl+S that detected an external change arms this
@@ -368,7 +371,7 @@ pub struct App<B: TextBuffer, P: MarkdownParser> {
     /// `Ctrl+S` on an unnamed buffer); modal and mutually exclusive
     /// with the palette, outline and find bar.
     pub(crate) newfile: Option<NewFileState>,
-    /// Help-overlay state while open (`Ctrl+G` / `F1` / `?` in
+    /// Help-overlay state while open (`F1` in
     /// Normal); modal and mutually exclusive with the palette,
     /// outline, find bar and new-file prompt (see `help` module).
     pub(crate) help: Option<HelpState>,

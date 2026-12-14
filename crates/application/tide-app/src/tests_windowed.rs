@@ -33,6 +33,13 @@ fn ctrl_key(c: char) -> TerminalEvent {
     ))
 }
 
+fn ctrl_special(code: KC) -> TerminalEvent {
+    TerminalEvent::Key(KE::press(
+        code,
+        tide_terminal_api::Modifiers::from_bits(0).union(tide_terminal_api::Modifiers::CONTROL),
+    ))
+}
+
 fn shift_key(code: KC) -> TerminalEvent {
     TerminalEvent::Key(KE::press(
         code,
@@ -150,18 +157,18 @@ fn windowed_activation_bounds_the_slice() {
 }
 
 #[test]
-fn windowed_g_and_gg_jumps_land_exactly() {
+fn windowed_ctrl_home_end_jumps_land_exactly() {
     let source = big_doc(600);
     let mut app = big_app(&source);
 
-    send(&mut app, key(KC::Char('G')));
+    send(&mut app, ctrl_special(KC::End));
     assert_eq!(app.cursor_byte(), source.len(), "G lands at EOF");
     assert_eq!(cursor_line(&app), 1198, "last paragraph line");
     assert_cursor_visible(&app);
     assert!(app.model.line_offset > 0, "slice moved to the end");
     assert!(app.model.lines.len() < 300);
 
-    send(&mut app, key(KC::Char('g')));
+    send(&mut app, ctrl_special(KC::Home));
     assert_eq!(app.cursor_byte(), 0);
     assert_eq!(cursor_line(&app), 0);
     assert_cursor_visible(&app);
@@ -169,7 +176,7 @@ fn windowed_g_and_gg_jumps_land_exactly() {
 
     // Round-trip again: byte-exactness must survive re-materializing
     // the far end a second time.
-    send(&mut app, key(KC::Char('G')));
+    send(&mut app, ctrl_special(KC::End));
     assert_eq!(app.cursor_byte(), source.len());
     assert_eq!(cursor_line(&app), 1198);
     assert_cursor_visible(&app);
@@ -179,7 +186,7 @@ fn windowed_g_and_gg_jumps_land_exactly() {
 fn windowed_home_end_on_last_line() {
     let source = big_doc(600);
     let mut app = big_app(&source);
-    send(&mut app, key(KC::Char('G')));
+    send(&mut app, ctrl_special(KC::End));
 
     send(&mut app, key(KC::Home));
     let last_para = source.rfind("Para 0599").expect("last para");
@@ -193,13 +200,13 @@ fn windowed_home_end_on_last_line() {
 }
 
 #[test]
-fn windowed_page_and_half_page_materialize_destination() {
+fn windowed_page_materialize_destination() {
     let source = big_doc(600);
     let mut app = big_app(&source);
 
     // Establish a goal column (padding 1 + 3 cells of "Par").
     for _ in 0..3 {
-        send(&mut app, key(KC::Char('l')));
+        send(&mut app, key(KC::Right));
     }
     let column = app.view().cursor.expect("cursor").1;
     assert_eq!(column, 4);
@@ -228,15 +235,6 @@ fn windowed_page_and_half_page_materialize_destination() {
     send(&mut app, key(KC::PageUp));
     assert_eq!(cursor_line(&app), 72, "para 36");
     assert_cursor_visible(&app);
-
-    // Half page = 9/2 = 4 sourced steps: para 36 -> para 40.
-    send(&mut app, ctrl_key('d'));
-    assert_eq!(cursor_line(&app), 80, "para 40");
-    assert_cursor_visible(&app);
-
-    send(&mut app, ctrl_key('u'));
-    assert_eq!(cursor_line(&app), 72, "back to para 36");
-    assert_cursor_visible(&app);
 }
 
 #[test]
@@ -260,7 +258,7 @@ fn windowed_down_steps_over_hull_edge() {
 fn windowed_resize_clamps_scroll_both_ways() {
     let source = big_doc(600);
     let mut app = big_app(&source);
-    send(&mut app, key(KC::Char('G')));
+    send(&mut app, ctrl_special(KC::End));
     assert_cursor_visible(&app);
     let total = app.virtual_line_count();
 
@@ -362,7 +360,7 @@ fn windowed_find_accept_and_repeat_land() {
         .expect("second needle");
 
     let mut app = big_app(&source);
-    send(&mut app, key(KC::Char('/')));
+    send(&mut app, ctrl_key('f'));
     for c in "needle".chars() {
         send(&mut app, key(KC::Char(c)));
     }
@@ -397,9 +395,9 @@ fn windowed_edit_at_top_then_jump_to_end() {
     // insert a whole new paragraph at the end of paragraph 0. The
     // revision change rebuilds the height index; the following G
     // must still land exactly at the new EOF.
-    send(&mut app, key(KC::Char('G')));
+    send(&mut app, ctrl_special(KC::End));
     assert_cursor_visible(&app);
-    send(&mut app, key(KC::Char('g')));
+    send(&mut app, ctrl_special(KC::Home));
     send(&mut app, key(KC::End));
     send(&mut app, key(KC::Char('A'))); // Insert at line end
     send(&mut app, key(KC::Enter));
@@ -419,7 +417,7 @@ fn windowed_edit_at_top_then_jump_to_end() {
         "still windowed after the edit rebuild"
     );
 
-    send(&mut app, key(KC::Char('G')));
+    send(&mut app, ctrl_special(KC::End));
     assert_eq!(cursor_line(&app), before + 1, "new last line");
     assert_cursor_visible(&app);
     let text = app.buffer_text();
@@ -449,9 +447,9 @@ fn windowed_details_toggle_above_window() {
     assert_cursor_visible(&app);
 
     // Jump to the end and back; the summary must rematerialize.
-    send(&mut app, key(KC::Char('G')));
+    send(&mut app, ctrl_special(KC::End));
     assert_cursor_visible(&app);
-    send(&mut app, key(KC::Char('g')));
+    send(&mut app, ctrl_special(KC::Home));
     assert_eq!(cursor_line(&app), 0);
     assert_cursor_visible(&app);
     assert!(

@@ -24,8 +24,11 @@ fn indexing_suffix(palette: &PaletteData) -> String {
 
 /// Draws the fuzzy palette as a centred box over the body: a
 /// `> query` prompt line plus the `visible_window` item slice, with
-/// the clamped selected item highlighted via the theme selection
-/// style (merged over the base text style). Boxes too short for a
+/// the clamped selected item highlighted via the `selection_row`
+/// background (merged over the base text style, so its foreground
+/// is kept). The box border uses `overlay_border`; the box fill is
+/// the `surface` base style, patched under the item spans so they
+/// keep their own colours. Boxes too short for a
 /// border are drawn borderless. While the background index is in
 /// flight the prompt carries an `indexing… N files` suffix, and an
 /// empty match list repeats it dimmed as the first body line (no
@@ -64,8 +67,10 @@ pub(crate) fn draw_palette(
     let selected_style = to_ratatui(
         theme
             .style(style_name::TEXT)
-            .overlay(theme.style(style_name::SELECTION)),
+            .overlay(theme.style(style_name::SELECTION_ROW)),
     );
+    let surface_style = to_ratatui(theme.style(style_name::SURFACE));
+    let border_style = to_ratatui(theme.style(style_name::OVERLAY_BORDER));
     let suffix = palette.indexing.then(|| indexing_suffix(palette));
     let prompt = match &suffix {
         Some(suffix) => format!("> {}{suffix}", palette.query),
@@ -98,9 +103,88 @@ pub(crate) fn draw_palette(
     }
 
     if b.bordered() {
-        let block = Block::default().borders(Borders::ALL);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(border_style)
+            .style(surface_style);
         frame.render_widget(Paragraph::new(lines).block(block), box_area);
     } else {
-        frame.render_widget(Paragraph::new(lines), box_area);
+        frame.render_widget(Paragraph::new(lines).style(surface_style), box_area);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{Terminal, backend::TestBackend, style::Color};
+    use tide_theme::{Attributes, Style};
+
+    /// Distinctive colours per token so a resolution mix-up (border
+    /// vs fill vs selected row) cannot pass by coincidence.
+    fn theme() -> Theme {
+        Theme::dark()
+            .with_style(
+                style_name::OVERLAY_BORDER,
+                Style::new(Some((1, 2, 3)), None, Attributes::empty()),
+            )
+            .with_style(
+                style_name::SURFACE,
+                Style::new(None, Some((4, 5, 6)), Attributes::empty()),
+            )
+            .with_style(
+                style_name::SELECTION_ROW,
+                Style::new(None, Some((7, 8, 9)), Attributes::empty()),
+            )
+    }
+
+    #[test]
+    fn border_surface_and_selected_row_use_overlay_styles() {
+        let theme = theme();
+        let palette = PaletteData {
+            items: vec!["alpha".to_owned(), "beta".to_owned(), "gamma".to_owned()],
+            selected: 1,
+            ..Default::default()
+        };
+        let mut terminal = Terminal::new(TestBackend::new(40, 10)).expect("terminal");
+        let area = Rect {
+            x: 0,
+            y: 0,
+            width: 40,
+            height: 10,
+        };
+        terminal
+            .draw(|f| draw_palette(f, area, 10, &theme, &palette))
+            .expect("draw");
+        let buffer = terminal.backend().buffer().clone();
+        // 40 wide, body height 10, 3 items: palette_box is 24x6 at
+        // (8, 2); prompt on y=3, items from y=4.
+        assert_eq!(
+            buffer[(8, 2)].fg,
+            Color::Rgb(1, 2, 3),
+            "border corner uses overlay_border fg"
+        );
+        assert_eq!(
+            buffer[(30, 3)].bg,
+            Color::Rgb(4, 5, 6),
+            "empty interior uses surface bg"
+        );
+        assert_eq!(buffer[(9, 5)].symbol(), "b");
+        assert_eq!(
+            buffer[(9, 5)].bg,
+            Color::Rgb(7, 8, 9),
+            "selected row uses selection_row bg"
+        );
+        assert_eq!(
+            buffer[(9, 5)].fg,
+            to_ratatui(theme.style(style_name::TEXT))
+                .fg
+                .expect("text style has an fg"),
+            "selected row keeps text fg"
+        );
+        assert_eq!(
+            buffer[(9, 4)].bg,
+            Color::Rgb(4, 5, 6),
+            "unselected row keeps surface bg"
+        );
     }
 }

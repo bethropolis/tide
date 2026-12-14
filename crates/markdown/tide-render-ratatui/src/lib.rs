@@ -9,9 +9,10 @@
 //! Selection highlighting is layout's job for document text: spans
 //! intersecting the selection already carry the `"selection"` style
 //! (an explicit background in the theme) by the time they reach this
-//! adapter. Overlay rows (sidebar/palette) get that same selection
-//! style merged over their base style here — one rule everywhere,
-//! replacing the former ad-hoc `Modifier::REVERSED` toggling.
+//! adapter. Overlay rows (sidebar/palette/outline/help) get the
+//! `selection_row` style merged over their base style here — one
+//! rule everywhere, replacing the former ad-hoc
+//! `Modifier::REVERSED` toggling.
 //!
 //! Overlay geometry (`sidebar_width`, `palette_box`,
 //! `visible_window`) is computed by `tide-render-model` functions

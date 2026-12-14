@@ -193,12 +193,9 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         let alt = key.modifiers.alt();
         match key.code {
             KeyCode::Esc => return self.cancel_find(),
-            KeyCode::Char('f' | 'F') if ctrl => return self.cancel_find(),
             KeyCode::Enter if !alt => return self.accept_find(),
             KeyCode::Down => self.find_next(),
-            KeyCode::Char('n' | 'N') if ctrl => self.find_next(),
             KeyCode::Up => self.find_prev(),
-            KeyCode::Char('p' | 'P') if ctrl => self.find_prev(),
             KeyCode::Backspace => {
                 if let Some(state) = &mut self.find {
                     let end =

@@ -26,14 +26,14 @@ elsewhere while the palette is open are ignored).
   Other builders preserve the mode. Successfully opening a file
   (`open_file`, via palette/explorer/link) always lands in
   **Normal**, for Markdown and code alike (code files are
-  read-only, see below), whatever the mode was before. `Ctrl+R`
-  toggles Normal ⇄ Insert in either pane (ignored while a modal
-  overlay is open; refused on read-only files), and `Esc` also
+  read-only, see below), whatever the mode was before, and `Esc`
   exits Insert to Normal. If the current buffer has unsaved
   changes, or the target cannot be read, the open is refused with
   a status line and nothing changes (buffer, path, mode and
   history are untouched);
   the palette stays open in that case so another file can be picked.
+  (There is no mode-toggle key: `i`/`a`/`I`/`A`/`o`/`O` enter Insert
+  from the document pane and `Esc` exits it.)
 - Focus transitions: opening the explorer (`Ctrl+E`, or
   `with_explorer_open(true)` at startup) leaves/becomes **Document**
   focus. Closing it while explorer-focused returns focus to the
@@ -59,8 +59,8 @@ elsewhere while the palette is open are ignored).
 **`Esc` never quits** (breaking change): in Insert it switches to
 Normal (cursor/selection kept), in Normal document focus it clears
 the selection, and in the explorer pane it returns focus to the
-document without closing the sidebar. `Ctrl+Q` is the only quit key
-from the document.
+document without closing the sidebar. `Ctrl+C` is the only quit key
+from the document (it copies instead when a selection exists).
 
 ## File kinds and read-only code files
 
@@ -113,7 +113,7 @@ The bound path's extension decides how the app treats it
   forces Normal mode, and `refuse_read_only` blocks
   insertion/deletion (`insert_text`, `delete_selection`,
   Backspace/Delete), cut, task toggling (`Ctrl+T`) and every Insert
-  entry (`i`/`a`/`I`/`A`/`o`/`O`, and the Normal Enter fallback),
+  entry (`i`/`a`/`I`/`A`/`o`/`O`),
   with the status `Read-only: code file`. An *empty/new* code file
   (`tide todo.txt`, `tide Makefile`) is editable, so it can be
   created by typing and saving. Code files carry no Markdown
@@ -155,8 +155,9 @@ The bound path's extension decides how the app treats it
 Saving is atomic (temp sibling + rename, permissions and symlink
 preserved) and, when the file changed on disk since it was opened,
 the first `Ctrl+S` only warns — a second consecutive `Ctrl+S`
-overwrites. `Ctrl+Q` with unsaved changes likewise asks first: a
-second consecutive `Ctrl+Q` quits without saving. The `[+]`
+overwrites. `Ctrl+C` with unsaved changes likewise asks first: a
+second consecutive `Ctrl+C` (with nothing selected) quits without
+saving. The `[+]`
 modified marker tracks the history save point, so undoing back to
 exactly the saved text clears it. Consecutive typed characters,
 Backspaces and Deletes coalesce into single undo steps (a cursor
@@ -174,28 +175,27 @@ in every dispatch layer.
 
 ### Global (both editor modes, either pane focus, unless a modal overlay is open)
 
-`Ctrl+E`/`Ctrl+P`/`Ctrl+O`/`Ctrl+F`/`Ctrl+Q`/`Ctrl+S` interception is
+`Ctrl+E`/`Ctrl+P`/`Ctrl+O`/`Ctrl+F`/`Ctrl+S` interception is
 preserved ahead of mode/pane dispatch; the other global Ctrl commands
 below also run while the explorer pane is focused (an open
 palette/outline/find bar still wins).
 
 | Key | Action |
 |---|---|
-| `Ctrl+Q` | Quit (the only quit key from the document); with unsaved changes, the first press warns and a second consecutive press quits |
+| `Ctrl+C` | Copy the selection if one exists; otherwise quit (the only quit key from the document) — with unsaved changes, the first press warns and a second consecutive press quits |
 | `Ctrl+S` | Save (atomically); if the file changed on disk since it was opened, the first press warns and a second consecutive press overwrites. On an unnamed buffer it opens the Save-As prompt instead |
 | `Ctrl+N` | Open the new-file prompt (prefilled `<explorer-root>/untitled.md`, or `./untitled.md` unwired); Enter creates and binds the file, Esc cancels |
-| `Ctrl+G` / `F1` | Open the help overlay (static keymap; `?` in Normal mode is an alias). While open: Esc/Ctrl+G/F1 closes, arrows/`j`/`k`/PgUp/PgDn/Home/End page, `Ctrl+P`/`Ctrl+F`/`Ctrl+N`/`Ctrl+O` close it and open that overlay |
+| `F1` | Open the help overlay (static keymap). While open: Esc closes, arrows/PgUp/PgDn/Home/End page, `Ctrl+P`/`Ctrl+F`/`Ctrl+N`/`Ctrl+O` close it and open that overlay |
 | `Ctrl+E` | Toggle explorer sidebar (ends on document focus) |
 | `Ctrl+P` | Open fuzzy palette |
-| `Ctrl+O` | Toggle document outline picker |
+| `Ctrl+O` | Open document outline picker (Esc closes it) |
 | `Ctrl+F` | Open the inline find bar (focuses the document) |
 | `Ctrl+T` | Toggle task marker under the cursor |
 | `Alt+Enter` | Copy link/image destination under the cursor |
-| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copy / cut / paste (clipboard, yank fallback) |
+| `Ctrl+X` / `Ctrl+V` | Cut / paste (clipboard, yank fallback) |
 | `Ctrl+Z` | Undo |
-| `Ctrl+Y`, `Ctrl+Shift+Z` | Redo |
+| `Ctrl+Shift+Z` | Redo |
 | `Ctrl+A` | Select all |
-| `Ctrl+R` | Toggle edit mode (Normal ⇄ Insert; either pane focus, ignored while a modal overlay is open; refused on read-only files) |
 
 ### Insert mode (document pane)
 
@@ -204,7 +204,7 @@ Exactly the pre-modal behaviour, except `Esc` → Normal and
 Enter inserts the file's dominant line ending (`\n`, or `\r\n` when
 CRLF endings strictly outnumber lone LFs in the text as loaded;
 recomputed on open/reload, not mid-session — pasted newlines are
-normalised to the same ending), Tab/BackTab insert `\t`,
+normalised to the same ending), Tab inserts `\t`,
 Backspace/Delete edit,
 arrows/Home/End (visual line) and PageUp/PageDown move (Shift
 extends the selection), plus the global commands.
@@ -221,25 +221,20 @@ offsets, excluding the line terminator).
 
 | Key | Action |
 |---|---|
-| `h`/`Left`, `l`/`Right` | Move one grapheme left/right |
-| `j`/`Down`, `k`/`Up` | Move one visual line down/up |
-| `hjkl` with Shift (or uppercase `HJKL`) | Same moves, extending the selection |
+| `Left`/`Right` | Move one grapheme left/right |
+| `Down`/`Up` | Move one visual line down/up |
+| Arrows with Shift | Same moves, extending the selection |
 | `Home` / `End` | Visual-line start / end (Shift extends) |
 | `PageUp` / `PageDown` | Page up/down (Shift extends) |
-| `Ctrl+D` / `Ctrl+U` | Half a page down/up (`body_rows()/2` visual lines, minimum 1) |
-| `Ctrl+Home` / `Ctrl+End`, `g`, `G` | Document start / end (`g` is a single key, no `gg` chord) |
+| `Ctrl+Home` / `Ctrl+End` | Document start / end |
 | `i` | Enter Insert at the cursor |
 | `a` | One grapheme right (clamped to line end), then Insert |
 | `I` / `A` | Line start / line end, then Insert |
 | `o` | Insert the dominant line ending (above) at line end, cursor on the new line, then Insert |
 | `O` | Insert the dominant line ending (above) at line start, cursor on the new blank line above, then Insert |
-| `u` | Undo |
-| `y` | Yank: the selection if any; else, with no selection and the cursor inside a fenced/indented code block, that block's exact source slice; else a "Nothing selected" status hint |
-| `Enter` / `Space` | Contextual, in order: toggle task under cursor → fold/unfold `<details>` under cursor → activate link under cursor → enter Insert (inserting nothing) |
+| `Enter` | Contextual, in order: fold/unfold `<details>` under cursor → activate link under cursor (otherwise a no-op) |
 | `Esc` | Clear the selection |
-| `Tab` / `BackTab` | Focus the explorer if the sidebar is shown, else a status hint (no-op) |
-| `/` | Open the inline find bar with an empty query |
-| `?` | Open the help overlay (Insert mode types `?` instead) |
+| `Tab` | Focus the explorer if the sidebar is shown, else a status hint (no-op) |
 | `n` / `N` | Repeat the last accepted find query: next / previous match (wraps) — `n` is never "new file" (that is `Ctrl+N`) |
 | `p` | Toggle an opened image file between Preview and Source view (no-op for other files; both views stay read-only) |
 | Other printable keys (incl. `q`, `x`, `:`) | Ignored (no edit) |
@@ -249,8 +244,8 @@ offsets, excluding the line terminator).
 
 Empty state: an empty, unnamed, unmodified buffer with no modal open
 shows a centred landing block (title, tagline, mode-dependent hints —
-Insert: `Type`, `Ctrl+N`, `Ctrl+G`, `Ctrl+Q`; Normal: `i`, `Ctrl+N`,
-`? / Ctrl+G`, `Ctrl+Q`; variant B with explorer entries adds `Ctrl+P`
+Insert: `Type`, `Ctrl+N`, `F1`, `Ctrl+C`; Normal: `i`, `Ctrl+N`,
+`F1`, `Ctrl+C`; variant B with explorer entries adds `Ctrl+P`
 and `Ctrl+E` first — plus a dim root footer, `"<root> — empty folder"`
 when the wired tree has no entries; unwired, the root label is `.`).
 It collapses to one line below height 8 or width 36, hides on the
@@ -264,13 +259,13 @@ is open. Finishing a mouse selection auto-copies it when
 
 | Key | Action |
 |---|---|
-| `Up`/`k`, `Down`/`j` | Move explorer selection by one entry |
+| `Up`, `Down` | Move explorer selection by one entry |
 | `PageUp` / `PageDown` | Move by one visible page (clamped) |
 | `Home` / `End` | Jump to the first / last visible entry (scroll follows) |
-| `Left`/`h` | Collapse the selected directory (ignored on a file) |
-| `Right`/`l` | Expand the selected directory (ignored on a file) |
-| `Enter` / `Space` | Activate: toggle a directory, or open a file (sidebar stays open, focus stays on the explorer) |
-| `Esc`, `Tab`, `BackTab` | Focus the document (sidebar stays open) |
+| `Left` | Collapse the selected directory (ignored on a file) |
+| `Right` | Expand the selected directory (ignored on a file) |
+| `Enter` | Activate: toggle a directory, or open a file (sidebar stays open, focus stays on the explorer) |
+| `Esc` | Focus the document (sidebar stays open) |
 | `Ctrl+E` | Close the sidebar (focus → document) |
 | Other printable keys | Ignored with a status hint: never edit the buffer, never change the mode |
 
@@ -332,10 +327,10 @@ stays closed and the status line says `No headings in document`.
 
 | Key | Action |
 |---|---|
-| `Up`/`k`, `Down`/`j` | Move the selection by one heading (clamped) |
+| `Up`, `Down` | Move the selection by one heading (clamped) |
 | `PageUp` / `PageDown` | Move by one visible page (clamped) |
-| `Enter` / `Space` | Jump the cursor to the heading's source start and close |
-| `Esc`, `Ctrl+O` | Close without moving the cursor |
+| `Enter` | Jump the cursor to the heading's source start and close |
+| `Esc` | Close without moving the cursor |
 | Other keys | Ignored (the picker has no query) |
 
 A mouse click on a drawn heading selects and jumps to it (mapped
@@ -343,10 +338,10 @@ through the same scrolled window the renderer draws); the wheel moves
 the selection by one. Jumping collapses any selection and re-scrolls
 the document to the heading.
 
-### Inline find bar (`/` or `Ctrl+F`)
+### Inline find bar (`Ctrl+F`)
 
-`/` in Normal mode (document focus) or `Ctrl+F` in either mode and
-pane focus opens the find bar on the status row. It closes the palette
+`Ctrl+F` in either mode and pane focus opens the find bar on the
+status row. It closes the palette
 and outline overlays (and opening either of those closes it). Matching
 is ASCII-case-insensitive and non-overlapping, left to right over the
 buffer source; non-ASCII query bytes must match exactly. The current
@@ -355,17 +350,17 @@ the first) and is highlighted as `search_current`, the others as
 `search_match` (the selection still wins over both).
 
 While the bar is open it is modal and **non-destructive**: the cursor
-and selection do not move until Enter accepts a match. `Esc`/`Ctrl+F`
-cancel and restore the cursor and selection saved on open.
+and selection do not move until Enter accepts a match. `Esc`
+cancels and restores the cursor and selection saved on open.
 
 | Key | Action |
 |---|---|
 | Printable chars | Append to the query (paste appends too, CR/LF stripped) |
 | `Backspace` | Remove the last grapheme of the query |
-| `Down`, `Ctrl+N` | Next match (wraps) |
-| `Up`, `Ctrl+P` | Previous match (wraps) |
+| `Down` | Next match (wraps) |
+| `Up` | Previous match (wraps) |
 | `Enter` | Accept: jump to the current match start, collapse the selection, close |
-| `Esc`, `Ctrl+F` | Cancel: restore cursor/selection, close |
+| `Esc` | Cancel: restore cursor/selection, close |
 
 The status row shows `/{query}` followed by `[current/count]` or
 `[no matches]`; on a 1-row terminal there is no status row, so the bar
@@ -373,11 +368,11 @@ is not drawn. After accepting a non-empty query, Normal-mode `n`/`N`
 repeat it (next/previous, wrapping) without opening the bar; with no
 previous query the status says `No previous search`.
 
-### Link activation (Normal-mode Enter/Space)
+### Link activation (Normal-mode Enter)
 
 - The activatable span is an inline `Link` (never `Image`) in the
   cursor block whose source range contains the cursor and which has
-  a destination; image spans fall through to "enter Insert".
+  a destination; image spans are not activated.
   `Alt+Enter` copy-link (above) still covers both links and images.
 - The destination is split at the first `#` into path part and
   fragment.
@@ -401,16 +396,16 @@ previous query the status says `No previous search`.
   the cursor moves to its source start; no match is a warning
   status. An absent/empty fragment is a plain open/jump-less success.
 
-### Details folding (Normal-mode Enter/Space)
+### Details folding (Normal-mode Enter)
 
 - With the cursor on a `<summary>` line — or on the `<details>`
-  open line when there is no summary — Enter/Space folds or unfolds
+  open line when there is no summary — Enter folds or unfolds
   that element: the summary stays visible with a `▸`/`▾` indicator
   and the body lines appear/disappear. Folding is pure view state
   (`App::collapsed_details`, copied into layout on every refresh):
   the buffer text is preserved exactly, no history entry is made,
   and the mode stays Normal. Enter on body text does not fold (it
-  falls through to link activation, then Insert). In Insert mode the
+  falls through to link activation). In Insert mode the
   summary/body under the cursor likewise reveals its raw source, so
   hidden content stays editable.
 - The safe inline-HTML subset renders with composed styles:

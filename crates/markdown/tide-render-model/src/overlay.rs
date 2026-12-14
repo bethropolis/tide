@@ -134,7 +134,7 @@ pub enum EmptyStateVariant {
 ///
 /// `one_line` is the small-window fallback text, already chosen by
 /// the application for the current editor mode (§5), e.g.
-/// `"Tide — type to write · Ctrl+N new · Ctrl+G help · Ctrl+Q quit"`.
+/// `"Tide — type to write · Ctrl+N new · F1 help · Ctrl+C quit"`.
 /// An empty `one_line` asks the renderer to synthesise the generic
 /// Insert-safe fallback (`Tide — Ctrl+N new file · …`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -155,7 +155,7 @@ pub struct EmptyStateData {
     pub one_line: String,
 }
 
-/// Modal help overlay state (Ctrl+G / F1 / `?` in Normal): static
+/// Modal help overlay state (F1): static
 /// `(key, action)` rows with an outline-style selection window, so
 /// small terminals page instead of truncating.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -546,12 +546,12 @@ mod tests {
             tagline: "Markdown-first terminal workspace".to_owned(),
             footer: "/tmp/proj".to_owned(),
             hints: vec![("Ctrl+N".to_owned(), "New file".to_owned())],
-            one_line: "Tide — Ctrl+N new file · Ctrl+G help · Ctrl+Q quit".to_owned(),
+            one_line: "Tide — Ctrl+N new file · F1 help · Ctrl+C quit".to_owned(),
         };
         assert_eq!(empty.variant, EmptyStateVariant::HasFiles);
         assert_eq!(empty.hints[0].0, "Ctrl+N");
         let help = HelpData {
-            rows: vec![("Ctrl+G".to_owned(), "Help".to_owned())],
+            rows: vec![("F1".to_owned(), "Help".to_owned())],
             selected: 9,
             scroll_offset: 0,
         };

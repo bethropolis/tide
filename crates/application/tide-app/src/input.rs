@@ -7,9 +7,8 @@
 //!    help overlay (when open) claims every key; they are mutually
 //!    exclusive overlays (help last of the five).
 //! 2. `Ctrl+E` (explorer toggle), `Ctrl+P` (palette), `Ctrl+O`
-//!    (outline), `Ctrl+F` (find), `Ctrl+G`/`F1` (help), `Ctrl+N`
-//!    (new file), `Ctrl+R` (edit-mode toggle — ruling B: also with
-//!    explorer focus) and `Ctrl+S`
+//!    (outline), `Ctrl+F` (find), `F1` (help), `Ctrl+N`
+//!    (new file) and `Ctrl+S`
 //!    on an unnamed buffer (Save As) are intercepted, in both
 //!    modes and either pane focus. The new-file prompt belongs to
 //!    the document pane, so opening it moves focus there (like
@@ -24,8 +23,10 @@
 //!    `Esc` → Normal and `Ctrl+Home`/`Ctrl+End`), Normal mode is
 //!    navigation/commands only (printable keys never insert).
 //!
-//! `Esc` never quits in any mode or pane; `Ctrl+Q` is the only quit
-//! key from the document.
+//! `Esc` never quits in any mode or pane; `Ctrl+C` is the only quit
+//! key from the document (and copies instead when a selection
+//! exists — see the contextual Copy arm in
+//! `execute_document_action`).
 
 use tide_buffer_api::{SourceRange, TextBuffer};
 use tide_hit_test::{CellPosition, position_of_source_snapped, source_at};
@@ -62,8 +63,6 @@ enum EditorAction {
     MoveEnd(bool),
     MoveDocumentStart(bool),
     MoveDocumentEnd(bool),
-    HalfPageUp(bool),
-    HalfPageDown(bool),
     PageUp(bool),
     PageDown(bool),
     SelectAll,
@@ -75,7 +74,6 @@ enum EditorAction {
     Redo,
     ToggleTask,
     CopyLinkDestination,
-    Quit,
     None,
 }
 
@@ -100,21 +98,19 @@ enum EditorAction {
 /// - `Esc` maps to `None` here: the Insert-mode handler intercepts
 ///   it to switch to Normal mode. It never quits.
 ///
-/// `Ctrl+S`/`Ctrl+Q`/`Ctrl+Z`/`Ctrl+Y` etc. are unchanged.
+/// `Ctrl+S`/`Ctrl+C`/`Ctrl+Z`/`Ctrl+Shift+Z` etc. are unchanged.
 fn action_for(key: &KeyEvent) -> EditorAction {
     let ctrl = key.modifiers.control();
     let alt = key.modifiers.alt();
     let extend = key.modifiers.shift();
     match key.code {
         KeyCode::Char('s' | 'S') if ctrl => EditorAction::Save,
-        KeyCode::Char('q' | 'Q') if ctrl => EditorAction::Quit,
         KeyCode::Char('z') if ctrl && !extend => EditorAction::Undo,
         // Terminals report Ctrl+Shift+Z as Char('Z') (the Shift flag
         // may or may not also be set); a shift-flagged lowercase 'z'
         // is the synthetic spelling of the same chord.
         KeyCode::Char('Z') if ctrl => EditorAction::Redo,
         KeyCode::Char('z') if ctrl && extend => EditorAction::Redo,
-        KeyCode::Char('y' | 'Y') if ctrl => EditorAction::Redo,
         KeyCode::Char('a' | 'A') if ctrl => EditorAction::SelectAll,
         KeyCode::Char('c' | 'C') if ctrl => EditorAction::Copy,
         KeyCode::Char('x' | 'X') if ctrl => EditorAction::Cut,
@@ -124,7 +120,6 @@ fn action_for(key: &KeyEvent) -> EditorAction {
         KeyCode::End if ctrl => EditorAction::MoveDocumentEnd(extend),
         KeyCode::Char(c) if !ctrl && !alt => EditorAction::InsertText(c.to_string()),
         KeyCode::Tab if !ctrl => EditorAction::InsertText("\t".to_owned()),
-        KeyCode::BackTab if !ctrl => EditorAction::InsertText("\t".to_owned()),
         KeyCode::Enter if alt => EditorAction::CopyLinkDestination,
         KeyCode::Enter => EditorAction::InsertLineEnding,
         KeyCode::Backspace => EditorAction::Backspace,
@@ -145,17 +140,17 @@ fn action_for(key: &KeyEvent) -> EditorAction {
 
 /// The global Ctrl commands that run in both editor modes (and,
 /// via the explorer-focus dispatch, with either pane focused):
-/// quit, save, task toggle, clipboard copy/cut/paste, undo/redo and
-/// select-all. `Ctrl+E`/`Ctrl+P` are intercepted earlier in
-/// `handle_key`; `Ctrl+D`/`Ctrl+U` and `Ctrl+Home`/`Ctrl+End` are
-/// Normal-mode document commands handled there, not here.
+/// save, task toggle, clipboard copy/cut/paste, undo/redo and
+/// select-all. (`Ctrl+C` reaches the contextual Copy arm, which
+/// quits when nothing is selected.) `Ctrl+E`/`Ctrl+P` are
+/// intercepted earlier in `handle_key`; `Ctrl+Home`/`Ctrl+End`
+/// are Normal-mode document commands handled there, not here.
 fn global_ctrl_action(key: &KeyEvent) -> Option<EditorAction> {
     if !key.modifiers.control() {
         return None;
     }
     let extend = key.modifiers.shift();
     match key.code {
-        KeyCode::Char('q' | 'Q') => Some(EditorAction::Quit),
         KeyCode::Char('s' | 'S') => Some(EditorAction::Save),
         KeyCode::Char('t' | 'T') => Some(EditorAction::ToggleTask),
         KeyCode::Char('c' | 'C') => Some(EditorAction::Copy),
@@ -165,7 +160,6 @@ fn global_ctrl_action(key: &KeyEvent) -> Option<EditorAction> {
         KeyCode::Char('z') if !extend => Some(EditorAction::Undo),
         KeyCode::Char('Z') => Some(EditorAction::Redo),
         KeyCode::Char('z') => Some(EditorAction::Redo),
-        KeyCode::Char('y' | 'Y') => Some(EditorAction::Redo),
         _ => None,
     }
 }
@@ -187,7 +181,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                     key.modifiers.control()
                         && matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&want))
                 };
-                if !ctrl_char('q') {
+                if !ctrl_char('c') {
                     self.pending_quit = false;
                 }
                 if !ctrl_char('s') {
@@ -296,7 +290,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         }
         if self.help.is_some() {
             // After palette/outline/find/newfile (they win — e.g.
-            // Ctrl+G inside find does nothing), before the global
+            // F1 inside find does nothing), before the global
             // interceptions below: help's own handler closes help
             // and delegates Ctrl+P/Ctrl+F/Ctrl+N/Ctrl+O.
             return self.handle_help_key(key);
@@ -335,25 +329,6 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                 // while a modal overlay is open — see step 1 above.
                 return Ok(self.open_newfile_prompt(NewFilePromptKind::New));
             }
-            if ctrl && c.eq_ignore_ascii_case(&'g') {
-                // Help (plan §5: Ctrl+G primary, F1 alias below,
-                // `?` in Normal). Global like Ctrl+F: both modes
-                // and either pane focus. Unreached while another
-                // modal overlay is open (step 1 above wins).
-                return Ok(self.toggle_help());
-            }
-            if ctrl && c.eq_ignore_ascii_case(&'r') {
-                // Edit-mode toggle (plan §1 step 3): Normal -> Insert
-                // via `enter_insert_mode_at` (read-only refusal fires
-                // there unchanged), Insert -> Normal via the exact
-                // Esc path (`exit_insert_mode`). Intercepted here —
-                // after the modal claims above, before the
-                // explorer-focus dispatch — so it runs in both modes
-                // and either pane focus (ruling B) but is ignored
-                // while a modal overlay is open, and never reaches
-                // `action_for` as text.
-                return self.toggle_editor_mode();
-            }
             if ctrl && c.eq_ignore_ascii_case(&'s') && self.path.is_none() {
                 // Save As: Ctrl+S on an unnamed buffer names it
                 // instead of the old dead-end status. A named
@@ -363,7 +338,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             }
         }
         if key.code == KeyCode::F(1) {
-            // F1 alias for help (both modes, either pane; see Ctrl+G).
+            // F1 help (both modes, either pane).
             return Ok(self.toggle_help());
         }
         // Invariant guard: focus cannot rest on a hidden sidebar.
@@ -398,8 +373,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     }
 
     /// Leaves Insert mode for Normal, keeping cursor and selection
-    /// (the Esc-arm path in `handle_insert_key`; `Ctrl+R` in Insert
-    /// shares it exactly for behaviour parity).
+    /// (the Esc-arm path in `handle_insert_key`).
     fn exit_insert_mode(&mut self) -> Result<Action, AppError> {
         self.mode = EditorMode::Normal;
         self.end_edit_group();
@@ -408,30 +382,15 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         Ok(Action::Redraw)
     }
 
-    /// `Ctrl+R` edit-mode toggle: Normal enters Insert at the cursor
-    /// (via `enter_insert_mode_at`, so a read-only file refuses with
-    /// its status hint and stays Normal); Insert exits to Normal via
-    /// the Esc path (`exit_insert_mode`).
-    fn toggle_editor_mode(&mut self) -> Result<Action, AppError> {
-        match self.mode {
-            EditorMode::Normal => self.enter_insert_mode_at(self.cursor),
-            EditorMode::Insert => self.exit_insert_mode(),
-        }
-    }
-
     /// Normal-mode document keys. Global Ctrl commands run first;
-    /// then `Ctrl+D`/`Ctrl+U` (half page) and `Ctrl+Home`/`Ctrl+End`
-    /// (document start/end); `Esc` clears the selection; `Tab`/
-    /// `BackTab` switch focus to the explorer when it is shown;
-    /// Enter/Space are contextual (task toggle, details fold, link
-    /// activation, else enter Insert); arrows/Home/End/Page keys move (Shift
-    /// extends); `hjkl` move like the arrows (Shift extends);
-    /// `g` jumps to the document start (single key), `G` to the
-    /// end; `i`/`a`/`I`/`A`/`o`/`O` enter Insert at the computed
-    /// position; `u` undoes; `y` yanks (selection, else the code
-    /// block under the cursor); `/` opens find; `n`/`N` repeat the
-    /// last find query; `p` toggles an opened image file between
-    /// Preview and Source (no-op otherwise). Every other printable key is ignored —
+    /// then `Ctrl+Home`/`Ctrl+End` (document start/end); `Esc`
+    /// clears the selection; `Tab` switches focus to the explorer
+    /// when it is shown; Enter is contextual (details fold, then
+    /// link activation); arrows/Home/End/Page keys move (Shift
+    /// extends); `i`/`a`/`I`/`A`/`o`/`O` enter Insert at the
+    /// computed position; `n`/`N` repeat the last find query; `p`
+    /// toggles an opened image file between Preview and Source
+    /// (no-op otherwise). Every other printable key is ignored —
     /// Normal mode never inserts — as are Backspace/Delete.
     fn handle_normal_key(&mut self, key: &KeyEvent) -> Result<Action, AppError> {
         let ctrl = key.modifiers.control();
@@ -439,8 +398,6 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         let extend = key.modifiers.shift();
         if ctrl {
             let action = match key.code {
-                KeyCode::Char('d' | 'D') => Some(EditorAction::HalfPageDown(extend)),
-                KeyCode::Char('u' | 'U') => Some(EditorAction::HalfPageUp(extend)),
                 KeyCode::Home => Some(EditorAction::MoveDocumentStart(extend)),
                 KeyCode::End => Some(EditorAction::MoveDocumentEnd(extend)),
                 _ => None,
@@ -469,7 +426,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             self.selection_anchor = None;
             return self.after_cursor_move();
         }
-        if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+        if key.code == KeyCode::Tab {
             if self.show_explorer {
                 self.focus_explorer();
                 return Ok(Action::Redraw);
@@ -477,8 +434,8 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             self.status = "Explorer is closed".to_owned();
             return Ok(Action::Redraw);
         }
-        if key.code == KeyCode::Enter || matches!(key.code, KeyCode::Char(' ')) {
-            return self.handle_normal_enter_or_space();
+        if key.code == KeyCode::Enter {
+            return self.handle_normal_enter();
         }
         let action = match key.code {
             KeyCode::Left => Some(EditorAction::MoveLeft(extend)),
@@ -500,56 +457,25 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         Ok(Action::None)
     }
 
-    /// Contextual Enter/Space in Normal mode, in order: toggle the
-    /// task under the cursor, fold/unfold the `<details>` whose
-    /// summary (or Open line) is under the cursor, activate the
-    /// link under the cursor, else enter Insert mode at the cursor
-    /// (inserting nothing).
-    fn handle_normal_enter_or_space(&mut self) -> Result<Action, AppError> {
-        if self
-            .command_block_at_cursor()
-            .is_some_and(|block| block.task.is_some())
-        {
-            return self.toggle_task_at_cursor();
-        }
+    /// Contextual Enter in Normal mode, in order: fold/unfold the
+    /// `<details>` whose summary (or Open line) is under the
+    /// cursor, then activate the link under the cursor. Enter on
+    /// plain text is a no-op — Insert entry is `i` and friends.
+    fn handle_normal_enter(&mut self) -> Result<Action, AppError> {
         if self.toggle_details_at_cursor() {
             return Ok(Action::Redraw);
         }
         if let Some(destination) = self.activatable_link_destination_at_cursor() {
             return self.activate_link_destination(&destination);
         }
-        // Read-only code files have no Insert mode: refuse the
-        // fallback without changing the mode.
-        if self.refuse_read_only() {
-            return Ok(Action::Redraw);
-        }
-        self.mode = EditorMode::Insert;
-        self.refresh()?;
-        self.ensure_cursor_visible();
-        Ok(Action::Redraw)
+        Ok(Action::None)
     }
 
-    /// Normal-mode character commands (see `handle_normal_key`).
-    /// `h`/`j`/`k`/`l` follow the arrows; uppercase spellings and a
-    /// Shift flag on the lowercase key both extend the selection.
-    /// Any other printable character is ignored (no edit).
-    fn handle_normal_char(&mut self, c: char, extend: bool) -> Result<Action, AppError> {
+    /// Normal-mode character commands (see `handle_normal_key`):
+    /// Insert-entry keys, find repeat, and the image preview
+    /// toggle. Any other printable character is ignored (no edit).
+    fn handle_normal_char(&mut self, c: char, _extend: bool) -> Result<Action, AppError> {
         match c {
-            'h' | 'H' => self.execute_document_action(EditorAction::MoveLeft(extend || c == 'H')),
-            'l' | 'L' => self.execute_document_action(EditorAction::MoveRight(extend || c == 'L')),
-            'j' | 'J' => self.execute_document_action(EditorAction::MoveDown(extend || c == 'J')),
-            'k' | 'K' => self.execute_document_action(EditorAction::MoveUp(extend || c == 'K')),
-            // Single-key document start (no `gg` chord).
-            'g' => {
-                self.prepare_move(false);
-                self.cursor = 0;
-                self.after_cursor_move()
-            }
-            'G' => {
-                self.prepare_move(false);
-                self.cursor = self.buffer.byte_len();
-                self.after_cursor_move()
-            }
             'i' => self.enter_insert_mode_at(self.cursor),
             'a' => {
                 let text = self.buffer.text();
@@ -571,12 +497,6 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             }
             'o' => self.open_line_below(),
             'O' => self.open_line_above(),
-            'u' => self.execute_document_action(EditorAction::Undo),
-            'y' => self.yank_selection_or_code_block(),
-            '/' => self.open_find(),
-            // `?` opens help in Normal only (Insert types it via
-            // `action_for`); `n` below stays repeat-find (§5).
-            '?' => Ok(self.open_help()),
             'n' => self.repeat_find(true),
             'N' => self.repeat_find(false),
             // `p` toggles an opened image file between its rendered
@@ -652,6 +572,20 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         Ok(Action::Redraw)
     }
 
+    /// Quit attempt (B12, transferred from the former `Ctrl+Q` to
+    /// the contextual `Ctrl+C`): quitting with unsaved changes asks
+    /// first; a second consecutive `Ctrl+C` (any other event
+    /// disarms — see `handle_event`) quits without saving.
+    fn attempt_quit(&mut self) -> Result<Action, AppError> {
+        if self.is_modified() && !self.pending_quit {
+            self.pending_quit = true;
+            self.status = "Unsaved changes — Ctrl+C again to quit without saving".to_owned();
+            Ok(Action::Redraw)
+        } else {
+            Ok(Action::Quit)
+        }
+    }
+
     /// Executes one document-pane editor action. Shared by the
     /// Insert-mode mapping and the Normal-mode/global commands.
     fn execute_document_action(&mut self, action: EditorAction) -> Result<Action, AppError> {
@@ -669,24 +603,10 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             | EditorAction::Undo
             | EditorAction::Redo
             | EditorAction::Save
-            | EditorAction::Quit
             | EditorAction::None => {}
             _ => self.end_edit_group(),
         }
         match action {
-            // B12: quitting with unsaved changes asks first; a
-            // second consecutive Ctrl+Q (any other event disarms —
-            // see `handle_event`) quits without saving.
-            EditorAction::Quit => {
-                if self.is_modified() && !self.pending_quit {
-                    self.pending_quit = true;
-                    self.status =
-                        "Unsaved changes — Ctrl+Q again to quit without saving".to_owned();
-                    Ok(Action::Redraw)
-                } else {
-                    Ok(Action::Quit)
-                }
-            }
             EditorAction::None => Ok(Action::None),
             EditorAction::Save => {
                 self.save()?;
@@ -719,7 +639,17 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             }
             EditorAction::ToggleTask => self.toggle_task_at_cursor(),
             EditorAction::CopyLinkDestination => Ok(self.copy_link_destination()),
-            EditorAction::Copy => self.copy_or_cut(false),
+            // Contextual Ctrl+C: with a selection it copies (the
+            // historical behaviour); with nothing selected it is
+            // the quit key. The yank path (`y`) calls `copy_or_cut`
+            // directly and is unaffected.
+            EditorAction::Copy => {
+                if self.selection().is_some() {
+                    self.copy_or_cut(false)
+                } else {
+                    self.attempt_quit()
+                }
+            }
             EditorAction::Cut => self.copy_or_cut(true),
             EditorAction::PasteFromClipboard => match self.paste_source() {
                 Some(text) => {
@@ -892,18 +822,6 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             EditorAction::MoveDocumentEnd(extend) => {
                 self.prepare_move(extend);
                 self.cursor = self.buffer.byte_len();
-                self.after_cursor_move()
-            }
-            EditorAction::HalfPageUp(extend) => {
-                self.prepare_move(extend);
-                let steps = (self.body_rows() / 2).max(1) as isize;
-                self.move_visual_lines(-steps);
-                self.after_cursor_move()
-            }
-            EditorAction::HalfPageDown(extend) => {
-                self.prepare_move(extend);
-                let steps = (self.body_rows() / 2).max(1) as isize;
-                self.move_visual_lines(steps);
                 self.after_cursor_move()
             }
             EditorAction::PageUp(extend) => {

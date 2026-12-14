@@ -282,7 +282,6 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         let alt = key.modifiers.alt();
         match key.code {
             KeyCode::Esc => self.palette = None,
-            KeyCode::Char(c) if ctrl && c.eq_ignore_ascii_case(&'p') => self.palette = None,
             // Alt+Enter (copy-link) is a normal-mode command: ignored
             // while the modal palette is open (Ctrl+T likewise has no
             // arm here and is ignored).

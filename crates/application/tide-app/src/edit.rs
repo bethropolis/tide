@@ -658,31 +658,6 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         }
     }
 
-    /// Normal-mode `y`: copies the selection when there is one;
-    /// with no selection, copies the exact source slice of the
-    /// fenced/indented code block containing the cursor; otherwise
-    /// a status hint and no-op. Copies go to the yank buffer (and
-    /// the clipboard provider when attached), like `Ctrl+C`.
-    pub(crate) fn yank_selection_or_code_block(&mut self) -> Result<Action, AppError> {
-        if self.selection().is_some() {
-            return self.copy_or_cut(false);
-        }
-        let code_range = self.command_block_at_cursor().and_then(|block| {
-            matches!(block.kind, BlockKind::CodeBlock { .. }).then_some(block.source)
-        });
-        let Some(range) = code_range else {
-            self.status = "Nothing selected".to_owned();
-            return Ok(Action::Redraw);
-        };
-        let text = self.buffer.slice(range).unwrap_or_default();
-        self.yank = text.clone();
-        if let Some(clipboard) = self.clipboard.as_mut() {
-            let _ = clipboard.set_text(&text);
-        }
-        self.status = format!("Copied {} bytes", text.len());
-        Ok(Action::Redraw)
-    }
-
     /// Copies the destination of the link/image span under the cursor
     /// (`Alt+Enter`) via the same path as copy/cut: the internal yank
     /// buffer always receives it, and the clipboard provider when

@@ -695,12 +695,12 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     ///   (`body_rows()` entries, clamped; a no-op on an empty tree).
     /// - `Home`/`End`: jump to the first/last visible entry (clamped;
     ///   the scroll offset follows to keep it visible).
-    /// - `Left`/`h`: collapse the selected directory (ignored on a
-    ///   file). `Right`/`l`: expand it (ignored on a file).
-    /// - `Enter`/`Space`: activate (toggle a directory, or open a
+    /// - `Left`: collapse the selected directory (ignored on a
+    ///   file). `Right`: expand it (ignored on a file).
+    /// - `Enter`: activate (toggle a directory, or open a
     ///   file; the sidebar stays open and focus stays here).
-    /// - `Esc`/`Tab`/`BackTab`: focus the document pane (the
-    ///   sidebar stays open; `Ctrl+E` closes it).
+    /// - `Esc`: focus the document pane (the sidebar stays open;
+    ///   `Ctrl+E` closes it).
     /// - Any other printable key: ignored with a status hint — it
     ///   never edits the buffer and never changes the mode.
     /// - Anything else: ignored.
@@ -715,12 +715,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                 self.focus_document();
                 Ok(Action::Redraw)
             }
-            KeyCode::Tab | KeyCode::BackTab if !ctrl => {
-                self.focus_document();
-                Ok(Action::Redraw)
-            }
             KeyCode::Enter if !ctrl && !alt => Ok(self.activate_explorer_selected()?.0),
-            KeyCode::Char(' ') if !ctrl && !alt => Ok(self.activate_explorer_selected()?.0),
             KeyCode::Up => {
                 self.explorer_selected = self.explorer_selected.saturating_sub(1);
                 self.ensure_explorer_visible();
@@ -769,22 +764,8 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                 self.explorer_expand_selected();
                 Ok(Action::Redraw)
             }
-            KeyCode::Char(c) if !ctrl && !alt => {
-                match c {
-                    'k' | 'K' => {
-                        self.explorer_selected = self.explorer_selected.saturating_sub(1);
-                        self.ensure_explorer_visible();
-                    }
-                    'j' | 'J' => {
-                        self.explorer_selection_down();
-                        self.ensure_explorer_visible();
-                    }
-                    'h' | 'H' => self.explorer_collapse_selected(),
-                    'l' | 'L' => self.explorer_expand_selected(),
-                    _ => {
-                        self.status = "Explorer focused: printable keys ignored".to_owned();
-                    }
-                }
+            KeyCode::Char(_c) if !ctrl && !alt => {
+                self.status = "Explorer focused: printable keys ignored".to_owned();
                 Ok(Action::Redraw)
             }
             _ => Ok(Action::None),

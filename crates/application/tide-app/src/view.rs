@@ -333,7 +333,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// root label falling back to `"."` (the process working
     /// directory; bootstrap owns any richer cwd source). Hint lists
     /// follow §5 exactly per mode: Insert advertises `Type` +
-    /// Insert-safe chords; Normal advertises `i` and `? / Ctrl+G`.
+    /// Insert-safe chords; Normal advertises `i` and `F1`.
     /// `n` is never a "new file" hint (it is repeat-find in Normal).
     fn empty_state_data(&self) -> Option<EmptyStateData> {
         if self.path.is_some()
@@ -364,7 +364,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         } else {
             ("Type", "Start writing")
         };
-        let help_key: &str = if normal { "? / Ctrl+G" } else { "Ctrl+G" };
+        let help_key: &str = "F1";
         let mut hints: Vec<(String, String)> = Vec::new();
         if variant == EmptyStateVariant::HasFiles {
             hints.push(("Ctrl+P".to_owned(), "Open file".to_owned()));
@@ -373,16 +373,16 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         hints.push((write_hint.0.to_owned(), write_hint.1.to_owned()));
         hints.push(("Ctrl+N".to_owned(), "New file".to_owned()));
         hints.push((help_key.to_owned(), "Help".to_owned()));
-        hints.push(("Ctrl+Q".to_owned(), "Quit".to_owned()));
+        hints.push(("Ctrl+C".to_owned(), "Quit".to_owned()));
         let footer = if variant == EmptyStateVariant::EmptyFolder {
             format!("{root_label} — empty folder")
         } else {
             root_label.clone()
         };
         let one_line = if normal {
-            "Tide — i to write · Ctrl+N new · ? help · Ctrl+Q quit".to_owned()
+            "Tide — i to write · Ctrl+N new · F1 help · Ctrl+C quit".to_owned()
         } else {
-            "Tide — type to write · Ctrl+N new · Ctrl+G help · Ctrl+Q quit".to_owned()
+            "Tide — type to write · Ctrl+N new · F1 help · Ctrl+C quit".to_owned()
         };
         Some(EmptyStateData {
             variant,

@@ -39,7 +39,7 @@ On Unix, `build_app_with_config` wires an external-link opener that
 spawns `xdg-open` with the URL as a single argv entry (never via a
 shell); non-Unix targets leave the opener unset. Startup mode is
 Normal for an existing file and Insert with no file; Esc no longer
-quits (Ctrl+Q quits).
+quits (Ctrl+C quits when nothing is selected).
 
 ## Dependencies
 

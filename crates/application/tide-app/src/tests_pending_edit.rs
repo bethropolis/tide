@@ -242,7 +242,7 @@ fn undo_and_redo_refreshes_consume_pending_edit() {
     assert_consumed(&mut app);
     assert_document_matches_fresh(&app);
 
-    app.handle_event(ctrl_key('y')).expect("redo");
+    app.handle_event(ctrl_key('Z')).expect("redo");
     assert_eq!(app.buffer_text(), "x");
     assert_consumed(&mut app);
     assert_document_matches_fresh(&app);

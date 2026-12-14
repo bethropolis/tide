@@ -37,6 +37,13 @@ fn ctrl_key(c: char) -> TerminalEvent {
     ))
 }
 
+fn ctrl_special(code: KC) -> TerminalEvent {
+    TerminalEvent::Key(KE::press(
+        code,
+        tide_terminal_api::Modifiers::from_bits(0).union(tide_terminal_api::Modifiers::CONTROL),
+    ))
+}
+
 fn char_key(c: char) -> TerminalEvent {
     key(KC::Char(c))
 }
@@ -181,7 +188,7 @@ fn paste_crlf_into_lf_buffer_becomes_lf() {
 fn crlf_enter_is_its_own_undo_step() {
     let dir = unique_temp_dir("crlf-enter-undo");
     let mut app = opened_app(&dir, "seed\r\n");
-    app.handle_event(char_key('G')).expect("to end");
+    app.handle_event(ctrl_special(KC::End)).expect("to end");
     app.handle_event(char_key('i')).expect("insert mode");
     type_chars(&mut app, "ab");
     app.handle_event(key(KC::Enter)).expect("enter");

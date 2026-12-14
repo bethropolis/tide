@@ -32,6 +32,12 @@ pub const SOURCE: &str = "source";
 pub const BLOCKQUOTE: &str = "blockquote";
 /// List markers.
 pub const LIST_MARKER: &str = "list_marker";
+/// Depth-1 unordered list marker.
+pub const LIST_MARKER_1: &str = "list_marker_1";
+/// Depth-2 unordered list marker.
+pub const LIST_MARKER_2: &str = "list_marker_2";
+/// Depth-3+ unordered list marker (depth clamped at 3).
+pub const LIST_MARKER_3: &str = "list_marker_3";
 /// Table cell body.
 pub const TABLE: &str = "table";
 /// Table header cells.
@@ -152,6 +158,26 @@ pub const EMPTY_TAGLINE: &str = "empty_tagline";
 pub const EMPTY_KEY: &str = "empty_key";
 /// Empty-state hint descriptions and dim footer.
 pub const EMPTY_HINT: &str = "empty_hint";
+/// Overlay/status surface fill.
+pub const SURFACE: &str = "surface";
+/// Explorer sidebar background fill.
+pub const SIDEBAR_BG: &str = "sidebar_bg";
+/// Palette/outline/help/find/newfile overlay box borders.
+pub const OVERLAY_BORDER: &str = "overlay_border";
+/// Status-line filename segment.
+pub const STATUS_FILE: &str = "status_file";
+/// Status-line `[+]` modified marker.
+pub const STATUS_MODIFIED: &str = "status_modified";
+/// Status-line Ln/Col position segment (muted).
+pub const STATUS_POSITION: &str = "status_position";
+/// Transient status message: ok severity.
+pub const STATUS_MSG_OK: &str = "status_msg_ok";
+/// Transient status message: warning severity.
+pub const STATUS_MSG_WARN: &str = "status_msg_warn";
+/// Transient status message: error severity.
+pub const STATUS_MSG_ERR: &str = "status_msg_err";
+/// Selected row background in overlays/sidebar lists.
+pub const SELECTION_ROW: &str = "selection_row";
 
 /// Syntax token: keywords. (`tide_syntax_api::style::KEYWORD`.)
 pub const KEYWORD: &str = "keyword";

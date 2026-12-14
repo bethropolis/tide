@@ -390,7 +390,7 @@ fn main() -> anyhow::Result<()> {
     let result = run(&mut terminal, path, config);
     let stop_result = terminal.stop().context("failed to restore terminal");
 
-    // Clean exit (the run loop returned the app via Ctrl+Q):
+    // Clean exit (the run loop returned the app via Ctrl+C):
     // persist the session and workspace once the terminal stop has
     // been attempted. A failed save is a warning on stderr only — it
     // must never fail the exit code — and a failed stop must not lose
@@ -963,7 +963,7 @@ fn apply_pending_batch(
     }
 }
 
-/// Runs the editor loop. Returns the app on a clean exit (Ctrl+Q)
+/// Runs the editor loop. Returns the app on a clean exit (Ctrl+C)
 /// so the caller can persist the session after the terminal stop;
 /// editor errors propagate via `?` and no session save is attempted
 /// on failure.

@@ -21,7 +21,7 @@
 //! - `outline` — heading picker collection, paging, modal keys/clicks.
 //! - `find` — inline find bar matching, cycling, accept/cancel, n/N repeat.
 //! - `newfile` — new-file / Save-As prompt (Ctrl+N, Ctrl+S on an unnamed buffer).
-//! - `help` — static keymap overlay (Ctrl+G / F1 / `?` in Normal).
+//! - `help` — static keymap overlay (F1).
 //! - `images` — shared block-image resolver (loader + decode cache)
 //!   used by both the sync refresh path and the render worker.
 //! - `explorer` — explorer sidebar tree, navigation, refresh.

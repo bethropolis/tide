@@ -91,10 +91,18 @@ osc8 = true      # emit OSC 8 hyperlinks (default: unset = detected/off)
 What the running app actually consumes today:
 
 - `editor.tab_width` reaches layout (`LayoutOptions.tab_width`).
-- `theme` selects a built-in theme in `tide-bootstrap::theme_for_config`:
-  `light` (case-insensitive, surrounding whitespace ignored) →
-  `Theme::light()`; `dark`, `default`, and unknown names fall back to
-  `Theme::dark()`.
+- `theme` is resolved in `tide-bootstrap::theme_for_config`: there
+  is a single built-in theme, so every name — `dark`, `default`,
+  `light` (any casing/whitespace), and any unknown name — falls
+  back to `Theme::dark()`. It is the "Soft Ink / Purple" refresh
+  (violet accent, no new chrome): Tide keeps your terminal's
+  background for the document, painting surfaces only for the
+  sidebar, status line, and overlays. Landed palette anchors —
+  accent `#B4A0F5`, border `#45435F`, sidebar surface `#181825`,
+  selection `#393053`, code `#242236`; muted is `#6C7086`.
+  `surface`/`sidebar_bg` share one field this wave and
+  `overlay_border` takes the border colour. See
+  `crates/markdown/tide-theme/README.md` for the palette.
 - `editor.file_icons` (default `true`) prefixes explorer sidebar entries
   and palette items with Nerd Font glyphs (folder/file icons by name and
   extension; mapping in `tide_explorer::icons`, Devicons + Font Awesome
@@ -190,26 +198,25 @@ live session is left untouched.
 
 Custom Normal/Insert editing (not vim): a bound file opens in Normal
 mode, an empty unnamed buffer in Insert mode. `Esc` never quits — only
-`Ctrl+Q` does. The full, authoritative keymap lives in
+`Ctrl+C` does (and only when nothing is selected; otherwise it copies). The full, authoritative keymap lives in
 `crates/application/tide-app/README.md`; this is the condensed version.
 
 ### Global (both modes, either pane focus, unless a modal is open)
 
 | Key | Action |
 |---|---|
-| Ctrl+Q | Quit |
+| Ctrl+C | Copy the selection; quit when nothing is selected (twice with unsaved changes) |
 | Ctrl+S | Save (to the bound path; creates it if missing); on an unnamed buffer, Save As prompt |
 | Ctrl+N | New file (prompt; creates and binds the file on Enter) |
-| Ctrl+G / F1 | Help overlay (static keymap; `?` in Normal mode also opens it) |
+| F1 | Help overlay (static keymap) |
 | Ctrl+E | Toggle explorer sidebar |
 | Ctrl+P | Fuzzy file palette |
 | Ctrl+O | Document outline picker |
 | Ctrl+F | Find bar |
 | Ctrl+T | Toggle the task marker (`[ ]` ↔ `[x]`) of the block containing the cursor |
-| Ctrl+Z / Ctrl+Y (or Ctrl+Shift+Z) | Undo / redo |
+| Ctrl+Z / Ctrl+Shift+Z | Undo / redo |
 | Ctrl+A | Select all |
-| Ctrl+R | Toggle edit mode (Normal ⇄ Insert; either pane focus, ignored while a modal is open; refused on read-only files) |
-| Ctrl+C / Ctrl+X / Ctrl+V | Copy / cut / paste (see Clipboard) |
+| Ctrl+X / Ctrl+V | Cut / paste (see Clipboard) |
 | Alt+Enter | Copy the destination of the link/image under the cursor to the clipboard |
 
 ### Insert mode
@@ -225,25 +232,20 @@ mode, an empty unnamed buffer in Insert mode. `Esc` never quits — only
 
 | Key | Action |
 |---|---|
-| `h`/`j`/`k`/`l` or arrows | Move by grapheme / visual line (Shift or uppercase extends the selection) |
+| Arrow keys | Move by grapheme / visual line (Shift extends the selection) |
 | Home / End, PgUp / PgDn | Line start/end, page up/down (Shift extends) |
-| Ctrl+D / Ctrl+U | Half a page down/up |
-| `g` / `G`, Ctrl+Home/End | Document start / end |
+| Ctrl+Home/End | Document start / end |
 | `i` `a` `I` `A` `o` `O` | Enter Insert at cursor / after grapheme / line start / line end / new line below / new line above |
-| Enter / Space | Contextual, in order: toggle task → fold/unfold `<details>` → activate link → enter Insert |
-| `u` | Undo |
-| `y` | Yank the selection (or the code block under the cursor) |
+| Enter | Contextual, in order: fold/unfold `<details>` → activate link |
 | Esc | Clear the selection |
-| Tab / BackTab | Focus the explorer sidebar (if shown) |
-| `/` | Open the find bar |
-| `?` | Open the help overlay (in Insert mode `?` types) |
+| Tab | Focus the explorer sidebar (if shown) |
 | `n` / `N` | Repeat the last find, next / previous match |
 | `p` | Toggle an opened image file between Preview and Source (no-op otherwise) |
 | Other printable keys | Ignored — Normal mode never inserts |
 
 An empty unnamed buffer shows a centred empty state instead of a blank
 screen: `Tide`, the tagline, and mode-appropriate hints (`Type`/`i` to
-start writing, `Ctrl+N` new file, `Ctrl+G` help, `Ctrl+Q` quit, plus
+start writing, `Ctrl+N` new file, `F1` help, `Ctrl+C` quit, plus
 `Ctrl+P`/`Ctrl+E` when the folder has files), collapsing to one line on
 small terminals. It disappears on the first typed character, for a named
 empty file, and while any modal (palette/outline/find/new-file/help) is
@@ -271,7 +273,7 @@ the sidebar leaves it open.
 | PageUp / PageDown | Move selection by one visible page (clamped at both ends) |
 | Left (`h`) / Right (`l`) | Collapse / expand the selected directory (ignored on a file) |
 | Enter / Space | Toggle directory, or open file (sidebar stays open) |
-| Esc / Tab / BackTab | Focus the document (sidebar stays open) |
+| Esc | Focus the document (sidebar stays open) |
 | Ctrl+E | Toggle the sidebar (closing returns focus to the document) |
 
 Tab in Normal mode focuses the sidebar; while it is focused, other

@@ -207,7 +207,7 @@ pub(crate) struct NewFileState {
     pub(crate) kind: NewFilePromptKind,
 }
 
-/// Modal help-overlay state (Ctrl+G / F1 / `?` in Normal; `help`
+/// Modal help-overlay state (F1; `help`
 /// module): the static keymap is a compile-time table, so the state
 /// is only the selection window (outline-style paging).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

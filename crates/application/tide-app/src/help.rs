@@ -1,17 +1,15 @@
-//! Help overlay (`Ctrl+G` primary, `F1` alias, `?` in Normal mode;
-//! plan §1.4/§5): a static one-screen keymap, modal like the outline
-//! picker and mutually exclusive with the palette, outline, find bar
-//! and new-file prompt.
+//! Help overlay (`F1`; plan §1.4/§5): a static one-screen keymap,
+//! modal like the outline picker and mutually exclusive with the
+//! palette, outline, find bar and new-file prompt. `Esc` closes it.
 //!
-//! Binding decisions (§5, advisor): `Ctrl+G` is primary because F1
-//! alone is unsafe on Mac keyboards / some terminals; `?` works only
-//! in Normal mode (in Insert it types `?`, like any printable). `n`
-//! in Normal mode is repeat-find and is *never* advertised as a
-//! new-file key (new file is `Ctrl+N`).
+//! Binding decision: one binding per action (industry-standard
+//! set) — `F1` is the help key, `n` in Normal mode is repeat-find
+//! and is *never* advertised as a new-file key (new file is
+//! `Ctrl+N`).
 //!
 //! Mutual exclusivity is enforced centrally in `input.rs` dispatch:
 //! palette/outline/find/newfile claim keys before help, so e.g.
-//! `Ctrl+G` while find is open does nothing. While help is open it
+//! `F1` while find is open does nothing. While help is open it
 //! claims keys after those four; the global chords `Ctrl+P`/`Ctrl+F`/
 //! `Ctrl+N`/`Ctrl+O` close help and open the requested overlay from
 //! `handle_help_key` (those openers live in modules this slice does
@@ -19,7 +17,7 @@
 //!
 //! Paging decision: the table is one screen on a normal terminal;
 //! when rows exceed the box capacity the selection pages outline-style
-//! (Up/Down/`j`/`k` by one, PageUp/PageDown by a page, Home/End to the
+//! (Up/Down by one, PageUp/PageDown by a page, Home/End to the
 //! ends) and the renderer windows via `HelpData::visible_window` —
 //! never truncated silently.
 
@@ -34,37 +32,35 @@ use crate::types::{Action, AppError, HelpState, NewFilePromptKind};
 /// The static keymap table: `(key, action)` rows, shared in spirit
 /// with the README keymap (which stays the authoritative prose).
 pub(crate) const HELP_ROWS: &[(&str, &str)] = &[
-    ("Ctrl+G / F1 / ?", "This help (Esc / Ctrl+G / F1 closes)"),
-    ("Ctrl+Q", "Quit (twice with unsaved changes)"),
+    ("F1", "This help (Esc closes)"),
     ("Ctrl+S", "Save; on an unnamed buffer, Save As"),
     ("Ctrl+N", "New file"),
     ("Ctrl+E", "Toggle explorer sidebar"),
     ("Ctrl+P", "Open file (fuzzy palette)"),
     ("Ctrl+O", "Document outline"),
-    ("Ctrl+F / /", "Find (Ctrl+F anywhere; / in Normal)"),
+    ("Ctrl+F", "Find"),
     ("n / N", "Repeat last find, next / previous (Normal)"),
-    ("Ctrl+C / X / V", "Copy / cut / paste"),
-    ("Ctrl+Z / Ctrl+Y", "Undo / redo"),
+    (
+        "Ctrl+C",
+        "Copy selection; quit when nothing selected (twice if unsaved)",
+    ),
+    ("Ctrl+X / Ctrl+V", "Cut / paste"),
+    ("Ctrl+Z / Ctrl+Shift+Z", "Undo / redo"),
     ("Ctrl+A", "Select all"),
-    ("Ctrl+R", "Toggle edit mode Normal / Insert (either pane)"),
     ("Ctrl+T", "Toggle task marker under cursor"),
     ("Alt+Enter", "Copy link destination under cursor"),
     ("Ctrl+Home / Ctrl+End", "Document start / end"),
-    ("hjkl / arrows", "Move (Normal; Shift extends selection)"),
+    ("Arrows", "Move (Shift extends selection)"),
     ("Home / End, PgUp / PgDn", "Line start/end, page up/down"),
-    ("g / G", "Document start / end (Normal)"),
     (
         "i a I A o O",
         "Enter Insert at cursor / line positions (Normal)",
     ),
-    ("u", "Undo (Normal)"),
-    ("y", "Yank selection or code block (Normal)"),
-    ("Enter / Space", "Task → details → link → Insert (Normal)"),
+    ("Enter", "Fold/unfold details, then activate link (Normal)"),
     ("p", "Toggle image preview / source (Normal, image files)"),
     ("b", "Toggle dynamic badges online/off (this workspace)"),
     ("Esc", "Insert→Normal; clear selection; close overlay"),
-    ("Tab / BackTab", "Focus explorer (Normal, if shown)"),
-    ("?", "This help (Normal only; types in Insert)"),
+    ("Tab", "Focus explorer (Normal, if shown)"),
 ];
 
 impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
@@ -87,7 +83,8 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         Action::Redraw
     }
 
-    /// Toggles the help overlay (Ctrl+G / F1 while open closes it).
+    /// Opens the help overlay (F1; while open the help handler owns
+    /// keys and only Esc closes it).
     pub(crate) fn toggle_help(&mut self) -> Action {
         if self.help.is_some() {
             self.help = None;
@@ -154,7 +151,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         self.ensure_help_selection_visible();
     }
 
-    /// Help-modal key handling: Esc / Ctrl+G / F1 close; navigation
+    /// Help-modal key handling: Esc closes; navigation
     /// pages the table; Ctrl+P / Ctrl+F / Ctrl+N / Ctrl+O close help
     /// and open that overlay (mutual exclusivity — see module docs).
     /// Everything else (clicks have no rows to activate) is ignored.
@@ -164,8 +161,6 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         let page = self.help_visible_rows();
         match key.code {
             KeyCode::Esc => self.help = None,
-            KeyCode::F(1) => self.help = None,
-            KeyCode::Char(c) if ctrl && c.eq_ignore_ascii_case(&'g') => self.help = None,
             KeyCode::Char(c) if ctrl && c.eq_ignore_ascii_case(&'p') => {
                 self.help = None;
                 self.open_palette();
@@ -188,9 +183,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             // key — with help closed, `b` is an ordinary key).
             KeyCode::Char('b') if !ctrl && !alt => self.toggle_badges_mode(),
             KeyCode::Up => self.help_up(1),
-            KeyCode::Char('k') if !ctrl && !alt => self.help_up(1),
             KeyCode::Down => self.help_down(1),
-            KeyCode::Char('j') if !ctrl && !alt => self.help_down(1),
             KeyCode::PageUp => self.help_up(page),
             KeyCode::PageDown => self.help_down(page),
             KeyCode::Home => {

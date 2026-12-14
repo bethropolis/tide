@@ -64,7 +64,7 @@ fn open_render_edit_save_round_trip() {
     // Undo/redo sanity through the public key mapping.
     app.handle_event(ctrl('z')).expect("undo");
     assert!(!app.buffer_text().contains('!'));
-    app.handle_event(ctrl('y')).expect("redo");
+    app.handle_event(ctrl('Z')).expect("redo");
     assert!(app.buffer_text().contains("sample!"));
 
     // Save and assert exact bytes: original source plus the one insertion,

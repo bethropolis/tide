@@ -473,7 +473,7 @@ fn undo_then_redo_across_windowed_edit_matches_fresh_parse() {
     assert!(app.pending_edit.is_none(), "undo refresh consumes its span");
     assert_oracle(&app);
 
-    app.handle_event(ctrl_key('y')).expect("redo");
+    app.handle_event(ctrl_key('Z')).expect("redo");
     assert_eq!(
         app.buffer_text(),
         edited_text,

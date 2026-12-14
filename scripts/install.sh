@@ -197,4 +197,4 @@ case ":$PATH:" in
 esac
 
 printf '\n%s\n' "${GREEN}${BOLD}✓ Tide is installed.${RESET}"
-printf '  Run it with:  %stide [file.md]%s   (Ctrl+Q quits; see README for shortcuts)\n' "${BOLD}" "${RESET}"
+printf '  Run it with:  %stide [file.md]%s   (Ctrl+C quits; see README for shortcuts)\n' "${BOLD}" "${RESET}"

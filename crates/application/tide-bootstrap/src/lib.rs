@@ -1237,23 +1237,15 @@ pub fn builtin_theme() -> Theme {
 
 /// Theme for a loaded configuration.
 ///
-/// `"light"` selects [`Theme::light`]. The comparison trims surrounding
-/// whitespace and folds ASCII case (`"Light"`, `"LIGHT"`, `" light "`
-/// all select the light theme): `tide-config-model` validation only
-/// rejects an empty/whitespace-only theme name and performs no
-/// normalisation of its own, so folding happens here at selection time.
-///
-/// `"dark"`, `"default"`, and any other (unknown) name fall back to
-/// [`Theme::dark`] (see [`builtin_theme`]), because dark is the default
-/// built-in theme. The fallback is deliberate and documented here rather
-/// than silently pretending other themes exist.
+/// There is a single built-in theme: [`Theme::dark`] (see
+/// [`builtin_theme`]). Every configured name — `"dark"`, `"default"`,
+/// `"light"` (any casing/whitespace), and any other unknown name —
+/// falls back to it. The `"light"` fallback is deliberate: it is just
+/// another unknown name, handled by the same unknown-name fallback
+/// rather than selecting a light palette that does not exist.
 #[must_use]
-pub fn theme_for_config(config: &tide_config_model::Config) -> Theme {
-    if config.theme.trim().eq_ignore_ascii_case("light") {
-        Theme::light()
-    } else {
-        Theme::dark()
-    }
+pub fn theme_for_config(_config: &tide_config_model::Config) -> Theme {
+    Theme::dark()
 }
 
 /// Parses a configured log-level string into a [`tracing::Level`].
@@ -2316,19 +2308,18 @@ mod tests {
     }
 
     #[test]
-    fn theme_for_config_selects_light_case_insensitively() {
-        for theme in ["light", "Light", "LIGHT", " light "] {
-            assert_eq!(
-                theme_for_config(&config_with_theme(theme)).name(),
-                "light",
-                "{theme:?} must select the light theme"
-            );
-        }
-    }
-
-    #[test]
     fn theme_for_config_falls_back_to_dark_for_dark_default_and_unknown() {
-        for theme in ["dark", "Dark", "default", "solarized-dark", ""] {
+        for theme in [
+            "dark",
+            "Dark",
+            "default",
+            "solarized-dark",
+            "",
+            "light",
+            "Light",
+            "LIGHT",
+            " light ",
+        ] {
             assert_eq!(
                 theme_for_config(&config_with_theme(theme)).name(),
                 "dark",

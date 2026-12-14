@@ -193,18 +193,13 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// closes. Backspace and other printable keys are ignored: the
     /// picker has no query.
     pub(crate) fn handle_outline_key(&mut self, key: &KeyEvent) -> Result<Action, AppError> {
-        let ctrl = key.modifiers.control();
         let alt = key.modifiers.alt();
         let page = self.outline_visible_rows();
         match key.code {
             KeyCode::Esc => self.outline = None,
-            KeyCode::Char(c) if ctrl && c.eq_ignore_ascii_case(&'o') => self.outline = None,
             KeyCode::Enter if !alt => return self.jump_to_outline_selection(),
-            KeyCode::Char(' ') if !ctrl && !alt => return self.jump_to_outline_selection(),
             KeyCode::Up => self.outline_up(1),
-            KeyCode::Char('k') if !ctrl && !alt => self.outline_up(1),
             KeyCode::Down => self.outline_down(1),
-            KeyCode::Char('j') if !ctrl && !alt => self.outline_down(1),
             KeyCode::PageUp => self.outline_up(page),
             KeyCode::PageDown => self.outline_down(page),
             _ => {}

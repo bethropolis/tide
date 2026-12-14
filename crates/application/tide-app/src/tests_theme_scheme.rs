@@ -4,9 +4,9 @@
 //! via `tide_theme::Theme::by_name` + `Theme::is_light`, and handed
 //! to layout at both `refresh` sites for `<picture>` source
 //! selection. The theme vocabulary exercised here is the built-in
-//! one the composition root resolves (`"light"` / `"dark"` /
-//! `"default"`); unknown names fall back to dark, matching the
-//! rendered theme for such names.
+//! one the composition root resolves (`"dark"` / `"default"` — the
+//! only built-in); unknown names, including `"light"`, fall back
+//! to dark, matching the rendered theme for such names.
 
 use tide_buffer_crop::CropBuffer;
 use tide_config_model::Config;
@@ -35,19 +35,22 @@ fn app_with_theme_name(name: &str) -> App<CropBuffer, PulldownParser> {
 }
 
 #[test]
-fn light_builtin_theme_selects_light_scheme() {
+fn light_name_is_unknown_and_selects_dark_scheme() {
+    // There is no light built-in: `"light"` is unknown to
+    // `Theme::by_name`, so it falls back to dark like any other
+    // unrecognised name, matching the rendered theme.
     let app = app_with_theme_name("light");
-    assert_eq!(app.color_scheme_for_layout(), ColorScheme::Light);
+    assert_eq!(app.color_scheme_for_layout(), ColorScheme::Dark);
 }
 
 #[test]
-fn light_name_folding_matches_theme_resolution() {
-    // Trim + ASCII case folding, mirroring `Theme::by_name` (and the
-    // composition root's `theme_for_config`).
+fn light_name_spellings_fall_back_to_dark_scheme() {
+    // Every casing/whitespace spelling of "light" is unknown and
+    // falls back to dark.
     for name in ["Light", "LIGHT", " light "] {
         assert_eq!(
             app_with_theme_name(name).color_scheme_for_layout(),
-            ColorScheme::Light,
+            ColorScheme::Dark,
             "{name:?}"
         );
     }

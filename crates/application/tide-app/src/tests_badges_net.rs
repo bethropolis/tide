@@ -333,8 +333,8 @@ fn b_toggle_only_acts_while_help_open() {
         "closed-help b ignored"
     );
 
-    // Open help (Ctrl+G), press b: flips to off.
-    let ctrl_g = TerminalEvent::Key(KE::press(KC::Char('g'), Modifiers::CONTROL));
+    // Open help (F1), press b: flips to off.
+    let ctrl_g = TerminalEvent::Key(KE::press(KC::F(1), Modifiers::from_bits(0)));
     assert_eq!(app.handle_event(ctrl_g).expect("open help"), Action::Redraw);
     assert!(app.is_help_open());
     app.handle_event(key(KC::Char('b'))).expect("b in help");
@@ -379,7 +379,7 @@ fn b_toggle_persists_workspace_mode_when_wired() {
         Vec::new(),
         Some(ws_path.clone()),
     );
-    let ctrl_g = TerminalEvent::Key(KE::press(KC::Char('g'), Modifiers::CONTROL));
+    let ctrl_g = TerminalEvent::Key(KE::press(KC::F(1), Modifiers::from_bits(0)));
     app.handle_event(ctrl_g).expect("open help");
     app.handle_event(key(KC::Char('b'))).expect("b in help");
     assert_eq!(app.badges_mode(), BadgesMode::Off);

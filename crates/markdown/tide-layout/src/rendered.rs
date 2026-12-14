@@ -202,7 +202,21 @@ pub(crate) fn prefix_segments(block: &Block, suppress_quote_prefix: bool) -> Pre
             .graphemes(true)
             .map(grapheme_width)
             .sum();
-        first_segments.push((rendered_prefix.clone(), "list_marker".to_owned()));
+        // Unordered bullets carry a per-depth style (`list_marker_1`
+        // / `_2` / `_3`, clamped exactly like the glyph in
+        // `rendered_list_prefix`); ordered numeric prefixes keep the
+        // single `"list_marker"` style — the style ladder is for
+        // bullets only.
+        let marker_style = if raw_prefix.trim_start_matches(' ').starts_with('-') {
+            match depth {
+                0 | 1 => "list_marker_1",
+                2 => "list_marker_2",
+                _ => "list_marker_3",
+            }
+        } else {
+            "list_marker"
+        };
+        first_segments.push((rendered_prefix.clone(), marker_style.to_owned()));
         // Continuation-line indent: derived from `list_depth` (two
         // cells per nesting level beyond the first, plus the marker
         // width) rather than by measuring the prefix string's
@@ -215,7 +229,7 @@ pub(crate) fn prefix_segments(block: &Block, suppress_quote_prefix: bool) -> Pre
             rendered_prefix.graphemes(true).map(grapheme_width).sum()
         };
         if list_continuation > 0 {
-            cont_segments.push((" ".repeat(list_continuation), "list_marker".to_owned()));
+            cont_segments.push((" ".repeat(list_continuation), marker_style.to_owned()));
         }
         continuation_width += list_continuation;
     }

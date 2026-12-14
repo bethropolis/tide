@@ -1,11 +1,12 @@
-//! Tests for the click-and-edit-mode plan (single-click open plus
-//! the `Ctrl+R` edit-mode toggle). The file began as repro tests
+//! Tests for the click-and-edit-mode plan (single-click open;
+//! the former `Ctrl+R` edit-mode toggle was removed — `i` enters
+//! Insert and `Esc` exits it). The file began as repro tests
 //! written before any behaviour change: pins showing a bound
 //! markdown file and a session restore both stay Normal, plus
-//! desired-behaviour tests for single-click open, force-Normal on
-//! open (ruling A), and `Ctrl+R`. Later tests cover the plan edge
-//! cases around directory toggles, refused opens, already-bound
-//! files, read-only files, and modal overlays.
+//! desired-behaviour tests for single-click open and
+//! force-Normal on open (ruling A). Later tests cover the plan
+//! edge cases around directory toggles, refused opens,
+//! already-bound files, read-only files, and modal overlays.
 //!
 //! Helpers duplicate the small ones in `tests.rs` (that module's
 //! private helpers are not reachable from here).
@@ -233,41 +234,30 @@ fn repro_opening_md_from_unnamed_insert_buffer_shows_rich_not_raw() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Plan step 3 / §4: `Ctrl+R` toggles edit mode — Normal -> Insert
-/// -> Normal, cursor kept, nothing inserted as text, and the
-/// status line names the mode (step 4).
+/// `Ctrl+R` is unbound (removed): it must not toggle the mode in
+/// either editor mode, nor insert an `r`, in the document pane.
 #[test]
-fn repro_ctrl_r_toggles_between_normal_and_insert() {
+fn ctrl_r_is_unbound_in_both_modes() {
     let mut app = make_named_app("hello world", PathBuf::from("/work/doc.md"));
     assert_eq!(app.mode(), EditorMode::Normal);
-    app.handle_event(key(KC::Right)).expect("right");
-    app.handle_event(key(KC::Right)).expect("right");
-    let cursor = app.cursor_byte();
+    app.handle_event(ctrl_key('r')).expect("ctrl+r in normal");
+    assert_eq!(
+        app.mode(),
+        EditorMode::Normal,
+        "Ctrl+R does not enter Insert"
+    );
+    assert_eq!(app.buffer_text(), "hello world", "Ctrl+R is not text");
 
-    app.handle_event(ctrl_key('r')).expect("ctrl+r to insert");
+    app.handle_event(key(KC::Char('i')))
+        .expect("enter insert via i");
+    assert_eq!(app.mode(), EditorMode::Insert);
+    app.handle_event(ctrl_key('r')).expect("ctrl+r in insert");
     assert_eq!(
         app.mode(),
         EditorMode::Insert,
-        "Ctrl+R in Normal must enter Insert (status: {:?})",
-        app.status()
+        "Ctrl+R does not exit Insert"
     );
-    assert_eq!(app.cursor_byte(), cursor, "cursor kept");
-    assert_eq!(app.buffer_text(), "hello world", "Ctrl+R is not text");
-    assert!(
-        app.status().contains("INSERT"),
-        "status names INSERT mode: {:?}",
-        app.status()
-    );
-
-    app.handle_event(ctrl_key('r')).expect("ctrl+r to normal");
-    assert_eq!(app.mode(), EditorMode::Normal, "Ctrl+R in Insert exits");
-    assert_eq!(app.cursor_byte(), cursor, "cursor kept");
-    assert_eq!(app.buffer_text(), "hello world", "Ctrl+R is not text");
-    assert!(
-        app.status().contains("NORMAL"),
-        "status names NORMAL mode: {:?}",
-        app.status()
-    );
+    assert_eq!(app.buffer_text(), "hello world", "Ctrl+R inserts no text");
 }
 
 /// Plan §4 / ruling B: a single click on an unselected directory row
@@ -367,52 +357,30 @@ fn single_click_on_already_bound_file_focuses_only_and_keeps_edits() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Plan §4: `Ctrl+R` on a read-only file is a refusal hint and stays
-/// Normal (nothing inserted, mode unchanged).
+/// `Ctrl+R` is unbound with the explorer pane focused too (the
+/// former ruling-B toggle was removed with the key).
 #[test]
-fn ctrl_r_on_read_only_file_shows_hint_and_stays_normal() {
-    let mut app = make_named_app("code body", PathBuf::from("/work/main.rs"));
-    assert_eq!(app.mode(), EditorMode::Normal);
-    app.handle_event(ctrl_key('r')).expect("ctrl+r read-only");
-    assert_eq!(app.mode(), EditorMode::Normal, "read-only stays Normal");
-    assert_eq!(app.buffer_text(), "code body", "Ctrl+R is not text");
-    assert!(
-        app.status().contains("Read-only"),
-        "read-only hint shown: {:?}",
-        app.status()
-    );
-}
-
-/// Plan §1 step 3 / ruling B: `Ctrl+R` toggles with the explorer
-/// pane focused (it is a global intercept, after modal claims).
-#[test]
-fn ctrl_r_toggles_while_explorer_focused() {
+fn ctrl_r_is_unbound_while_explorer_focused() {
     let mut app = make_named_app("hello world", PathBuf::from("/work/doc.md"));
     app.handle_event(ctrl_key('e')).expect("open explorer");
     app.focus_explorer();
     assert_eq!(app.focus(), PaneFocus::Explorer);
 
     app.handle_event(ctrl_key('r')).expect("ctrl+r in explorer");
-    assert_eq!(app.mode(), EditorMode::Insert, "explorer-focus toggles");
+    assert_eq!(app.mode(), EditorMode::Normal, "Ctrl+R toggles nothing");
     assert_eq!(app.focus(), PaneFocus::Explorer, "focus untouched");
     assert_eq!(app.buffer_text(), "hello world", "Ctrl+R is not text");
-
-    app.handle_event(ctrl_key('r')).expect("ctrl+r back");
-    assert_eq!(app.mode(), EditorMode::Normal);
-    assert_eq!(app.focus(), PaneFocus::Explorer, "focus untouched");
 }
 
-/// Plan §4: `Ctrl+R` in Insert matches Esc exactly — cursor and
-/// selection kept, same landing state as the Esc path.
+/// Esc in Insert (entered via `i`, the surviving entry key)
+/// keeps cursor and selection exactly.
 #[test]
-fn ctrl_r_in_insert_matches_esc_parity() {
-    // Identical setup on two apps: cursor mid-text in Insert with a
-    // Shift+Left selection; one exits via Esc, one via Ctrl+R.
+fn esc_in_insert_keeps_cursor_and_selection() {
     let setup = |app: &mut TestApp| {
         app.handle_event(key(KC::Right)).expect("right");
         app.handle_event(key(KC::Right)).expect("right");
         app.handle_event(key(KC::Right)).expect("right");
-        app.handle_event(ctrl_key('r')).expect("to insert");
+        app.handle_event(key(KC::Char('i'))).expect("to insert");
         assert_eq!(app.mode(), EditorMode::Insert);
         app.handle_event(shift_key(KC::Left)).expect("extend left");
     };
@@ -432,73 +400,4 @@ fn ctrl_r_in_insert_matches_esc_parity() {
     assert_eq!(esc_app.mode(), EditorMode::Normal);
     assert_eq!(esc_app.cursor_byte(), esc_cursor);
     assert_eq!(sel(&esc_app), esc_selection, "Esc keeps the selection");
-
-    let mut ctrl_app = make_named_app("hello world", PathBuf::from("/work/doc.md"));
-    setup(&mut ctrl_app);
-    ctrl_app
-        .handle_event(ctrl_key('r'))
-        .expect("ctrl+r exits insert");
-    assert_eq!(ctrl_app.mode(), EditorMode::Normal);
-    assert_eq!(
-        ctrl_app.cursor_byte(),
-        esc_cursor,
-        "Ctrl+R matches Esc: cursor"
-    );
-    assert_eq!(
-        sel(&ctrl_app),
-        esc_selection,
-        "Ctrl+R matches Esc: selection kept"
-    );
-    assert_eq!(ctrl_app.buffer_text(), "hello world", "Ctrl+R is not text");
-}
-
-/// Plan §4: `Ctrl+R` is ignored while a modal overlay is open
-/// (palette / outline / find / new-file / help lock keys first).
-#[test]
-fn ctrl_r_ignored_under_modal_overlays() {
-    let path = PathBuf::from("/work/doc.md");
-
-    // Palette.
-    let mut app = make_named_app(RICH_SOURCE, path.clone()).with_files(vec![path.clone()]);
-    app.handle_event(ctrl_key('p')).expect("open palette");
-    assert!(app.is_palette_open());
-    app.handle_event(ctrl_key('r'))
-        .expect("ctrl+r under palette");
-    assert_eq!(app.mode(), EditorMode::Normal, "palette claims Ctrl+R");
-    assert!(app.is_palette_open(), "palette stays open");
-    assert_eq!(app.buffer_text(), RICH_SOURCE);
-
-    // Outline (RICH_SOURCE has a heading).
-    let mut app = make_named_app(RICH_SOURCE, path.clone());
-    app.handle_event(ctrl_key('o')).expect("open outline");
-    assert!(app.is_outline_open());
-    app.handle_event(ctrl_key('r'))
-        .expect("ctrl+r under outline");
-    assert_eq!(app.mode(), EditorMode::Normal, "outline claims Ctrl+R");
-    assert!(app.is_outline_open(), "outline stays open");
-
-    // Find bar.
-    let mut app = make_named_app(RICH_SOURCE, path.clone());
-    app.handle_event(ctrl_key('f')).expect("open find");
-    assert!(app.is_find_open());
-    app.handle_event(ctrl_key('r')).expect("ctrl+r under find");
-    assert_eq!(app.mode(), EditorMode::Normal, "find claims Ctrl+R");
-    assert!(app.is_find_open(), "find stays open");
-
-    // New-file prompt.
-    let mut app = make_named_app(RICH_SOURCE, path.clone());
-    app.handle_event(ctrl_key('n')).expect("open newfile");
-    assert!(app.is_newfile_open());
-    app.handle_event(ctrl_key('r'))
-        .expect("ctrl+r under newfile");
-    assert_eq!(app.mode(), EditorMode::Normal, "newfile claims Ctrl+R");
-    assert!(app.is_newfile_open(), "newfile stays open");
-
-    // Help overlay.
-    let mut app = make_named_app(RICH_SOURCE, path.clone());
-    app.handle_event(ctrl_key('g')).expect("open help");
-    assert!(app.is_help_open());
-    app.handle_event(ctrl_key('r')).expect("ctrl+r under help");
-    assert_eq!(app.mode(), EditorMode::Normal, "help claims Ctrl+R");
-    assert!(app.is_help_open(), "help stays open");
 }

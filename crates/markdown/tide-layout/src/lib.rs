@@ -1479,7 +1479,7 @@ fn stripped_summary(block: &Block) -> Option<(String, Vec<SourceRange>)> {
 /// bars, list markers, alert labels) rather than body text, in
 /// [`summary_lines`].
 fn is_prefix_style(style: &str) -> bool {
-    style == "quote_bar" || style == "list_marker" || style.starts_with("alert_")
+    style == "quote_bar" || style.starts_with("list_marker") || style.starts_with("alert_")
 }
 
 /// Rendered-mode lines for a Summary block: the inner text of
@@ -1707,7 +1707,7 @@ mod tests {
         assert!(
             texts
                 .iter()
-                .any(|t| t.trim_end().starts_with("│ let x = 1;")),
+                .any(|t| t.trim_end().starts_with("│ 1 let x = 1;")),
             "card body: {texts:?}"
         );
         assert!(
@@ -1791,7 +1791,7 @@ mod tests {
         assert!(
             texts
                 .iter()
-                .any(|t| t.trim_end().starts_with("│ fn main() {}")),
+                .any(|t| t.trim_end().starts_with("│ 1 fn main() {}")),
             "{texts:?}"
         );
         assert!(
@@ -1916,7 +1916,7 @@ mod tests {
         assert!(
             texts
                 .iter()
-                .any(|t| t.trim_end().starts_with("│ let x = 1;")),
+                .any(|t| t.trim_end().starts_with("│ 1 let x = 1;")),
             "{texts:?}"
         );
         assert!(texts.iter().all(|t| !t.contains('\r')), "{texts:?}");
@@ -2875,8 +2875,8 @@ mod tests {
 
         // Rendered code (no cursor) is a card: tabs expand to
         // tab_width spaces inside the body span (after the "│ "
-        // border span, before `code_bg` padding), every space
-        // keeping the tab's own source range.
+        // border span and the sourceless gutter, before `code_bg`
+        // padding), every space keeping the tab's own source range.
         for (tab_width, expected) in [(1_usize, " let x;"), (8, "        let x;")] {
             let model = lay_with_tab(source, None, 40, tab_width);
             let line = model
@@ -2886,7 +2886,10 @@ mod tests {
                 .unwrap_or_else(|| panic!("tab_width {tab_width}: {model:?}"));
             assert_eq!(line.spans[0].text, "│ ", "tab_width {tab_width}: {line:?}");
             assert_eq!(line.spans[0].style, "code_border");
-            let code_span = &line.spans[1];
+            assert_eq!(line.spans[1].text, "1 ", "tab_width {tab_width}: {line:?}");
+            assert_eq!(line.spans[1].style, "line_number");
+            assert!(line.spans[1].grapheme_sources.is_empty(), "{line:?}");
+            let code_span = &line.spans[2];
             assert_eq!(code_span.text, expected, "tab_width {tab_width}: {line:?}");
             assert_eq!(code_span.grapheme_sources.len(), expected.len());
             assert_eq!(
@@ -3395,10 +3398,55 @@ mod tests {
         assert!(texts.iter().any(|t| t == "  – b"), "{texts:?}");
         assert!(texts.iter().any(|t| t == "    · c"), "{texts:?}");
 
+        // Per-depth styles on the glyph segment (indent + glyph +
+        // trailing space), clamped exactly like the glyphs.
+        for (style, prefix) in [
+            ("list_marker_1", "• "),
+            ("list_marker_2", "  – "),
+            ("list_marker_3", "    · "),
+        ] {
+            let spans = spans_with_style(&model, style);
+            assert!(
+                spans.iter().any(|s| s.text == prefix),
+                "{style}: {spans:?} in {model:?}"
+            );
+        }
+
+        // Continuation segments (the wrapped-line indent) carry the
+        // same per-depth style as their glyph segment.
+        for (source, width, style, continuation) in [
+            ("- aaaa bbbb cccc\n", 10, "list_marker_1", "  "),
+            ("- x\n  - aaaa bbbb cccc\n", 12, "list_marker_2", "    "),
+            (
+                "- x\n  - y\n    - aaaa bbbb cccc\n",
+                14,
+                "list_marker_3",
+                "      ",
+            ),
+        ] {
+            let model = lay(source, None, width);
+            let spans = spans_with_style(&model, style);
+            assert!(
+                spans.iter().any(|s| s.text == continuation),
+                "{style} continuation {continuation:?} in {source:?}: {model:?}"
+            );
+        }
+
         let model = lay("3. three\n4. four\n", None, 80);
         let texts: Vec<String> = model.lines.iter().map(|l| l.text()).collect();
         assert!(texts.iter().any(|t| t == "3. three"), "{texts:?}");
         assert!(texts.iter().any(|t| t == "4. four"), "{texts:?}");
+        // Ordered prefixes keep the single `list_marker` style (the
+        // per-depth ladder is for bullets only).
+        let ordered = spans_with_style(&model, "list_marker");
+        assert!(
+            ordered.iter().any(|s| s.text == "3. "),
+            "ordered prefix style: {ordered:?} in {model:?}"
+        );
+        assert!(
+            spans_with_style(&model, "list_marker_1").is_empty(),
+            "ordered must not take a bullet style: {model:?}"
+        );
     }
 
     #[test]
@@ -3428,15 +3476,22 @@ mod tests {
         );
         assert_eq!(body.spans[0].text, "│ ");
         assert_eq!(body.spans[0].style, "code_border");
-        assert_eq!(body.spans[1].text, "fn main() {}");
+        // Per-block 1-based gutter, sourceless, after the bar.
+        assert_eq!(body.spans[1].text, "1 ");
+        assert_eq!(body.spans[1].style, "line_number");
+        assert!(
+            body.spans[1].grapheme_sources.is_empty(),
+            "gutter is sourceless: {body:?}"
+        );
+        assert_eq!(body.spans[2].text, "fn main() {}");
         assert_eq!(
-            body.spans[1].styles,
+            body.spans[2].styles,
             vec!["code_bg".to_owned(), "code".to_owned()]
         );
-        assert_eq!(body.spans[2].style, "code_bg", "padding span: {body:?}");
+        assert_eq!(body.spans[3].style, "code_bg", "padding span: {body:?}");
         let line_end = source.find("fn main").expect("code") + "fn main() {}".len();
         assert!(
-            body.spans[2]
+            body.spans[3]
                 .grapheme_sources
                 .iter()
                 .all(|range| range == SourceRange::point(ByteOffset(line_end))),
@@ -3454,10 +3509,30 @@ mod tests {
             "{bottom:?}"
         );
 
-        // Source-map invariant holds on every card line.
-        for line in &model.lines {
+        // Source-map invariant: on border lines sources == graphemes;
+        // on body lines sources + gutter graphemes == graphemes (the
+        // gutter is sourceless).
+        for (index, line) in model.lines.iter().enumerate() {
             let sources: usize = line.spans.iter().map(|s| s.grapheme_sources.len()).sum();
-            assert_eq!(sources, line.text().graphemes(true).count(), "{line:?}");
+            let graphemes = line.text().graphemes(true).count();
+            if index == 0 || index == model.lines.len() - 1 {
+                assert_eq!(sources, graphemes, "{line:?}");
+            } else {
+                let gutter: usize = line
+                    .spans
+                    .iter()
+                    .filter(|s| s.style == "line_number")
+                    .map(|s| s.text.graphemes(true).count())
+                    .sum();
+                assert!(gutter > 0, "body line carries a gutter: {line:?}");
+                assert_eq!(sources + gutter, graphemes, "{line:?}");
+            }
+        }
+        // Fitting body lines total exactly the card width (padding
+        // recomputed around the gutter).
+        for line in &model.lines[1..3] {
+            let width: usize = line.text().graphemes(true).map(grapheme_width).sum();
+            assert_eq!(width, 40, "{line:?}");
         }
 
         // Indented code renders a card with no language label.
@@ -3473,10 +3548,38 @@ mod tests {
         );
         assert_eq!(model.lines[0].text().graphemes(true).count(), 20);
         assert!(
-            model.lines[1].text().trim_end().starts_with("│ let x = 1;"),
+            model.lines[1]
+                .text()
+                .trim_end()
+                .starts_with("│ 1 let x = 1;"),
             "{:?}",
             model.lines[1]
         );
+
+        // ≥10 body lines: digits = 2, gutters right-align (" 1 " …
+        // "10 "), and fitting lines still total the card width.
+        let source10 = "```\nl1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n```";
+        let model = lay(source10, None, 40);
+        assert_eq!(model.lines.len(), 12, "top + 10 body + bottom: {model:?}");
+        let gutters: Vec<&str> = model.lines[1..11]
+            .iter()
+            .map(|line| {
+                let gutter = &line.spans[1];
+                assert_eq!(gutter.style, "line_number", "{line:?}");
+                assert!(gutter.grapheme_sources.is_empty(), "{line:?}");
+                gutter.text.as_str()
+            })
+            .collect();
+        assert_eq!(
+            gutters,
+            [
+                " 1 ", " 2 ", " 3 ", " 4 ", " 5 ", " 6 ", " 7 ", " 8 ", " 9 ", "10 "
+            ]
+        );
+        for line in &model.lines[1..11] {
+            let width: usize = line.text().graphemes(true).map(grapheme_width).sum();
+            assert_eq!(width, 40, "{line:?}");
+        }
 
         // Below width 8 the card degrades to plain code lines.
         let model = lay("```rust\nlet x = 1;\n```", None, 7);
@@ -3485,6 +3588,11 @@ mod tests {
         let code = spans_with_style(&model, "code");
         assert_eq!(code.len(), 1, "model: {model:?}");
         assert_eq!(code[0].styles, vec!["code".to_owned()]);
+        // The narrow degrade path carries no gutter.
+        assert!(
+            spans_with_style(&model, "line_number").is_empty(),
+            "no gutter below width 8: {model:?}"
+        );
     }
 
     #[test]
@@ -4706,7 +4814,7 @@ mod tests {
             assert!(line.spans[0].grapheme_sources.is_empty(), "{line:?}");
         }
         assert_eq!(model.lines[0].spans[1].style, "quote_bar");
-        assert_eq!(model.lines[2].spans[1].style, "list_marker");
+        assert_eq!(model.lines[2].spans[1].style, "list_marker_1");
     }
 
     #[test]
@@ -4981,7 +5089,7 @@ mod tests {
             spans[0].3.iter().all(|r| r.is_empty()),
             "quote bar sources are points: {spans:?}"
         );
-        assert_eq!(spans[1].1, vec!["list_marker".to_owned()], "{spans:?}");
+        assert_eq!(spans[1].1, vec!["list_marker_1".to_owned()], "{spans:?}");
         assert_eq!(spans[2].0, "a");
         assert_eq!(spans[2].3, byte_ranges(a_at, "a"), "{spans:?}");
     }

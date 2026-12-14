@@ -109,7 +109,14 @@ pub fn draw(frame: &mut Frame, model: &RenderModel, theme: &Theme, params: &Fram
             to_ratatui(theme.style(style_name::EXPLORER_HEADER)),
         ))];
         lines.extend(sidebar_lines(overlay, start, end, theme, selected));
-        frame.render_widget(Paragraph::new(lines), sidebar_area);
+        // Sidebar surface fill (mirrors the overlay `surface`
+        // base in palette.rs): the Paragraph base style is
+        // patched under every span, so empty interior cells get
+        // the `sidebar_bg` fill while spans' own fg/bg win.
+        frame.render_widget(
+            Paragraph::new(lines).style(to_ratatui(theme.style(style_name::SIDEBAR_BG))),
+            sidebar_area,
+        );
     }
 
     let mut ui_lines: Vec<UiLine> = Vec::with_capacity(body_height as usize);
@@ -204,7 +211,11 @@ pub fn draw(frame: &mut Frame, model: &RenderModel, theme: &Theme, params: &Fram
             height: 1,
             ..area
         };
-        let status_style = to_ratatui(theme.style(style_name::STATUS_BAR));
+        // Base style is the `surface` fill (fg = text colour,
+        // bg = sidebar surface) so the whole row is painted;
+        // segments patch their own fg over it and unset bgs
+        // inherit the surface fill.
+        let status_style = to_ratatui(theme.style(style_name::SURFACE));
         // The find bar and the new-file prompt own the status row
         // while open (each overrides the document status text for
         // that frame; the prompt wins if both are somehow set — the
@@ -215,9 +226,12 @@ pub fn draw(frame: &mut Frame, model: &RenderModel, theme: &Theme, params: &Fram
         } else {
             match &overlay.find {
                 Some(find) => {
+                    // Query takes the accent (`empty_key` is
+                    // accent fg, bold, in both built-ins); the
+                    // [n/m] segment stays `text` below.
                     let mut spans = vec![UiSpan::styled(
                         format!("/{}", find.query),
-                        to_ratatui(theme.style(style_name::SEARCH_CURRENT)),
+                        to_ratatui(theme.style(style_name::EMPTY_KEY)),
                     )];
                     if find.match_count > 0 {
                         let position = find
@@ -235,7 +249,22 @@ pub fn draw(frame: &mut Frame, model: &RenderModel, theme: &Theme, params: &Fram
                     }
                     UiLine::from(spans)
                 }
-                None => UiLine::from(params.status.to_owned()),
+                None => match default_status_segments(params.status) {
+                    // Default-format status: styled segments
+                    // concatenating byte-for-byte to the input.
+                    Some(segments) => UiLine::from(
+                        segments
+                            .into_iter()
+                            .map(|(text, name)| {
+                                UiSpan::styled(text.to_owned(), to_ratatui(theme.style(name)))
+                            })
+                            .collect::<Vec<_>>(),
+                    ),
+                    // Anything else (transient messages, errors,
+                    // watcher notices): whole-line single span
+                    // over the surface base, as before.
+                    None => UiLine::from(params.status.to_owned()),
+                },
             }
         };
         frame.render_widget(Paragraph::new(status_line).style(status_style), status_area);
@@ -262,7 +291,7 @@ pub fn draw(frame: &mut Frame, model: &RenderModel, theme: &Theme, params: &Fram
 
 /// Generic one-line fallback when the application supplied no
 /// mode-specific `one_line` (plan §5, Insert-safe chords).
-const EMPTY_STATE_ONE_LINE_FALLBACK: &str = "Tide — Ctrl+N new file · Ctrl+G help · Ctrl+Q quit";
+const EMPTY_STATE_ONE_LINE_FALLBACK: &str = "Tide — Ctrl+N new file · F1 help · Ctrl+C quit";
 
 /// Draws the empty-state landing block centred in `body` (plan
 /// §1.2/§5): title, tagline, blank, the `(key, desc)` hints as an
@@ -353,6 +382,8 @@ fn draw_empty_state(frame: &mut Frame, body: Rect, theme: &Theme, data: &EmptySt
         ]));
     }
     lines.push(UiLine::from(""));
+    // The root footer ("<root> — empty folder") is already the
+    // quiet muted line: `hint_style` is `empty_hint` (muted fg).
     lines.push(centre_line(&data.footer, hint_style));
 
     let block_h = lines.len();
@@ -462,11 +493,121 @@ fn truncate_to_width(text: &str, max_width: usize) -> String {
     out
 }
 
+/// Strict segmentation of the application default status string
+/// (built by `tide-app`'s `default_status` in view.rs):
+/// `"{name}{modified}  Ln {line}, Col {col}  {mode}{plain_hint}{image_hint}{badge_hint}"`
+/// where `name` is the path display or `"[No Name]"`, `modified` is
+/// `" [+]"` or empty, `mode` is `"NORMAL"`/`"INSERT"`, the hints are
+/// `"  [plain: …]"`, `"  [image …]"` and `"  Badges: …"` suffixes.
+///
+/// Returns `(text, style_name)` slices of `status` whose texts
+/// concatenate byte-for-byte to `status` (spacing included in the
+/// segment texts): filename → `status_file`, `" [+]"` →
+/// `status_modified`, `"  Ln .., Col .."` → `status_position`,
+/// mode → `mode_normal`/`mode_insert`, and any hints suffix →
+/// `status_position`.
+///
+/// Strictness is the contract: anything that is not exactly this
+/// shape — transient messages (`"Saved"`), errors, a path that
+/// makes a delimiter occur more than once, non-canonical numbers
+/// (zero / leading zeros), an unknown suffix shape — yields
+/// `None`, and the caller renders the whole line as one span over
+/// the surface base. Slicing uses `.get` at ASCII-delimiter
+/// boundaries only, so no input (empty, huge, unicode) can panic.
+fn default_status_segments(status: &str) -> Option<Vec<(&str, &'static str)>> {
+    // Ambiguity guard: the generated string contains each
+    // delimiter exactly once; more means a user path (or a
+    // transient message) happens to embed the pattern.
+    if status.matches("  Ln ").count() != 1 {
+        return None;
+    }
+    if status.matches("  NORMAL").count() + status.matches("  INSERT").count() != 1 {
+        return None;
+    }
+    let pos_start = status.find("  Ln ")?;
+    let (prefix, rest) = (status.get(..pos_start)?, status.get(pos_start..)?);
+    // `"  Ln {digits}, Col {digits}  {mode}{suffix}"` — every
+    // index below walks ASCII only, so `.get` slices stay on
+    // char boundaries (and simply yield `None` if not).
+    let bytes = rest.as_bytes();
+    let mut i = "  Ln ".len();
+    let ln_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    let line = rest.get(ln_start..i)?;
+    if !valid_status_number(line) {
+        return None;
+    }
+    let after_line = rest.get(i..)?;
+    if !after_line.starts_with(", Col ") {
+        return None;
+    }
+    i += ", Col ".len();
+    let col_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    let col = rest.get(col_start..i)?;
+    if !valid_status_number(col) {
+        return None;
+    }
+    let tail = rest.get(i..)?;
+    let (mode_name, mode_len) = if tail.starts_with("  NORMAL") {
+        (style_name::MODE_NORMAL, "  NORMAL".len())
+    } else if tail.starts_with("  INSERT") {
+        (style_name::MODE_INSERT, "  INSERT".len())
+    } else {
+        return None;
+    };
+    let mode_end = i + mode_len;
+    let (position, mode, suffix) = (
+        rest.get(..i)?,
+        rest.get(i..mode_end)?,
+        rest.get(mode_end..)?,
+    );
+    // Hints suffix, when present, is one of the generated shapes.
+    if !suffix.is_empty() && !suffix.starts_with("  [") && !suffix.starts_with("  Badges:") {
+        return None;
+    }
+    // Filename segment, plus the optional modified marker that
+    // sits immediately before the position delimiter.
+    let (file, modified) = match prefix.strip_suffix(" [+]") {
+        Some(name) => (name, Some(prefix.get(name.len()..)?)),
+        None => (prefix, None),
+    };
+    if file.is_empty() {
+        return None;
+    }
+    let mut segments = vec![(file, style_name::STATUS_FILE)];
+    if let Some(marker) = modified {
+        segments.push((marker, style_name::STATUS_MODIFIED));
+    }
+    segments.push((position, style_name::STATUS_POSITION));
+    segments.push((mode, mode_name));
+    if !suffix.is_empty() {
+        segments.push((suffix, style_name::STATUS_POSITION));
+    }
+    Some(segments)
+}
+
+/// A `Ln`/`Col` number as `default_status` prints it: decimal,
+/// at least 1, no leading zeros. Lexical only (no parse), so an
+/// arbitrarily long digit run cannot overflow or panic.
+fn valid_status_number(digits: &str) -> bool {
+    !digits.is_empty()
+        && digits != "0"
+        && !(digits.len() > 1 && digits.starts_with('0'))
+        && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// The status-row line for the new-file / Save-As prompt: the label,
 /// a space, the query tail that fits, and a `█` block cursor at the
 /// end of the query (the application hides the real terminal cursor
-/// while a modal prompt is open, so the block is drawn as text —
-/// the find bar's row, with its `SEARCH_CURRENT` style).
+/// while a modal prompt is open, so the block is drawn as text).
+/// The label segment stays `text`; the query/entry segment and its
+/// cursor block take the accent (`empty_key`, accent fg in both
+/// built-ins) — the same split as the find bar.
 ///
 /// The query is edited only at its end (append / Backspace), so
 /// when it overflows the row the visible window is its *tail*,
@@ -477,26 +618,28 @@ fn truncate_to_width(text: &str, max_width: usize) -> String {
 /// filling the row, or a 1-cell row) truncate the label instead and
 /// never panic.
 fn newfile_prompt_line(prompt: &NewFilePromptData, width: usize, theme: &Theme) -> UiLine<'static> {
-    let style = to_ratatui(theme.style(style_name::SEARCH_CURRENT));
+    let label_style = to_ratatui(theme.style(style_name::TEXT));
+    let query_style = to_ratatui(theme.style(style_name::EMPTY_KEY));
     if width == 0 {
         return UiLine::from("");
     }
     let label = format!("{} ", prompt.label);
     let label_width = tide_text::display_width(&label);
-    let text = if label_width.saturating_add(1) > width {
+    if label_width.saturating_add(1) > width {
         // No room for even the cursor cell after the label: show as
-        // much label as fits, ending in the cursor block.
+        // much label as fits, ending in the (accent) cursor block.
         let budget = width.saturating_sub(1);
-        format!("{}█", truncate_to_width(&label, budget))
-    } else {
-        let query_budget = width - label_width - 1;
-        format!(
-            "{}{}█",
-            label,
-            truncate_query_tail(&prompt.query, query_budget)
-        )
-    };
-    UiLine::from(UiSpan::styled(text, style))
+        return UiLine::from(vec![
+            UiSpan::styled(truncate_to_width(&label, budget), label_style),
+            UiSpan::styled("█", query_style),
+        ]);
+    }
+    let query_budget = width - label_width - 1;
+    let entry = format!("{}█", truncate_query_tail(&prompt.query, query_budget));
+    UiLine::from(vec![
+        UiSpan::styled(label, label_style),
+        UiSpan::styled(entry, query_style),
+    ])
 }
 
 /// `query` fitted to `max_width` cells from the *end* (see
@@ -971,7 +1114,12 @@ fn sidebar_lines(
     (start..end)
         .filter_map(|i| overlay.sidebar.get(i).map(|row| (i, row)))
         .map(|(i, row)| {
-            let selection = theme.style(style_name::SELECTION);
+            // Mirror palette.rs: the row's own segment style
+            // overlaid with `selection_row` (its fg is the text
+            // colour in both built-ins, so the selected row
+            // keeps segment attributes but takes the text fg
+            // on the selection wash).
+            let selection = theme.style(style_name::SELECTION_ROW);
             let hover = theme.style(style_name::EXPLORER_HOVER);
             let spans: Vec<UiSpan<'static>> = row
                 .segments
@@ -1155,6 +1303,295 @@ mod tests {
     }
 
     #[test]
+    fn default_status_segments_parse_default_format_and_preserve_bytes() {
+        // The exact `tide-app` `default_status` shape (view.rs):
+        // "{name}{modified}  Ln {line}, Col {col}  {mode}{hints}".
+        let cases: Vec<(&str, Vec<(&str, &str)>)> = vec![
+            (
+                "notes.md [+]  Ln 3, Col 7  NORMAL",
+                vec![
+                    ("notes.md", style_name::STATUS_FILE),
+                    (" [+]", style_name::STATUS_MODIFIED),
+                    ("  Ln 3, Col 7", style_name::STATUS_POSITION),
+                    ("  NORMAL", style_name::MODE_NORMAL),
+                ],
+            ),
+            (
+                "[No Name]  Ln 1, Col 1  INSERT",
+                vec![
+                    ("[No Name]", style_name::STATUS_FILE),
+                    ("  Ln 1, Col 1", style_name::STATUS_POSITION),
+                    ("  INSERT", style_name::MODE_INSERT),
+                ],
+            ),
+            (
+                "big.md  Ln 12, Col 345  INSERT  [plain: Markdown exceeds 200000-byte limit]",
+                vec![
+                    ("big.md", style_name::STATUS_FILE),
+                    ("  Ln 12, Col 345", style_name::STATUS_POSITION),
+                    ("  INSERT", style_name::MODE_INSERT),
+                    (
+                        "  [plain: Markdown exceeds 200000-byte limit]",
+                        style_name::STATUS_POSITION,
+                    ),
+                ],
+            ),
+            (
+                "img.png [+]  Ln 1, Col 1  NORMAL  [image preview: p: toggle preview/source — compressed, preview only]  Badges: online (example.com) · b to change",
+                vec![
+                    ("img.png", style_name::STATUS_FILE),
+                    (" [+]", style_name::STATUS_MODIFIED),
+                    ("  Ln 1, Col 1", style_name::STATUS_POSITION),
+                    ("  NORMAL", style_name::MODE_NORMAL),
+                    (
+                        "  [image preview: p: toggle preview/source — compressed, preview only]  Badges: online (example.com) · b to change",
+                        style_name::STATUS_POSITION,
+                    ),
+                ],
+            ),
+            (
+                "café-日本.md  Ln 2, Col 3  NORMAL",
+                vec![
+                    ("café-日本.md", style_name::STATUS_FILE),
+                    ("  Ln 2, Col 3", style_name::STATUS_POSITION),
+                    ("  NORMAL", style_name::MODE_NORMAL),
+                ],
+            ),
+        ];
+        for (input, expected) in cases {
+            let segments = default_status_segments(input).unwrap_or_else(|| panic!("{input:?}"));
+            // Byte preservation: segments concatenate to the input.
+            let joined: String = segments.iter().map(|(text, _)| *text).collect();
+            assert_eq!(joined, input, "segments must reproduce {input:?}");
+            assert_eq!(segments, expected, "segments for {input:?}");
+        }
+    }
+
+    #[test]
+    fn default_status_segments_fallback_on_non_default_shapes() {
+        for input in [
+            "",
+            "Saved",
+            "Badges: online (example.com)",
+            "notes.md  Ln 1, Col 1",
+            "notes.md  Ln 0, Col 1  NORMAL",
+            "notes.md  Ln 01, Col 1  NORMAL",
+            "a  Ln 1, Col 1  Ln 2, Col 2  NORMAL",
+            "weird  NORMAL path.md  Ln 1, Col 1  NORMAL",
+            "notes.md  Ln 1, Col 1  NORMAL trailing junk",
+            " [+]  Ln 1, Col 1  NORMAL",
+        ] {
+            assert_eq!(default_status_segments(input), None, "{input:?}");
+        }
+        // Huge digit runs: lexical check only, never panics.
+        let huge = format!("x.md  Ln {}, Col 1  NORMAL", "9".repeat(500));
+        let segments = default_status_segments(&huge).expect("lexical digits");
+        let joined: String = segments.iter().map(|(text, _)| *text).collect();
+        assert_eq!(joined, huge);
+    }
+
+    #[test]
+    fn status_row_default_format_uses_segment_styles_on_surface() {
+        use ratatui::style::{Color, Modifier};
+        let theme = Theme::dark();
+        let rgb = |token: &str| {
+            let c = theme.style(token).foreground.expect("fg");
+            Color::Rgb(c.0, c.1, c.2)
+        };
+        let surface_bg = {
+            let c = theme.style(style_name::SURFACE).background.expect("bg");
+            Color::Rgb(c.0, c.1, c.2)
+        };
+        let status = "notes.md [+]  Ln 3, Col 7  NORMAL";
+        let model = model_with(vec![Line::new()], 48);
+        let overlay = OverlayData::default();
+        let mut p = params(&overlay);
+        p.status = status;
+        let buffer = draw_with(TestBackend::new(48, 4), &model, &theme, &p);
+        let row = row_text(&buffer, 3, 48);
+        assert!(row.starts_with(status), "{row:?}");
+        let x = |needle: &str| u16::try_from(row.find(needle).expect(needle)).expect("x");
+        assert_eq!(buffer[(x("notes.md"), 3)].fg, rgb(style_name::STATUS_FILE));
+        assert_eq!(
+            buffer[(x("[+]"), 3)].fg,
+            rgb(style_name::STATUS_MODIFIED),
+            "[+] takes the accent modified style"
+        );
+        assert!(
+            buffer[(x("[+]"), 3)].modifier.contains(Modifier::BOLD),
+            "modified marker is bold"
+        );
+        assert_eq!(buffer[(x("Ln 3"), 3)].fg, rgb(style_name::STATUS_POSITION));
+        assert_eq!(buffer[(x("NORMAL"), 3)].fg, rgb(style_name::MODE_NORMAL));
+        assert_eq!(buffer[(x("notes.md"), 3)].bg, surface_bg);
+        // Trailing empty cells carry the surface fill.
+        let trailing = u16::try_from(status.len() + 2).expect("x");
+        assert_eq!(buffer[(trailing, 3)].bg, surface_bg);
+        assert_eq!(buffer[(trailing, 3)].symbol(), " ");
+    }
+
+    #[test]
+    fn status_row_transient_message_is_single_span_on_surface() {
+        let theme = Theme::dark();
+        let surface = theme.style(style_name::SURFACE);
+        let model = model_with(vec![Line::new()], 20);
+        let overlay = OverlayData::default();
+        let mut p = params(&overlay);
+        p.status = "Saved";
+        assert_eq!(default_status_segments(p.status), None);
+        let buffer = draw_with(TestBackend::new(20, 4), &model, &theme, &p);
+        assert!(row_text(&buffer, 3, 20).starts_with("Saved"));
+        let cell = &buffer[(0, 3)];
+        let (fg, bg) = (
+            surface.foreground.expect("fg"),
+            surface.background.expect("bg"),
+        );
+        assert_eq!(cell.fg, ratatui::style::Color::Rgb(fg.0, fg.1, fg.2));
+        assert_eq!(cell.bg, ratatui::style::Color::Rgb(bg.0, bg.1, bg.2));
+    }
+
+    #[test]
+    fn find_query_uses_empty_key_accent_and_count_stays_text() {
+        use ratatui::style::{Color, Modifier};
+        let theme = Theme::dark();
+        let accent = theme.style(style_name::EMPTY_KEY);
+        let (accent_fg, surface_bg) = (
+            accent.foreground.expect("accent fg"),
+            theme
+                .style(style_name::SURFACE)
+                .background
+                .expect("surface bg"),
+        );
+        let model = model_with(vec![Line::new()], 20);
+        let overlay = OverlayData {
+            find: Some(FindBarData {
+                query: "abc".to_owned(),
+                match_count: 5,
+                current: Some(1),
+            }),
+            ..Default::default()
+        };
+        let mut p = params(&overlay);
+        p.status = "saved";
+        let buffer = draw_with(TestBackend::new(20, 4), &model, &theme, &p);
+        let row = row_text(&buffer, 3, 20);
+        assert!(row.contains("/abc  [2/5]"), "{row:?}");
+        assert_eq!(
+            buffer[(1, 3)].fg,
+            Color::Rgb(accent_fg.0, accent_fg.1, accent_fg.2),
+            "find query takes the accent fg"
+        );
+        assert!(
+            buffer[(1, 3)].modifier.contains(Modifier::BOLD),
+            "empty_key query is bold"
+        );
+        assert_eq!(
+            buffer[(1, 3)].bg,
+            Color::Rgb(surface_bg.0, surface_bg.1, surface_bg.2),
+            "query sits on the surface fill"
+        );
+        let count_x = u16::try_from(row.find("[2/5]").expect("[2/5]")).expect("x");
+        let text_fg = theme.style(style_name::TEXT).foreground.expect("text fg");
+        assert_eq!(
+            buffer[(count_x, 3)].fg,
+            Color::Rgb(text_fg.0, text_fg.1, text_fg.2),
+            "[n/m] segment stays text"
+        );
+    }
+
+    #[test]
+    fn newfile_query_uses_empty_key_accent_label_stays_text() {
+        use ratatui::style::Color;
+        let theme = Theme::dark();
+        let fg_of = |token: &str| {
+            let c = theme.style(token).foreground.expect("fg");
+            Color::Rgb(c.0, c.1, c.2)
+        };
+        let model = model_with(vec![Line::new()], 40);
+        let overlay = OverlayData {
+            newfile: Some(NewFilePromptData {
+                label: "New file:".to_owned(),
+                query: "./untitled.md".to_owned(),
+            }),
+            ..Default::default()
+        };
+        let buffer = draw_with(TestBackend::new(40, 4), &model, &theme, &params(&overlay));
+        let row = row_text(&buffer, 3, 40);
+        assert!(row.contains("New file: ./untitled.md█"), "{row:?}");
+        assert_eq!(
+            buffer[(0, 3)].fg,
+            fg_of(style_name::TEXT),
+            "label stays text"
+        );
+        let query_x = u16::try_from(row.find("./untitled").expect("query")).expect("x");
+        assert_eq!(
+            buffer[(query_x, 3)].fg,
+            fg_of(style_name::EMPTY_KEY),
+            "query/entry takes the accent"
+        );
+        let cursor_x = u16::try_from(row.find('█').expect("cursor")).expect("x");
+        assert_eq!(
+            buffer[(cursor_x, 3)].fg,
+            fg_of(style_name::EMPTY_KEY),
+            "cursor block belongs to the entry segment"
+        );
+    }
+
+    #[test]
+    fn sidebar_selected_row_uses_selection_row_and_sidebar_fill() {
+        use ratatui::style::Color;
+        // Distinctive colours per token so a resolution mix-up
+        // (selection vs selection_row vs hover vs sidebar fill)
+        // cannot pass by coincidence — the built-ins share the
+        // selection/selection_row values.
+        let theme = Theme::dark()
+            .with_style(
+                style_name::SELECTION,
+                Style::new(None, Some((1, 1, 1)), Attributes::empty()),
+            )
+            .with_style(
+                style_name::SELECTION_ROW,
+                Style::new(None, Some((7, 8, 9)), Attributes::empty()),
+            )
+            .with_style(
+                style_name::EXPLORER_HOVER,
+                Style::new(None, Some((10, 11, 12)), Attributes::empty()),
+            )
+            .with_style(
+                style_name::SIDEBAR_BG,
+                Style::new(None, Some((4, 5, 6)), Attributes::empty()),
+            );
+        let model = model_with(vec![Line::with_spans(vec![span("BODY", "text")])], 60);
+        let overlay = OverlayData {
+            sidebar: vec![SidebarRow::plain("a.md"), SidebarRow::plain("b.md")],
+            sidebar_selected: 1,
+            sidebar_hovered: Some(0),
+            ..Default::default()
+        };
+        let buffer = draw_with(TestBackend::new(60, 6), &model, &theme, &params(&overlay));
+        assert_eq!(
+            buffer[(0, 2)].bg,
+            Color::Rgb(7, 8, 9),
+            "selected row uses selection_row, not selection"
+        );
+        assert_eq!(
+            buffer[(0, 1)].bg,
+            Color::Rgb(10, 11, 12),
+            "hovered non-selected row uses explorer_hover"
+        );
+        assert_eq!(
+            buffer[(15, 1)].bg,
+            Color::Rgb(4, 5, 6),
+            "empty interior cells take the sidebar_bg fill"
+        );
+        assert_eq!(
+            buffer[(5, 4)].bg,
+            Color::Rgb(4, 5, 6),
+            "rows below the entries take the sidebar_bg fill"
+        );
+    }
+
+    #[test]
     fn find_bar_shows_no_matches_and_zero_position() {
         let model = model_with(vec![Line::new()], 20);
         // No current match (e.g. just cycled past a recompute) with
@@ -1330,10 +1767,10 @@ mod tests {
             hints: vec![
                 ("Type".to_owned(), "Start writing".to_owned()),
                 ("Ctrl+N".to_owned(), "New file".to_owned()),
-                ("Ctrl+G".to_owned(), "Help".to_owned()),
-                ("Ctrl+Q".to_owned(), "Quit".to_owned()),
+                ("F1".to_owned(), "Help".to_owned()),
+                ("Ctrl+C".to_owned(), "Quit".to_owned()),
             ],
-            one_line: "Tide — type to write · Ctrl+N new · Ctrl+G help · Ctrl+Q quit".to_owned(),
+            one_line: "Tide — type to write · Ctrl+N new · F1 help · Ctrl+C quit".to_owned(),
         }
     }
 
@@ -1427,7 +1864,7 @@ mod tests {
             help: Some(HelpData {
                 rows: vec![
                     ("Ctrl+N".to_owned(), "New file".to_owned()),
-                    ("Ctrl+Q".to_owned(), "Quit".to_owned()),
+                    ("Ctrl+C".to_owned(), "Quit".to_owned()),
                 ],
                 selected: 0,
                 scroll_offset: 0,

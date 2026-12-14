@@ -260,7 +260,7 @@ fn fuzz_code_file() {
 // and invariants above are untouched, so the old corpus results are
 // byte-identical. The new runner reuses `app_at`/`Rng`/`ctrl`/`click`
 // helpers but drives a wider alphabet (HTML punctuation, badge/markdown
-// paste snippets, Ctrl+R/Ctrl+E mode toggles) and adds badge/HTML
+// paste snippets, Ctrl+E explorer toggle) and adds badge/HTML
 // invariants on top of the cursor/anchor/view checks.
 //
 // Measured 2026-12-13 (debug, this machine): module total 11.7s
@@ -353,7 +353,8 @@ const HTML_DOC_MIXED_CRLF: &str = "# Title 世界 😀\r\n\r\n\
 
 /// Wider event alphabet for the HTML/badge corpus: the original
 /// alphabet plus HTML/markdown punctuation (`< > & ( ) ! " = ; \`),
-/// HTML/badge paste snippets, and explicit Ctrl+R / Ctrl+E toggles.
+/// HTML/badge paste snippets, and explicit Ctrl+E toggles (plus the
+/// now-unbound Ctrl+R chord, kept as a no-op robustness input).
 /// The original `rand_event` is unchanged (old seeds byte-identical).
 fn rand_event_html(r: &mut Rng) -> TerminalEvent {
     let m = |bits: u8| {

@@ -5,7 +5,7 @@
 //! panic the slicing below (previously `&source[start..end]` would).
 
 use tide_document::{Block, BlockKind};
-use tide_render_model::Line;
+use tide_render_model::{Line, Span};
 use tide_syntax_api::HighlightedSpan;
 use tide_types::{ByteOffset, SourceRange};
 use unicode_segmentation::UnicodeSegmentation;
@@ -220,17 +220,23 @@ fn code_display_width(entries: &[StyledGrapheme], tab_width: usize) -> usize {
 /// `width` cells (the caller degrades widths below 8 to plain
 /// [`code_lines`]): a top border (with an optional `" {lang} "`
 /// `code_lang` label segment), one body line per source line
-/// (`"│ "` `code_border` prefix, code graphemes styled
-/// `["code_bg", syntax_style]`, space padding to the card's inner
-/// width in `"code_bg"` pointing at that source line's end), and a
-/// bottom border. There is deliberately no right-hand bar: it would
-/// force truncation of long code lines, so the card is a left-bar
-/// card and over-wide code simply extends past the border width.
+/// (`"│ "` `code_border` prefix, a per-block 1-based line-number
+/// gutter styled `"line_number"` and sourceless — right-aligned to
+/// the decimal digits of the body line count, plus a trailing
+/// space — code graphemes styled `["code_bg", syntax_style]`,
+/// space padding to the card's inner width in `"code_bg"` pointing
+/// at that source line's end), and a bottom border. There is
+/// deliberately no right-hand bar: it would force truncation of
+/// long code lines, so the card is a left-bar card and over-wide
+/// code simply extends past the border width. Indented blocks
+/// share this path, so they get the same numbering; the revealed
+/// form and the below-8 degrade path carry no gutter.
 ///
 /// Border and prefix graphemes carry zero-length point sources at
 /// the block's start; padding points at its line's end. Code
 /// graphemes keep their exact sources (tabs expand as in
-/// [`code_lines`]).
+/// [`code_lines`]). The gutter adds cells within each body line
+/// but no lines, so card height is unchanged.
 pub(crate) fn code_card_lines(
     block: &Block,
     tab_width: usize,
@@ -342,13 +348,22 @@ pub(crate) fn code_card_lines(
     }
     lines.push(Line::with_spans(top_spans));
 
-    // Body lines: left bar, code, padding to the inner width.
-    for line in body {
-        let mut spans = vec![point_span("│ ", "code_border", block.source.start)];
+    // Body lines: left bar, per-block line-number gutter, code,
+    // padding to the inner width. The gutter is sourceless (empty
+    // `grapheme_sources`), mirroring the plain-text gutter in
+    // `lib.rs`, so hit-testing skips it onto real code graphemes.
+    let digits = body.len().to_string().len().max(1);
+    let gutter_width = digits + 1;
+    for (index, line) in body.into_iter().enumerate() {
+        let number = index + 1;
+        let mut spans = vec![
+            point_span("│ ", "code_border", block.source.start),
+            Span::new(format!("{number:>digits$} "), "line_number", Vec::new()),
+        ];
         if !line.entries.is_empty() {
             spans.extend(spans_from_styled(line.entries, tab_width, fallback));
         }
-        let padding = inner.saturating_sub(line.display_width);
+        let padding = inner.saturating_sub(gutter_width + line.display_width);
         if padding > 0 {
             spans.push(point_span(&" ".repeat(padding), "code_bg", line.end));
         }
