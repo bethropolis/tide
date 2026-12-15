@@ -50,8 +50,8 @@ and merged by the overlay loaders like the other editor keys. `[terminal]` keys
 (`kitty_graphics`, `sixel`, `osc8`, `kitty_keyboard`, each an optional `bool`
 override, `None` = no override) load from `[terminal]` in `load`/`load_str` and are
 written by `render`/`save` only when `Some`. Old files without either key load the
-defaults. There is no terminal overlay layer yet, so the merged-over loaders ignore
-`[terminal]` keys in an overlay document and keep the base terminal value.
+defaults. The merged-over loaders merge `[terminal]` field-wise: a capability set in
+the overlay document replaces the base's override, an absent one keeps the base's.
 
 Errors are one taxonomy, `ConfigTomlError`: `Io { path, source }`,
 `Parse { path: Option<PathBuf>, source }` (`None` for in-memory strings),

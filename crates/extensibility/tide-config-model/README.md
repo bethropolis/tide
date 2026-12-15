@@ -56,5 +56,6 @@ Layered merging uses the partial overlays `ConfigOverlay` / `EditorConfigOverlay
 overlay's set fields and the merged result (an invalid base with an empty overlay
 also errors), instead of silently manufacturing an invalid config. `validate()`/`problems()`
 on an overlay check only the fields that are set; `is_empty()` reports a no-op overlay.
-There is no terminal overlay layer yet: `ConfigOverlay::apply_to` preserves the base
-`terminal` value unchanged.
+`ConfigOverlay::apply_to` merges `[terminal]` overrides field-wise
+(`TerminalConfig::merged_over`): a capability set in the overlay replaces the base's
+value, an unset one keeps it.

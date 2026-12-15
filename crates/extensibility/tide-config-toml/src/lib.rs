@@ -28,10 +28,10 @@
 //!   anything else is a validation error. `[terminal]` keys (`kitty_graphics`, `sixel`,
 //!   `osc8`, `kitty_keyboard`) are optional `bool` overrides: absent
 //!   (the default) means no override/auto-detect. Old documents without
-//!   either key still load with these defaults. Note the merged-over
-//!   loaders go through `ConfigOverlay`, which has no terminal layer
-//!   yet, so `[terminal]` keys in an overlay document are ignored and
-//!   the base terminal value is kept (see `load_merged_over`).
+//!   either key still load with these defaults. The merged-over loaders
+//!   go through `ConfigOverlay`, which merges `[terminal]` keys
+//!   field-wise: a key set in the overlay document replaces the base's
+//!   value, an absent key keeps it (see `load_merged_over`).
 //! - [`save`] / [`render`] preserve unknown keys and comments already in
 //!   the file by editing the document in place with `toml_edit`, updating
 //!   only the known keys. An existing file that does not parse is an error
@@ -203,10 +203,10 @@ pub fn load_str(text: &str) -> Result<Config, ConfigTomlError> {
 
 /// Loads configuration from `path` merged over `base` (rather than over
 /// [`Config::default`]): keys present in the file replace the base's;
-/// absent keys keep the base's values. A missing file yields `base`
-/// unchanged. Unknown keys are ignored, as in [`load`] — this includes
-/// `[terminal]` keys, for which there is no overlay layer yet: the
-/// base's terminal overrides are always kept by this loader.
+/// absent keys keep the base's values. `[terminal]` keys merge
+/// field-wise: a capability set in the file replaces the base's
+/// override for it, an absent one keeps the base's. A missing file
+/// yields `base` unchanged. Unknown keys are ignored, as in [`load`].
 ///
 /// # Errors
 ///
@@ -1225,6 +1225,35 @@ mod tests {
             load_str_merged_over("[editor]\ntab_width = 2\n", &base).expect("merged parses");
         assert_eq!(merged.editor.image_mode, "halfblock");
         assert_eq!(merged.terminal, base.terminal);
+    }
+
+    #[test]
+    fn load_merged_over_terminal_section_merges_field_wise() {
+        // REVIEW #2: `[terminal]` in a `--config` overlay used to be
+        // silently dropped (no overlay layer); it must merge like
+        // every other section, field by field.
+        let base = Config {
+            terminal: TerminalConfig {
+                kitty_graphics: Some(true),
+                osc8: Some(false),
+                ..TerminalConfig::default()
+            },
+            ..Config::default()
+        };
+        let merged = load_str_merged_over("[terminal]\nosc8 = true\nsixel = true\n", &base)
+            .expect("merged parses");
+        assert_eq!(
+            merged.terminal,
+            TerminalConfig {
+                kitty_graphics: Some(true), // base kept
+                sixel: Some(true),          // overlay added
+                osc8: Some(true),           // overlay replaced
+                kitty_keyboard: None,
+            }
+        );
+        // A malformed terminal value is a parse error through the
+        // merged loader too (not silently swallowed).
+        assert!(load_str_merged_over("[terminal]\nosc8 = \"yes\"\n", &base).is_err());
     }
 
     #[test]

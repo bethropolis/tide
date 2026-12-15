@@ -174,8 +174,8 @@ What the running app actually consumes today:
   image protocols are not emitted yet and fall back to half-blocks.
 - Overlay/merge (`ConfigOverlay::apply_to`, `load_merged_over`) backs
   the CLI's layered startup (per-user config under a `--config`
-  overlay). `[terminal]` keys are read from the base layer only; the
-  overlay merger does not carry them yet.
+  overlay). `[terminal]` keys merge field-wise: a capability set in the
+  overlay replaces the base's override, an absent one keeps the base's.
 
 ## Session and workspace files
 

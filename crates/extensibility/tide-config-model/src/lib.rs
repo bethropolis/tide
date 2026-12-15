@@ -581,6 +581,31 @@ pub struct TerminalConfig {
     pub kitty_keyboard: Option<bool>,
 }
 
+impl TerminalConfig {
+    /// Whether no capability override is set (merging it is a no-op).
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.kitty_graphics.is_none()
+            && self.sixel.is_none()
+            && self.osc8.is_none()
+            && self.kitty_keyboard.is_none()
+    }
+
+    /// Returns `base` with every override set here replaced.
+    ///
+    /// Field-wise, matching configuration layering: a key set in this
+    /// layer wins, an unset (`None`) key keeps the base's value.
+    #[must_use]
+    pub fn merged_over(self, base: Self) -> Self {
+        Self {
+            kitty_graphics: self.kitty_graphics.or(base.kitty_graphics),
+            sixel: self.sixel.or(base.sixel),
+            osc8: self.osc8.or(base.osc8),
+            kitty_keyboard: self.kitty_keyboard.or(base.kitty_keyboard),
+        }
+    }
+}
+
 /// Top-level Tide configuration.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Config {
@@ -729,6 +754,10 @@ impl EditorConfigOverlay {
 
 /// Partial top-level configuration: a layer merged over a base [`Config`]
 /// (typically defaults, or an earlier layer). See [`EditorConfigOverlay`].
+///
+/// Terminal overrides merge field-wise: a `[terminal]` key set in the
+/// layer replaces the base's value for that capability, while unset keys
+/// keep the base's overrides (see [`TerminalConfig::merged_over`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ConfigOverlay {
     /// Editor layer, if any editor key is set.
@@ -743,6 +772,9 @@ pub struct ConfigOverlay {
     /// Replacement log level, if set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_level: Option<String>,
+    /// Terminal capability overrides, merged field-wise over the base.
+    #[serde(default, skip_serializing_if = "TerminalConfig::is_empty")]
+    pub terminal: TerminalConfig,
 }
 
 impl ConfigOverlay {
@@ -758,6 +790,7 @@ impl ConfigOverlay {
                 .is_none_or(BadgesConfigOverlay::is_empty)
             && self.theme.is_none()
             && self.log_level.is_none()
+            && self.terminal.is_empty()
     }
 
     /// Validates only the fields that are set.
@@ -816,8 +849,7 @@ impl ConfigOverlay {
                 .log_level
                 .clone()
                 .unwrap_or_else(|| base.log_level.clone()),
-            // No terminal overlay layer: the base value is preserved.
-            terminal: base.terminal,
+            terminal: self.terminal.merged_over(base.terminal),
         };
         merged.validate()?;
         Ok(merged)
@@ -1007,6 +1039,7 @@ mod tests {
             }),
             theme: Some("over".to_owned()),
             log_level: None,
+            terminal: TerminalConfig::default(),
         };
         let merged = overlay.apply_to(&base).expect("valid overlay");
         assert_eq!(merged.editor.tab_width, 2);
@@ -1022,6 +1055,45 @@ mod tests {
     }
 
     #[test]
+    fn terminal_overlay_merges_field_wise_over_base() {
+        let base = Config {
+            terminal: TerminalConfig {
+                kitty_graphics: Some(true),
+                osc8: Some(false),
+                ..TerminalConfig::default()
+            },
+            ..Config::default()
+        };
+        let overlay = ConfigOverlay {
+            terminal: TerminalConfig {
+                sixel: Some(true),
+                osc8: Some(true),
+                ..TerminalConfig::default()
+            },
+            ..ConfigOverlay::default()
+        };
+        assert!(!overlay.is_empty());
+        let merged = overlay.apply_to(&base).expect("valid overlay");
+        assert_eq!(
+            merged.terminal,
+            TerminalConfig {
+                kitty_graphics: Some(true), // kept from base
+                sixel: Some(true),          // added by overlay
+                osc8: Some(true),           // replaced by overlay
+                kitty_keyboard: None,       // unset in both
+            }
+        );
+        // An empty terminal layer leaves the base's overrides untouched.
+        assert_eq!(
+            ConfigOverlay::default()
+                .apply_to(&base)
+                .expect("empty overlay")
+                .terminal,
+            base.terminal
+        );
+    }
+
+    #[test]
     fn overlay_validation_checks_only_set_fields() {
         let bad = ConfigOverlay {
             badges: None,
@@ -1031,6 +1103,7 @@ mod tests {
             }),
             theme: Some(" ".to_owned()),
             log_level: None,
+            terminal: TerminalConfig::default(),
         };
         assert_eq!(
             bad.validate(),
