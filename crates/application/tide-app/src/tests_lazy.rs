@@ -545,3 +545,123 @@ fn with_explorer_clears_outbox_and_pending_reveal() {
     assert_eq!(app.pending_reveal, None);
     assert!(app.drain_dir_listing_requests().is_empty());
 }
+
+#[test]
+fn relist_sweep_relists_expanded_descendants_stranded_by_parent_splice() {
+    // REVIEW #1: a parent re-list recreates expanded child dirs as
+    // fresh `Unloaded` nodes. The accepted listing must sweep new
+    // requests for them (cascading level by level) instead of
+    // leaving synthetic `Loading…` rows stranded forever.
+    let (root, mut app) = lazy_app();
+    let src = root.join("src");
+    let sub = src.join("sub");
+    app.focus_explorer();
+    app.handle_event(key(KC::Right)).expect("expand src");
+    let [src_req] = app.drain_dir_listing_requests().try_into().unwrap();
+    assert!(app.apply_dir_listing(
+        &src,
+        Ok(listing(
+            &src,
+            &[("sub", true), ("a.txt", false)],
+            DirTruncation::Complete
+        )),
+        src_req.request_id,
+    ));
+    app.set_explorer_dir_expanded(&sub, true);
+    let [sub_req] = app.drain_dir_listing_requests().try_into().unwrap();
+    assert!(app.apply_dir_listing(
+        &sub,
+        Ok(listing(
+            &sub,
+            &[("deep.txt", false)],
+            DirTruncation::Complete
+        )),
+        sub_req.request_id,
+    ));
+    assert!(sidebar_texts(&app).iter().any(|t| t.contains("deep.txt")));
+
+    // Single-dir trigger: `src` is re-listed and `sub` is recreated
+    // `Unloaded` while still expanded. The landing must queue a
+    // fresh listing for `sub`.
+    assert!(app.invalidate_dir(&src));
+    let [relist] = app.drain_dir_listing_requests().try_into().unwrap();
+    assert!(app.apply_dir_listing(
+        &src,
+        Ok(listing(
+            &src,
+            &[("sub", true), ("a.txt", false), ("new.txt", false)],
+            DirTruncation::Complete
+        )),
+        relist.request_id,
+    ));
+    let swept: Vec<DirListingRequest> = app.drain_dir_listing_requests();
+    assert_eq!(swept.len(), 1, "sweep re-requests stranded sub: {swept:?}");
+    assert_eq!(swept[0].path, sub);
+    assert!(app.apply_dir_listing(
+        &sub,
+        Ok(listing(
+            &sub,
+            &[("deep.txt", false)],
+            DirTruncation::Complete
+        )),
+        swept[0].request_id,
+    ));
+    assert!(sidebar_texts(&app).iter().any(|t| t.contains("deep.txt")));
+
+    // Rescan trigger: root is re-listed first (FIFO), splicing over
+    // the descendant nodes the queued src/sub results were for, so
+    // those results go stale. The sweep must re-request level by
+    // level until the expanded subtree is loaded again.
+    assert_eq!(app.invalidate_loaded_dirs(), 3, "root + src + sub");
+    let queued: Vec<DirListingRequest> = app.drain_dir_listing_requests();
+    assert_eq!(queued.len(), 3);
+    let (root_req, stale_src_req, _stale_sub_req) =
+        (queued[0].clone(), queued[1].clone(), queued[2].clone());
+    assert_eq!(root_req.path, root);
+    assert!(app.apply_dir_listing(
+        &root,
+        Ok(listing(
+            &root,
+            &[("src", true), ("README.md", false)],
+            DirTruncation::Complete
+        )),
+        root_req.request_id,
+    ));
+    // The pre-splice src result is stale-dropped by id…
+    assert!(!app.apply_dir_listing(
+        &src,
+        Ok(listing(&src, &[("sub", true)], DirTruncation::Complete)),
+        stale_src_req.request_id,
+    ));
+    // …and the sweep queued a fresh src request instead.
+    let swept: Vec<DirListingRequest> = app.drain_dir_listing_requests();
+    assert_eq!(swept.len(), 1, "root landing sweeps src: {swept:?}");
+    assert_eq!(swept[0].path, src);
+    assert!(app.apply_dir_listing(
+        &src,
+        Ok(listing(
+            &src,
+            &[("sub", true), ("a.txt", false)],
+            DirTruncation::Complete
+        )),
+        swept[0].request_id,
+    ));
+    let swept: Vec<DirListingRequest> = app.drain_dir_listing_requests();
+    assert_eq!(swept.len(), 1, "src landing sweeps sub: {swept:?}");
+    assert_eq!(swept[0].path, sub);
+    assert!(app.apply_dir_listing(
+        &sub,
+        Ok(listing(
+            &sub,
+            &[("deep.txt", false)],
+            DirTruncation::Complete
+        )),
+        swept[0].request_id,
+    ));
+    assert!(app.drain_dir_listing_requests().is_empty());
+    assert!(
+        sidebar_texts(&app).iter().any(|t| t.contains("deep.txt")),
+        "expanded subtree fully restored: {:?}",
+        sidebar_texts(&app)
+    );
+}

@@ -836,6 +836,42 @@ impl ExplorerTree {
         out
     }
 
+    /// Directory paths that are expanded in `expansion` but whose
+    /// listing is `Unloaded` — stranded expanded subtrees.
+    ///
+    /// A parent re-list recreates its directory children as fresh
+    /// `Unloaded` nodes, so a descendant that was expanded (and
+    /// possibly loaded) before the splice loses its children while
+    /// remaining in the expansion set; without a new request it
+    /// would render as a synthetic `Loading…` row forever. Callers
+    /// (the app layer) sweep these paths back through their listing
+    /// request path after every accepted listing: requesting the
+    /// topmost stranded directory loads it, and the landing of that
+    /// listing strands (at most) the next level down, which the next
+    /// sweep then requests — the cascade terminates at the leaves.
+    ///
+    /// The whole tree is walked regardless of ancestor expansion: a
+    /// stranded dir under a collapsed ancestor is re-listed so it is
+    /// ready if the ancestor is re-expanded. Order is pre-order.
+    #[must_use]
+    pub fn expanded_unloaded_dirs(&self, expansion: &ExpansionState) -> Vec<PathBuf> {
+        fn walk(nodes: &[ExplorerNode], expansion: &ExpansionState, out: &mut Vec<PathBuf>) {
+            for node in nodes {
+                if node.is_dir {
+                    if expansion.is_expanded(&node.path)
+                        && matches!(node.load_state, NodeLoadState::Unloaded)
+                    {
+                        out.push(node.path.clone());
+                    }
+                    walk(&node.children, expansion, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.roots, expansion, &mut out);
+        out
+    }
+
     /// Returns a tree containing only nodes for which `keep` returns
     /// `true`, plus the ancestors of retained nodes (so a retained
     /// node's path from the root stays intact). A matching directory

@@ -389,6 +389,12 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         if new_index != previous_index || (len > 0 && (new_index < start || new_index >= end)) {
             self.ensure_explorer_visible();
         }
+        // The splice above may have stranded expanded descendants as
+        // fresh `Unloaded` nodes (and stale-dropped any results
+        // already queued for them): re-request them now so expanded
+        // subtrees cascade back to `Loaded` instead of sitting on a
+        // synthetic `Loading…` row forever (REVIEW #1).
+        self.queue_stranded_expanded_listings();
         self.step_reveal();
         true
     }
@@ -441,8 +447,29 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         if expanded {
             self.explorer_expansion.expand(path.to_path_buf());
             self.ensure_dir_listing(path);
+            // A loaded dir being expanded may sit above descendants
+            // stranded by an earlier parent re-list splice (expanded
+            // but `Unloaded`): re-request those too, not just `path`.
+            self.queue_stranded_expanded_listings();
         } else {
             self.explorer_expansion.collapse(path);
+        }
+    }
+
+    /// Re-requests listings for every expanded directory left
+    /// `Unloaded` by a parent re-list splice (see
+    /// [`ExplorerTree::expanded_unloaded_dirs`]). Called after every
+    /// accepted listing so the cascade re-listing expanded subtrees
+    /// terminates level by level instead of stranding `Loading…`
+    /// rows forever; already-`Loading` dirs are deduplicated by
+    /// `ensure_dir_listing`.
+    pub(crate) fn queue_stranded_expanded_listings(&mut self) {
+        let stranded = match &self.explorer {
+            Some(tree) => tree.expanded_unloaded_dirs(&self.explorer_expansion),
+            None => return,
+        };
+        for path in stranded {
+            self.ensure_dir_listing(&path);
         }
     }
 
