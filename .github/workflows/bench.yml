@@ -30,15 +30,18 @@ permissions:
 
 env:
   TERM: xterm-256color
-  # Fresh per-runner directory: no-arg launches restore the last
-  # session, so bench runs must never inherit a real config dir.
-  XDG_CONFIG_HOME: ${{ runner.temp }}/tide-bench-config
 
 jobs:
   bench:
     name: Perf bench (non-gating)
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    # Job-level (not workflow-level) because the `runner` context is
+    # unavailable in workflow-level `env:`. Fresh per-runner
+    # directory: no-arg launches restore the last session, so bench
+    # runs must never inherit a real config dir.
+    env:
+      XDG_CONFIG_HOME: ${{ runner.temp }}/tide-bench-config
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.100.0
