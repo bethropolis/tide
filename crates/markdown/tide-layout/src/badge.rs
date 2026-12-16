@@ -48,6 +48,23 @@ pub trait BadgeResolver: std::fmt::Debug + Send + Sync {
     fn file_icons(&self) -> bool {
         false
     }
+
+    /// Badge endpoint host (from `[badges] endpoint`) that badge
+    /// URLs are recognised against — `<picture>` resolution uses
+    /// the configured endpoint, not just the default. Defaults to
+    /// the shields.io endpoint.
+    fn endpoint_host(&self) -> &str {
+        tide_badge::DEFAULT_ENDPOINT_HOST
+    }
+}
+
+/// The endpoint host a resolver is configured with, or the default
+/// when no resolver is wired.
+pub(crate) fn endpoint_host(resolver: Option<&dyn BadgeResolver>) -> &str {
+    match resolver {
+        Some(resolver) => resolver.endpoint_host(),
+        None => tide_badge::DEFAULT_ENDPOINT_HOST,
+    }
 }
 
 /// Whether `opts` carries a badge resolver with file icons enabled.
@@ -133,7 +150,11 @@ pub(crate) fn picture_destination(span: &InlineSpan, scheme: ColorScheme) -> Opt
 /// other URLs become images). Blocks without pictures are borrowed
 /// unchanged. Shared by the materializer, the image-slot detector
 /// and the height estimator so all three agree on the choice.
-pub(crate) fn resolve_pictures(block: &Block, scheme: ColorScheme) -> std::borrow::Cow<'_, Block> {
+pub(crate) fn resolve_pictures<'a>(
+    block: &'a Block,
+    scheme: ColorScheme,
+    endpoint_host: &str,
+) -> std::borrow::Cow<'a, Block> {
     if !block
         .inlines
         .iter()
@@ -149,7 +170,7 @@ pub(crate) fn resolve_pictures(block: &Block, scheme: ColorScheme) -> std::borro
         let (_, _, _, link) = picture_candidates(span);
         let chosen = picture_destination(span, scheme);
         let is_badge = chosen.as_deref().is_some_and(|url| {
-            tide_badge::parse_badge_url(url, tide_badge::DEFAULT_ENDPOINT_HOST).is_some()
+            tide_badge::parse_badge_url(url, endpoint_host).is_some()
         });
         if is_badge {
             span.kind = InlineKind::Badge;

@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -687,18 +687,32 @@ fn pump_render_requests(
 /// their keys stay in-flight in the app until a result applies.
 fn forward_badge_requests(
     app: &mut tide_bootstrap::EditorApp,
-    request_tx: &mut Option<Sender<tide_bootstrap::BadgeRequest>>,
+    request_tx: &mut Option<SyncSender<tide_bootstrap::BadgeRequest>>,
     result_rx: &mut Option<Receiver<tide_bootstrap::BadgeResult>>,
     pending: &mut VecDeque<tide_bootstrap::BadgeRequest>,
+    sent: &mut VecDeque<tide_bootstrap::BadgeRequest>,
     config: &tide_config_toml::BadgesConfig,
 ) {
+    // Toggling badges off retracts unsent work everywhere: drop
+    // anything queued locally (the app already cleared its outbox
+    // and in-flight ids, so late results stale-drop). Requests
+    // already inside the worker channel cannot be recalled, but
+    // the app drops their results without caching.
+    if app.badges_mode() == tide_bootstrap::BadgesMode::Off {
+        pending.clear();
+        let _ = app.drain_badge_requests();
+        return;
+    }
     pending.extend(app.drain_badge_requests());
     if pending.is_empty() {
         return;
     }
     if request_tx.is_none() {
-        let (new_request_tx, request_rx) = std::sync::mpsc::channel();
-        let (result_tx, new_result_rx) = std::sync::mpsc::channel();
+        // Bounded channels: the worker processes sequentially, so a
+        // bounded request channel plus `try_send` below keeps the
+        // pump from ever blocking or queueing unboundedly.
+        let (new_request_tx, request_rx) = std::sync::mpsc::sync_channel(64);
+        let (result_tx, new_result_rx) = std::sync::mpsc::sync_channel(64);
         let service = tide_bootstrap::badge_service(config);
         std::thread::spawn(move || {
             tide_bootstrap::badge_worker_loop(request_rx, result_tx, service);
@@ -711,10 +725,14 @@ fn forward_badge_requests(
     };
     let mut send_failed = false;
     while let Some(request) = pending.pop_front() {
-        match sender.send(request) {
-            Ok(()) => {}
-            Err(error) => {
-                pending.push_front(error.0);
+        match sender.try_send(request.clone()) {
+            Ok(()) => sent.push_back(request),
+            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                pending.push_front(request);
+                break;
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                pending.push_front(request);
                 send_failed = true;
                 break;
             }
@@ -723,6 +741,14 @@ fn forward_badge_requests(
     if send_failed {
         *request_tx = None;
         *result_rx = None;
+        // Requests sent to the dead worker are lost unless requeued:
+        // put them back ahead of the unsent queue (order preserved)
+        // so the respawned worker resends them.
+        if !sent.is_empty() {
+            let mut resumed: VecDeque<tide_bootstrap::BadgeRequest> = std::mem::take(sent);
+            resumed.append(pending);
+            *pending = resumed;
+        }
     }
 }
 
@@ -733,18 +759,27 @@ fn forward_badge_requests(
 /// The first forward lazily spawns the single worker thread.
 fn pump_badge_requests(
     app: &mut tide_bootstrap::EditorApp,
-    request_tx: &mut Option<Sender<tide_bootstrap::BadgeRequest>>,
+    request_tx: &mut Option<SyncSender<tide_bootstrap::BadgeRequest>>,
     result_rx: &mut Option<Receiver<tide_bootstrap::BadgeResult>>,
     pending: &mut VecDeque<tide_bootstrap::BadgeRequest>,
+    sent: &mut VecDeque<tide_bootstrap::BadgeRequest>,
     config: &tide_config_toml::BadgesConfig,
 ) -> bool {
-    forward_badge_requests(app, request_tx, result_rx, pending, config);
+    forward_badge_requests(app, request_tx, result_rx, pending, sent, config);
     let mut applied = false;
     let mut disconnected = false;
     if let Some(receiver) = result_rx.as_ref() {
         loop {
             match receiver.try_recv() {
                 Ok(result) => {
+                    // Answered: no longer the pump's responsibility
+                    // if the worker dies later in this batch.
+                    if let Some(at) = sent
+                        .iter()
+                        .position(|r| r.request_id == result.request_id && r.key == result.key)
+                    {
+                        sent.remove(at);
+                    }
                     if app.apply_badge_result(result) {
                         applied = true;
                     }
@@ -760,8 +795,17 @@ fn pump_badge_requests(
     if disconnected {
         *request_tx = None;
         *result_rx = None;
+        // The worker died: requests sent but never answered would
+        // wedge their app in-flight keys forever. Hand them back
+        // to the app outbox (it requeues only still-in-flight ids)
+        // and clear the pump's sent ledger.
+        if !sent.is_empty() {
+            let lost: Vec<tide_bootstrap::BadgeRequest> = sent.iter().cloned().collect();
+            sent.clear();
+            app.requeue_badge_requests(&lost);
+        }
     }
-    forward_badge_requests(app, request_tx, result_rx, pending, config);
+    forward_badge_requests(app, request_tx, result_rx, pending, sent, config);
     applied
 }
 
@@ -1048,9 +1092,12 @@ fn run(
     // the first request is forwarded (lazy spawn); unsent requests
     // wait in `badge_pending` for a respawn. The pump runs at both
     // pump points alongside the render pump.
-    let mut badge_request_tx: Option<Sender<tide_bootstrap::BadgeRequest>> = None;
+    let mut badge_request_tx: Option<SyncSender<tide_bootstrap::BadgeRequest>> = None;
     let mut badge_result_rx: Option<Receiver<tide_bootstrap::BadgeResult>> = None;
     let mut badge_pending: VecDeque<tide_bootstrap::BadgeRequest> = VecDeque::new();
+    // Requests handed to the badge worker but not yet answered, so
+    // a worker death can requeue them instead of wedging their keys.
+    let mut badge_sent: VecDeque<tide_bootstrap::BadgeRequest> = VecDeque::new();
     // First-seen time of the pending (debounced) watcher batch.
     let mut watcher_pending_since: Option<Instant> = None;
 
@@ -1088,6 +1135,7 @@ fn run(
             &mut badge_request_tx,
             &mut badge_result_rx,
             &mut badge_pending,
+            &mut badge_sent,
             &badge_config,
         ) {
             redraw_gate.note_action(Action::Redraw);
@@ -1318,6 +1366,7 @@ fn run(
             &mut badge_request_tx,
             &mut badge_result_rx,
             &mut badge_pending,
+            &mut badge_sent,
             &badge_config,
         ) {
             redraw_gate.note_action(Action::Redraw);

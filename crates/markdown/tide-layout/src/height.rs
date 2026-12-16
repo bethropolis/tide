@@ -795,7 +795,7 @@ fn estimate_unit_height(
         }
         UnitKind::Block => {
             let block = &document.blocks[start];
-            match sole_image_height(block, width, image_mode, dims_of, color_scheme) {
+            match sole_image_height(block, width, image_mode, dims_of, color_scheme, crate::badge::endpoint_host(badge_resolver)) {
                 Some((height, exact)) => (height, exact),
                 None => (
                     estimate_block_height(
@@ -1010,6 +1010,7 @@ fn sole_image_height(
     image_mode: LayoutImageMode,
     dims_of: &dyn Fn(&str) -> Option<(u32, u32)>,
     color_scheme: crate::ColorScheme,
+    endpoint_host: &str,
 ) -> Option<(usize, bool)> {
     if !matches!(
         block.kind,
@@ -1019,7 +1020,7 @@ fn sole_image_height(
     }
     // Mirror `pending_image_slot`: a sole `<picture>` resolves by
     // scheme before the sole-image predicate applies.
-    let resolved = crate::badge::resolve_pictures(block, color_scheme);
+    let resolved = crate::badge::resolve_pictures(block, color_scheme, endpoint_host);
     let block = resolved.as_ref();
     let span = block.inlines.first()?;
     if block.inlines.len() != 1 || span.kind != InlineKind::Image || block.text != span.text {
@@ -1230,7 +1231,7 @@ pub(crate) fn estimate_rendered_height(
     color_scheme: crate::ColorScheme,
 ) -> usize {
     let _ = table_column_width;
-    let resolved = crate::badge::resolve_pictures(block, color_scheme);
+    let resolved = crate::badge::resolve_pictures(block, color_scheme, crate::badge::endpoint_host(badge_resolver));
     let block = resolved.as_ref();
     let width = width.max(1);
     let (prefix_width, continuation_width) = prefix_widths(block, suppress_quote_prefix);

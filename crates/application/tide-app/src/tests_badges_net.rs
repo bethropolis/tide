@@ -426,3 +426,43 @@ fn workspace_override_wins_over_config_mode() {
     nudge(&mut app);
     assert_eq!(app.drain_badge_requests().len(), 1);
 }
+
+#[test]
+fn toggle_off_retracts_forwarded_result() {
+    let source = format!("![a]({DYNAMIC})\n");
+    let (mut app, _path) = bound_app(&source);
+    nudge(&mut app);
+    let reqs = app.drain_badge_requests();
+    assert_eq!(reqs.len(), 1);
+    // Toggle off via help: forwarded result must now stale-drop
+    // (in-flight cleared), storing no spec.
+    let f1 = TerminalEvent::Key(KE::press(KC::F(1), Modifiers::from_bits(0)));
+    app.handle_event(f1).expect("open help");
+    app.handle_event(key(KC::Char('b'))).expect("b in help");
+    assert_eq!(app.badges_mode(), BadgesMode::Off);
+    assert!(!app.apply_badge_result(ok_result(&reqs[0], "tag", "v9")), "forwarded result dropped");
+    // Toggling back on re-enqueues on the next refresh.
+    app.handle_event(key(KC::Char('b'))).expect("b back on");
+    assert_eq!(app.badges_mode(), BadgesMode::Strict);
+    app.handle_event(key(KC::Esc)).expect("close help");
+    nudge(&mut app);
+    let reqs2 = app.drain_badge_requests();
+    assert_eq!(reqs2.len(), 1, "re-enqueued after toggle back on: {reqs2:?}");
+}
+
+#[test]
+fn per_refresh_enqueue_cap_bounds_backlog() {
+    let mut source = String::new();
+    for i in 0..100 {
+        source.push_str(&format!("![a{i}](https://img.shields.io/npm/v/pkg{i})\n\n"));
+    }
+    let (mut app, _path) = bound_app(&source);
+    nudge(&mut app);
+    let reqs = app.drain_badge_requests();
+    assert!(
+        reqs.len() <= crate::badges::MAX_BADGE_REQUESTS_PER_REFRESH,
+        "one refresh enqueued {} > cap",
+        reqs.len()
+    );
+    assert!(!reqs.is_empty());
+}

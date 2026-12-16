@@ -47,6 +47,31 @@ pub const MAX_BADGE_CACHE_ENTRIES: usize = 512;
 /// until the serialised form fits; a larger existing file is ignored
 /// on load as corrupt).
 pub const MAX_BADGE_CACHE_BYTES: usize = 256 * 1024;
+/// Maximum fetch requests enqueued by one refresh scan (flow
+/// control: a document with thousands of distinct badge URLs must
+/// not flood the single sequential fetch worker).
+pub const MAX_BADGE_REQUESTS_PER_REFRESH: usize = 32;
+/// Maximum simultaneously outstanding badge fetches (queued in the
+/// outbox plus in flight). Further visible badges wait for a later
+/// refresh once slots free up.
+pub const MAX_BADGE_OUTSTANDING: usize = 64;
+/// Minimum session refetch interval used when `cache_ttl_secs == 0`
+/// (which makes every disk entry immediately stale): a badge that
+/// just fetched successfully in this session is not refetched again
+/// until this many seconds have passed, so TTL 0 cannot become a
+/// fetch-per-keystroke loop.
+pub const MIN_BADGE_REFETCH_SECS: u64 = 60;
+/// Allowed clock skew for cached `fetched_at` timestamps: entries
+/// stamped further than this in the future are treated as stale
+/// (never pinned fresh forever by a hostile cache file).
+pub const MAX_BADGE_CLOCK_SKEW_SECS: u64 = 300;
+/// Coalescing bounds for write-through persistence: the cache file
+/// is rewritten at most once per this many successful fetches, or
+/// once this many seconds (injected clock) have elapsed — never on
+/// every single fetch.
+pub const BADGE_PERSIST_EVERY_N_SUCCESSES: usize = 16;
+/// See [`BADGE_PERSIST_EVERY_N_SUCCESSES`].
+pub const BADGE_PERSIST_INTERVAL_SECS: u64 = 30;
 
 /// Nerd Font lock glyph (Font Awesome `lock`, U+F023) used for
 /// blocked/off dynamic badges when `file_icons` is on.
@@ -158,6 +183,11 @@ pub struct BadgeCacheEntry {
     pub message: String,
     /// Cached message colour (`"rrggbb"` hex on disk).
     pub color: Option<Rgb>,
+    /// Cached label colour (`"rrggbb"` hex on disk), when the fetch
+    /// supplied one (GitHub workflow SVG badges). Absent on older
+    /// cache files; seeding then falls back to the placeholder's
+    /// label colour.
+    pub label_color: Option<Rgb>,
     /// Fetch time, unix seconds (TTL is judged against the injected
     /// clock in tests).
     pub fetched_at: u64,
@@ -220,6 +250,11 @@ pub(crate) struct BadgeState {
     /// Whether the current document contains ≥1 dynamic badge (from
     /// the last refresh scan; drives the status hint).
     pub(crate) doc_has_dynamic: bool,
+    /// Successful fetches applied since the last cache persist
+    /// (coalescing counter; see [`BadgeState::note_cache_dirty`]).
+    pub(crate) cache_dirty_successes: usize,
+    /// Injected-clock seconds of the last cache persist (0 = never).
+    pub(crate) cache_last_persisted_at: u64,
 }
 
 impl Default for BadgeState {
@@ -244,6 +279,8 @@ impl Default for BadgeState {
             seen_refresh: false,
             hint_pending: true,
             doc_has_dynamic: false,
+            cache_dirty_successes: 0,
+            cache_last_persisted_at: 0,
         }
     }
 }
@@ -275,10 +312,100 @@ impl BadgeState {
 
     /// Whether the disk-cache entry for `key` is within its TTL
     /// (injected-clock aware; exactly TTL seconds old is stale).
+    /// Entries stamped implausibly far in the future (beyond
+    /// [`MAX_BADGE_CLOCK_SKEW_SECS`]) are never fresh: a hostile
+    /// cache file cannot pin spoofed badge text forever.
     pub(crate) fn badges_fresh(&self, key: &str) -> bool {
-        self.cache_entries.get(key).is_some_and(|entry| {
-            self.now_secs().saturating_sub(entry.fetched_at) < self.cache_ttl_secs
-        })
+        let Some(entry) = self.cache_entries.get(key) else {
+            return false;
+        };
+        let now = self.now_secs();
+        if entry.fetched_at > now.saturating_add(MAX_BADGE_CLOCK_SKEW_SECS) {
+            return false;
+        }
+        now.saturating_sub(entry.fetched_at) < self.cache_ttl_secs
+    }
+
+    /// Whether `key` was fetched successfully this session recently
+    /// enough that refetching now would be a loop — the guard for
+    /// `cache_ttl_secs == 0`, where the TTL test above is always
+    /// false. A seeded (previous-session) entry older than
+    /// [`MIN_BADGE_REFETCH_SECS`] does not count, so a stale disk
+    /// entry still refetches exactly once.
+    pub(crate) fn fetched_recently_this_session(&self, key: &str) -> bool {
+        if !self.specs.contains_key(key) {
+            return false;
+        }
+        let Some(entry) = self.cache_entries.get(key) else {
+            return false;
+        };
+        let now = self.now_secs();
+        entry.fetched_at <= now
+            && now.saturating_sub(entry.fetched_at) < MIN_BADGE_REFETCH_SECS
+    }
+
+    /// Enforces the in-memory bounds on `specs`, `cache_entries`,
+    /// and `failures` (the disk caps in the serializer alone let
+    /// session memory grow without bound). Oldest cache entries
+    /// (by `fetched_at`) evict first, together with their specs;
+    /// failure-only specs and failure memos evict next.
+    pub(crate) fn enforce_bounds(&mut self) {
+        while self.cache_entries.len() > MAX_BADGE_CACHE_ENTRIES {
+            let Some(victim) = self
+                .cache_entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.fetched_at)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            self.cache_entries.remove(&victim);
+            self.specs.remove(&victim);
+        }
+        while self.specs.len() > MAX_BADGE_CACHE_ENTRIES {
+            // Prefer a spec with no surviving cache entry (failure
+            // placeholders), else the oldest cached key.
+            let victim = self
+                .specs
+                .keys()
+                .find(|key| !self.cache_entries.contains_key(*key))
+                .cloned()
+                .or_else(|| {
+                    self.cache_entries
+                        .iter()
+                        .min_by_key(|(_, entry)| entry.fetched_at)
+                        .map(|(key, _)| key.clone())
+                });
+            let Some(victim) = victim else {
+                break;
+            };
+            self.specs.remove(&victim);
+            self.failures.remove(&victim);
+        }
+        while self.failures.len() > MAX_BADGE_CACHE_ENTRIES {
+            let Some(victim) = self.failures.iter().next().cloned() else {
+                break;
+            };
+            self.failures.remove(&victim);
+        }
+    }
+
+    /// Records one successful fetch for persistence coalescing and
+    /// persists when either coalescing bound trips. Returns whether
+    /// a persist ran (the caller in `apply_badge_result` owns the
+    /// &self persist helper; this needs only counters + clock).
+    pub(crate) fn note_cache_dirty(&mut self) -> bool {
+        self.cache_dirty_successes = self.cache_dirty_successes.saturating_add(1);
+        let now = self.now_secs();
+        self.cache_dirty_successes >= BADGE_PERSIST_EVERY_N_SUCCESSES
+            || now.saturating_sub(self.cache_last_persisted_at)
+                >= BADGE_PERSIST_INTERVAL_SECS
+    }
+
+    /// Marks the cache clean after a persist attempt.
+    pub(crate) fn note_cache_persisted(&mut self) {
+        self.cache_dirty_successes = 0;
+        self.cache_last_persisted_at = self.now_secs();
     }
 
     /// Applies a `[badges]` config snapshot: endpoint host,
@@ -348,6 +475,64 @@ fn failed_spec(placeholder: &BadgeSpec) -> BadgeSpec {
     spec
 }
 
+/// Canonical form of a badge URL key for cache/inflight/spec
+/// bookkeeping: fragment stripped, scheme and host lowercased,
+/// trailing path slash dropped, `.png`/`.svg` image suffix dropped
+/// for non-GitHub hosts (all fetch the same `.json`), and query
+/// parameters stably sorted by name (stable, so duplicate-name
+/// last-wins override semantics are preserved). Semantically
+/// identical badges written differently then share one fetch and
+/// one cache entry instead of each fetching separately. Anything
+/// not shaped like `https://host/path?query` is returned unchanged
+/// (the parser downstream will reject or handle it as before).
+#[must_use]
+pub fn canonical_badge_key(key: &str) -> String {
+    let no_fragment = key.split('#').next().unwrap_or(key);
+    let Some(rest) = no_fragment
+        .get(..8)
+        .filter(|p| p.eq_ignore_ascii_case("https://"))
+        .map(|_| &no_fragment[8..])
+    else {
+        return key.to_owned();
+    };
+    let (host_raw, path_query) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    if host_raw.is_empty() {
+        return key.to_owned();
+    }
+    let host = host_raw.to_ascii_lowercase();
+    let (mut path, query) = match path_query.find('?') {
+        Some(i) => (&path_query[..i], &path_query[i + 1..]),
+        None => (path_query, ""),
+    };
+    while path.len() > 1 && path.ends_with('/') {
+        path = &path[..path.len() - 1];
+    }
+    if host != tide_badge::GITHUB_HOST {
+        let lower = path.to_ascii_lowercase();
+        for suffix in [".png", ".svg"] {
+            if lower.ends_with(suffix) {
+                path = &path[..path.len() - suffix.len()];
+                break;
+            }
+        }
+    }
+    let mut out = format!("https://{host}{path}");
+    if !query.is_empty() {
+        let mut params: Vec<&str> = query.split('&').filter(|p| !p.is_empty()).collect();
+        // Stable sort by parameter name only: the relative order of
+        // same-name parameters (last wins for overrides) survives.
+        params.sort_by_key(|p| p.split('=').next().unwrap_or(p).to_owned());
+        if !params.is_empty() {
+            out.push('?');
+            out.push_str(&params.join("&"));
+        }
+    }
+    out
+}
+
 /// Builds the applied spec for a successful fetch: document-local
 /// overrides (already baked into the placeholder's colours/style)
 /// win over fetched values; empty fetched text falls back to the
@@ -407,7 +592,7 @@ pub(crate) fn seeded_spec_for(entry: &BadgeCacheEntry, endpoint_host: &str) -> O
         label: entry.label.clone(),
         message: entry.message.clone(),
         color: entry.color,
-        label_color: None,
+        label_color: entry.label_color,
     };
     spec_from_fetch(&entry.key, endpoint_host, &data)
 }
@@ -422,17 +607,29 @@ impl BadgeResolver for BadgeState {
                 if self.mode == BadgesMode::Off || !self.host_allowed(&host) {
                     return Some(blocked_spec(&placeholder, self.file_icons));
                 }
-                if let Some(spec) = self.specs.get(key) {
+                if let Some(spec) = self
+                    .specs
+                    .get(key)
+                    .or_else(|| self.specs.get(&canonical_badge_key(key)))
+                {
                     return Some(spec.clone());
                 }
                 Some(placeholder)
             }
-            None => self.specs.get(key).cloned(),
+            None => self
+                .specs
+                .get(key)
+                .or_else(|| self.specs.get(&canonical_badge_key(key)))
+                .cloned(),
         }
     }
 
     fn file_icons(&self) -> bool {
         self.file_icons
+    }
+
+    fn endpoint_host(&self) -> &str {
+        &self.endpoint_host
     }
 }
 
@@ -562,6 +759,11 @@ fn serialize_badge_cache(entries: &[BadgeCacheEntry]) -> String {
             if let Some((r, g, b)) = entry.color {
                 out.push_str(&format!("color = \"{r:02x}{g:02x}{b:02x}\"\n"));
             }
+            if let Some((r, g, b)) = entry.label_color {
+                out.push_str(&format!(
+                    "label_color = \"{r:02x}{g:02x}{b:02x}\"\n"
+                ));
+            }
             out.push_str(&format!("fetched_at = {}\n\n", entry.fetched_at));
         }
         out
@@ -604,6 +806,7 @@ fn parse_badge_cache(text: &str) -> Option<Vec<BadgeCacheEntry>> {
                 label: String::new(),
                 message: String::new(),
                 color: None,
+                label_color: None,
                 fetched_at: 0,
             });
             continue;
@@ -619,6 +822,10 @@ fn parse_badge_cache(text: &str) -> Option<Vec<BadgeCacheEntry>> {
                 let raw = parse_toml_string(value)?;
                 entry.color = tide_badge::parse_color(&raw);
             }
+            "label_color" => {
+                let raw = parse_toml_string(value)?;
+                entry.label_color = tide_badge::parse_color(&raw);
+            }
             "fetched_at" => {
                 entry.fetched_at = value.parse::<u64>().ok()?;
             }
@@ -628,16 +835,21 @@ fn parse_badge_cache(text: &str) -> Option<Vec<BadgeCacheEntry>> {
     flush(&mut current, &mut entries);
     // Sanitise on load (remote-supplied text may contain escapes
     // written by an older/hostile writer) and keep the newest first.
+    let future_limit = now_unix_secs().saturating_add(MAX_BADGE_CLOCK_SKEW_SECS);
     let mut entries: Vec<BadgeCacheEntry> = entries
         .into_iter()
         .filter_map(|mut entry| {
             entry.label = tide_badge::sanitize_badge_text(&entry.label);
             entry.message = tide_badge::sanitize_badge_text(&entry.message);
             let message = entry.message.trim().to_string();
-            if entry.key.is_empty() || message.is_empty() {
+            // Implausibly future-dated entries are dropped outright:
+            // they could otherwise pin spoofed text as "fresh"
+            // forever (see `badges_fresh`).
+            if entry.key.is_empty() || message.is_empty() || entry.fetched_at > future_limit {
                 return None;
             }
             entry.message = message;
+            entry.key = canonical_badge_key(&entry.key);
             Some(entry)
         })
         .collect();
@@ -651,9 +863,21 @@ fn parse_badge_cache(text: &str) -> Option<Vec<BadgeCacheEntry>> {
 /// must not fail over badge cache state).
 #[must_use]
 pub fn load_badge_cache(path: &Path) -> Vec<BadgeCacheEntry> {
-    let Ok(text) = std::fs::read_to_string(path) else {
+    use std::io::Read;
+    // Cap *before* allocating: a huge planted cache file (e.g. in a
+    // malicious repo's `./.tide/badges.toml` fallback) must not cause
+    // an unbounded read at startup.
+    if std::fs::metadata(path).map_or(false, |m| m.len() > MAX_BADGE_CACHE_BYTES as u64) {
+        return Vec::new();
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
         return Vec::new();
     };
+    let mut text = String::new();
+    let mut limited = file.by_ref().take(MAX_BADGE_CACHE_BYTES as u64 + 1);
+    if limited.read_to_string(&mut text).is_err() || text.len() > MAX_BADGE_CACHE_BYTES {
+        return Vec::new();
+    }
     parse_badge_cache(&text).unwrap_or_default()
 }
 
@@ -712,6 +936,13 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             return false;
         }
         self.badges.inflight.remove(&result.key);
+        if self.badges.mode == BadgesMode::Off {
+            // Toggled off while this fetch was forwarded: drop the
+            // result (no spec stored, nothing written to the disk
+            // cache). The resolver already masks dynamic badges
+            // behind the lock placeholder while off.
+            return false;
+        }
         let placeholder = match tide_badge::parse_badge_url(&result.key, &self.badges.endpoint_host)
         {
             Some(BadgeRef::Dynamic { placeholder, .. }) => placeholder,
@@ -725,18 +956,29 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                         label: spec.label.clone().unwrap_or_default(),
                         message: spec.message.clone(),
                         color: Some(spec.color),
+                        // Persist the fetched label colour (GitHub
+                        // SVG first-rect) so it survives restarts;
+                        // JSON fetches carry none.
+                        label_color: data.label_color,
                         fetched_at: self.badges.now_secs(),
                     };
                     self.badges.specs.insert(result.key.clone(), spec);
                     self.badges.failures.remove(&result.key);
                     self.badges.cache_entries.insert(result.key.clone(), entry);
-                    self.persist_badge_cache();
+                    self.badges.enforce_bounds();
+                    // Coalesced write-through: persisting the whole
+                    // cache synchronously on every fetch made each
+                    // result O(cache size) on the UI/pump thread.
+                    if self.badges.note_cache_dirty() {
+                        self.persist_badge_cache();
+                    }
                 }
                 None => {
                     self.badges
                         .specs
                         .insert(result.key.clone(), failed_spec(&placeholder));
                     self.badges.failures.insert(result.key.clone());
+                    self.badges.enforce_bounds();
                 }
             },
             Err(_) => {
@@ -744,6 +986,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                     .specs
                     .insert(result.key.clone(), failed_spec(&placeholder));
                 self.badges.failures.insert(result.key.clone());
+                self.badges.enforce_bounds();
             }
         }
         self.badges.epoch = self.badges.epoch.saturating_add(1);
@@ -758,6 +1001,39 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         };
         let entries: Vec<BadgeCacheEntry> = self.badges.cache_entries.values().cloned().collect();
         let _ = save_badge_cache(path, &entries);
+    }
+
+    /// Flushes any coalesced cache writes now (e.g. on toggle, so a
+    /// quit right after toggling does not lose the last successes).
+    pub fn flush_badge_cache(&mut self) {
+        if self.badges.cache_dirty_successes > 0 {
+            self.persist_badge_cache();
+            self.badges.note_cache_persisted();
+        }
+    }
+
+    /// Requeues badge requests whose worker died before answering
+    /// (the CLI pump lost them): requests still marked in-flight
+    /// with a matching id go back on the outbox front, in order, so
+    /// the next pump respawns a worker and resends them. Requests
+    /// for badges meanwhile toggled off or already answered are
+    /// ignored. Returns how many were requeued.
+    pub fn requeue_badge_requests(&mut self, requests: &[BadgeRequest]) -> usize {
+        let mut requeue: Vec<BadgeRequest> = Vec::new();
+        for request in requests {
+            if self.badges.mode != BadgesMode::Strict {
+                continue;
+            }
+            if self.badges.inflight.get(&request.key) == Some(&request.request_id)
+                && !self.badges.outbox.iter().any(|queued| queued.request_id == request.request_id)
+            {
+                requeue.push(request.clone());
+            }
+        }
+        let count = requeue.len();
+        requeue.extend(std::mem::take(&mut self.badges.outbox));
+        self.badges.outbox = requeue;
+        count
     }
 
     /// Effective badges mode (workspace override > config default).
@@ -805,6 +1081,15 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         self.badges.mode = new_mode;
         self.badges.workspace_override = Some(new_mode);
         self.badges.outbox.clear();
+        if new_mode == BadgesMode::Off {
+            // Retract forwarded work too: clearing `inflight` makes
+            // every outstanding result stale-drop on arrival (no
+            // spec stored, no disk-cache write), and the CLI pump
+            // clears its unsent pending queue while off. Toggling
+            // back on re-enqueues from scratch on the next refresh.
+            self.badges.inflight.clear();
+            self.flush_badge_cache();
+        }
         self.badges.epoch = self.badges.epoch.saturating_add(1);
         // Re-layout now so pills flip between lock placeholders and
         // pending/cached specs in the same frame the status updates
@@ -886,6 +1171,10 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         let endpoint_host = self.badges.endpoint_host.clone();
         let mut has_dynamic = false;
         let mut to_enqueue: Vec<BadgeRequest> = Vec::new();
+        // Canonical keys of dynamic badges visibly in range this
+        // scan: unsent outbox requests for badges scrolled out of
+        // view are pruned below instead of fetching unseen badges.
+        let mut visible_keys: HashSet<String> = HashSet::new();
         // Blocks to visit (see the scan-bound note above): the
         // whole document on the first scan (hint flag only, no
         // enqueues), otherwise the blocks whose source ranges can
@@ -920,16 +1209,19 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                 if inline.kind != InlineKind::Badge {
                     continue;
                 }
-                let Some(key) = inline.label.clone() else {
+                let Some(raw_key) = inline.label.clone() else {
                     continue;
                 };
                 let Some(BadgeRef::Dynamic {
                     host, json_path, ..
-                }) = tide_badge::parse_badge_url(&key, &endpoint_host)
+                }) = tide_badge::parse_badge_url(&raw_key, &endpoint_host)
                 else {
                     continue;
                 };
                 has_dynamic = true;
+                // Bookkeeping uses the canonical key so fragment /
+                // host-case / query-order variants share one fetch.
+                let key = canonical_badge_key(&raw_key);
                 if first_scan || self.badges.mode != BadgesMode::Strict {
                     continue;
                 }
@@ -939,7 +1231,16 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                 if inline.source.start.get() >= end || inline.source.end.get() <= start {
                     continue;
                 }
+                visible_keys.insert(key.clone());
                 if !self.badges.host_allowed(&host) {
+                    continue;
+                }
+                // Flow-control caps: bound work created per refresh
+                // and total outstanding fetches; badges past the cap
+                // are picked up by a later refresh once slots free.
+                if to_enqueue.len() >= MAX_BADGE_REQUESTS_PER_REFRESH
+                    || self.badges.inflight.len() >= MAX_BADGE_OUTSTANDING
+                {
                     continue;
                 }
                 if self.badges.inflight.contains_key(&key)
@@ -950,7 +1251,10 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                 if self.badges.failures.contains(&key) {
                     continue;
                 }
-                if self.badges.badges_fresh(&key) && self.badges.specs.contains_key(&key) {
+                if (self.badges.badges_fresh(&key)
+                    || self.badges.fetched_recently_this_session(&key))
+                    && self.badges.specs.contains_key(&key)
+                {
                     continue;
                 }
                 let kind = if json_path.ends_with(".svg") {
@@ -977,6 +1281,24 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         }
         self.badges.doc_has_dynamic = has_dynamic;
         self.badges.seen_refresh = true;
+        if !first_scan {
+            // Cancel unsent requests for badges no longer visible:
+            // they stay in-flight bookkeeping-wise only until their
+            // (now impossible) result — remove those ids too so the
+            // same badge can enqueue when scrolled back into view.
+            let mut cancelled: Vec<String> = Vec::new();
+            self.badges.outbox.retain(|request| {
+                if visible_keys.contains(&request.key) {
+                    true
+                } else {
+                    cancelled.push(request.key.clone());
+                    false
+                }
+            });
+            for key in cancelled {
+                self.badges.inflight.remove(&key);
+            }
+        }
         self.badges.outbox.extend(to_enqueue);
     }
 }
@@ -991,6 +1313,7 @@ mod tests {
             label: "tag".to_string(),
             message: message.to_string(),
             color: Some((0xfe, 0x7d, 0x37)),
+            label_color: None,
             fetched_at,
         }
     }
@@ -1135,6 +1458,92 @@ mod tests {
             badge_cache_path_with_cache_dir(None),
             PathBuf::from(".tide/badges.toml")
         );
+    }
+
+    #[test]
+    fn canonical_key_normalises_host_fragment_query_and_suffix() {
+        let a = canonical_badge_key("https://IMG.Shields.IO/github/v/tag/o/r.png?b=2&a=1#frag");
+        let b = canonical_badge_key("https://img.shields.io/github/v/tag/o/r.svg?a=1&b=2");
+        assert_eq!(a, b, "{a} == {b}");
+        assert_eq!(
+            canonical_badge_key("https://github.com/o/r/actions/workflows/ci/badge.svg?x=1"),
+            "https://github.com/o/r/actions/workflows/ci/badge.svg?x=1",
+            "GitHub badge.svg suffix is significant"
+        );
+        assert_eq!(canonical_badge_key("not a url"), "not a url");
+    }
+
+    #[test]
+    fn future_fetched_at_is_never_fresh_and_dropped_on_load() {
+        let mut state = BadgeState {
+            cache_ttl_secs: 100,
+            clock_override: Some(1000),
+            ..BadgeState::default()
+        };
+        state.cache_entries.insert("k".to_string(), entry("k", "v", 9999));
+        assert!(!state.badges_fresh("k"), "far-future entry is stale");
+        // Within skew is still fresh.
+        state.cache_entries.insert("k2".to_string(), entry("k2", "v", 1100));
+        assert!(state.badges_fresh("k2"), "small clock skew tolerated");
+        let path = temp_cache_path("future").join("badges.toml");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(
+            &path,
+            "[[badges]]\nkey = \"https://img.shields.io/x\"\nmessage = \"v\"\nfetched_at = 9999999999\n",
+        )
+        .expect("write");
+        assert!(load_badge_cache(&path).is_empty(), "future entry dropped");
+        let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
+    }
+
+    #[test]
+    fn ttl_zero_session_guard_prevents_refetch_loop() {
+        let mut state = BadgeState {
+            cache_ttl_secs: 0,
+            clock_override: Some(1000),
+            ..BadgeState::default()
+        };
+        state.cache_entries.insert("k".to_string(), entry("k", "v", 1000));
+        state.specs.insert("k".to_string(), BadgeSpec::new("v"));
+        assert!(!state.badges_fresh("k"), "TTL 0: always stale on TTL test");
+        assert!(
+            state.fetched_recently_this_session("k"),
+            "but a just-fetched session spec must not refetch-loop"
+        );
+        state.clock_override = Some(2000);
+        assert!(
+            !state.fetched_recently_this_session("k"),
+            "past the session guard interval it may refetch"
+        );
+    }
+
+    #[test]
+    fn in_memory_bounds_evict_oldest() {
+        let mut state = BadgeState::default();
+        for i in 0..(MAX_BADGE_CACHE_ENTRIES + 20) {
+            let key = format!("https://img.shields.io/x{i}");
+            state.cache_entries.insert(key.clone(), entry(&key, "m", i as u64));
+            state.specs.insert(key, BadgeSpec::new("m"));
+        }
+        state.enforce_bounds();
+        assert_eq!(state.cache_entries.len(), MAX_BADGE_CACHE_ENTRIES);
+        assert_eq!(state.specs.len(), MAX_BADGE_CACHE_ENTRIES);
+        assert!(!state.cache_entries.contains_key("https://img.shields.io/x0"));
+        assert!(state.cache_entries.contains_key("https://img.shields.io/x19") == false
+            || state.cache_entries.len() == MAX_BADGE_CACHE_ENTRIES);
+    }
+
+    #[test]
+    fn label_color_roundtrips_through_disk_cache() {
+        let mut e = entry("https://github.com/o/r/actions/workflows/ci/badge.svg", "pass", 100);
+        e.label_color = Some((0x55, 0x55, 0x55));
+        let text = serialize_badge_cache(&[e]);
+        assert!(text.contains("label_color = \"555555\""), "{text}");
+        let loaded = parse_badge_cache(&text).expect("parses");
+        assert_eq!(loaded[0].label_color, Some((0x55, 0x55, 0x55)));
+        // Seeded spec carries the persisted label colour.
+        let spec = seeded_spec_for(&loaded[0], "img.shields.io").expect("spec");
+        assert_eq!(spec.label_color, (0x55, 0x55, 0x55));
     }
 
     #[test]

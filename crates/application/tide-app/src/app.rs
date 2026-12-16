@@ -894,12 +894,14 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         self.badges.cache_path = cache_path;
         if !seed.is_empty() {
             let endpoint = self.badges.endpoint_host.clone();
-            for entry in seed {
+            for mut entry in seed {
+                entry.key = crate::badges::canonical_badge_key(&entry.key);
                 if let Some(spec) = crate::badges::seeded_spec_for(&entry, &endpoint) {
                     self.badges.specs.insert(entry.key.clone(), spec);
                 }
                 self.badges.cache_entries.insert(entry.key.clone(), entry);
             }
+            self.badges.enforce_bounds();
             self.badges.epoch = self.badges.epoch.saturating_add(1);
         }
         // First-frame semantics restart here (see `queue_visible_badges`).

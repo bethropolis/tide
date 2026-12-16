@@ -1129,7 +1129,7 @@ pub fn badge_service(
 /// per-key and never superseded).
 pub fn badge_worker_loop<F: tide_badge_api::BadgeFetcher>(
     requests: std::sync::mpsc::Receiver<BadgeRequest>,
-    results: std::sync::mpsc::Sender<BadgeResult>,
+    results: std::sync::mpsc::SyncSender<BadgeResult>,
     service: BadgeService<F>,
 ) {
     while let Ok(request) = requests.recv() {
@@ -2419,7 +2419,7 @@ mod tests {
     #[test]
     fn badge_worker_loop_roundtrips_json_and_svg() {
         let (req_tx, req_rx) = std::sync::mpsc::channel();
-        let (res_tx, res_rx) = std::sync::mpsc::channel();
+        let (res_tx, res_rx) = std::sync::mpsc::sync_channel(8);
         let worker = std::thread::spawn(move || {
             badge_worker_loop(req_rx, res_tx, BadgeService::new(StubBadgeFetcher));
         });
@@ -2450,7 +2450,7 @@ mod tests {
     #[test]
     fn badge_worker_loop_survives_panicking_fetcher() {
         let (req_tx, req_rx) = std::sync::mpsc::channel();
-        let (res_tx, res_rx) = std::sync::mpsc::channel();
+        let (res_tx, res_rx) = std::sync::mpsc::sync_channel(8);
         let worker = std::thread::spawn(move || {
             badge_worker_loop(req_rx, res_tx, BadgeService::new(PanickingBadgeFetcher));
         });
