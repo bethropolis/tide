@@ -453,6 +453,10 @@ pub(crate) struct PendingRender {
     pub(crate) width: usize,
     /// Syntax epoch at submission (§3.3).
     pub(crate) syntax_epoch: u64,
+    /// Badge-state epoch at submission: a badge fetch landing
+    /// during flight changes pill widths, so the result is stale
+    /// and dropped like a syntax-epoch move (§3.3).
+    pub(crate) badge_epoch: u64,
     /// Submission time, for the 150 ms lag budget (§3.6).
     pub(crate) submitted_at: Instant,
     /// Status text written by `submit_render` (§3.3).

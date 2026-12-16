@@ -93,6 +93,9 @@ pub fn document_fingerprint(document: &Document) -> u64 {
             BlockKind::Other => 8u8.hash(&mut hasher),
         }
         block.text.hash(&mut hasher);
+        // Layout-visible via `apply_block_align`: a document that
+        // differs only in alignment must miss the layout cache.
+        (block.align as u8).hash(&mut hasher);
         block.list_depth.hash(&mut hasher);
         block.task.hash(&mut hasher);
         block.table_cell.hash(&mut hasher);
@@ -185,6 +188,15 @@ mod tests {
         assert!(quoted.blocks[0].set_quote_context(1, tide_document::QuoteKind::Note));
         assert_ne!(
             document_fingerprint(&quoted),
+            document_fingerprint(&make(Some("x")))
+        );
+
+        // Block alignment is layout-visible; changing it alone must
+        // change the fingerprint.
+        let mut centered = make(Some("x"));
+        centered.blocks[0].align = tide_document::BlockAlign::Center;
+        assert_ne!(
+            document_fingerprint(&centered),
             document_fingerprint(&make(Some("x")))
         );
     }

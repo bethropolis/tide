@@ -19,15 +19,12 @@
 //!   by un-premultiplying tiny-skia's premultiplied output.
 //!
 //! Size caps: [`MAX_SVG_BYTES`] on the (compressed) input and
-//! [`MAX_SVG_DECOMPRESSED_BYTES`] after gunzip. For `.svgz` the
-//! gzip trailer's ISIZE field is checked *before* decompression
-//! when it already exceeds the decompressed cap, and the actual
-//! decompressed length is checked again afterwards. Gap: usvg's
-//! `decompress_svgz` allocates the decompressed buffer before our
-//! post-check runs, and a malicious ISIZE can wrap modulo 2^32 —
-//! so for a crafted >4 GiB expansion the allocation precedes the
-//! rejection. The 8 MiB compressed cap bounds the input that can
-//! reach the decompressor.
+//! [`MAX_SVG_DECOMPRESSED_BYTES`] enforced *during* decompression:
+//! the gzip stream is read through a `take(cap + 1)` limiter, so a
+//! crafted payload whose ISIZE trailer lies (or wraps mod 2^32)
+//! can never force an allocation past the cap before rejection —
+//! usvg's whole-buffer `decompress_svgz` is deliberately not used
+//! for the top-level decode.
 
 use std::sync::{Arc, OnceLock};
 
@@ -127,30 +124,24 @@ fn font_resolver(source: &[u8]) -> &'static resvg::usvg::FontdbResolver {
     }
 }
 
-/// Gunzip an `.svgz` payload with both caps enforced (see the
-/// module docs for the pre-check gap).
+/// Gunzip an `.svgz` payload with the decompressed cap enforced
+/// *during* streaming reads (see the module docs): at most
+/// `MAX_SVG_DECOMPRESSED_BYTES + 1` bytes are ever read into the
+/// output buffer, so a forged ISIZE trailer wrapping mod 2^32
+/// cannot force a multi-GiB allocation before rejection.
 #[cfg(feature = "svg")]
 fn gunzip_capped(bytes: &[u8]) -> Result<Vec<u8>, ImageError> {
-    // Gzip trailer: CRC32 (4 bytes) + ISIZE (4 bytes, LE, mod 2^32).
-    if bytes.len() >= 18 {
-        let isize = u32::from_le_bytes([
-            bytes[bytes.len() - 4],
-            bytes[bytes.len() - 3],
-            bytes[bytes.len() - 2],
-            bytes[bytes.len() - 1],
-        ]);
-        if usize::try_from(isize).unwrap_or(usize::MAX) > MAX_SVG_DECOMPRESSED_BYTES {
-            return Err(ImageError::TooLarge(format!(
-                "decompressed SVG is {isize} bytes (trailer), limit is {MAX_SVG_DECOMPRESSED_BYTES} bytes"
-            )));
-        }
-    }
-    let decompressed = resvg::usvg::decompress_svgz(bytes)
+    use std::io::Read;
+    let mut limited = flate2::read::GzDecoder::new(bytes)
+        .take(MAX_SVG_DECOMPRESSED_BYTES as u64 + 1);
+    let mut decompressed = Vec::new();
+    limited
+        .read_to_end(&mut decompressed)
         .map_err(|err| ImageError::Unsupported(format!("invalid SVGZ: {err}")))?;
     if decompressed.len() > MAX_SVG_DECOMPRESSED_BYTES {
         return Err(ImageError::TooLarge(format!(
-            "decompressed SVG is {} bytes, limit is {MAX_SVG_DECOMPRESSED_BYTES} bytes",
-            decompressed.len()
+            "decompressed SVG exceeds {} bytes",
+            MAX_SVG_DECOMPRESSED_BYTES
         )));
     }
     Ok(decompressed)
@@ -262,9 +253,21 @@ fn raster_kind(mime: &str, data: &[u8]) -> Option<RasterKind> {
     }
 }
 
+/// Maximum `data:`-URI SVG nesting depth (embedded SVG inside
+/// embedded SVG …). Each level's payload is smaller than its
+/// parent's, but a document can still nest thousands of tiny
+/// wrappers, so depth is capped explicitly on the resolver thread.
+#[cfg(feature = "svg")]
+const MAX_EMBEDDED_SVG_DEPTH: usize = 8;
+
+#[cfg(feature = "svg")]
+thread_local! {
+    static EMBEDDED_SVG_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Parse a nested SVG (from a `data:` URI) under the same caps and
-/// resolvers as the top-level document. Depth is self-limiting:
-/// each nesting level's payload is smaller than its parent's.
+/// resolvers as the top-level document, with an explicit depth
+/// bound (see [`MAX_EMBEDDED_SVG_DEPTH`]).
 #[cfg(feature = "svg")]
 fn parse_embedded_svg(
     data: &[u8],
@@ -274,6 +277,26 @@ fn parse_embedded_svg(
     if data.len() > MAX_SVG_BYTES {
         return None;
     }
+    let depth = EMBEDDED_SVG_DEPTH.with(|d| {
+        let next = d.get() + 1;
+        d.set(next);
+        next
+    });
+    if depth > MAX_EMBEDDED_SVG_DEPTH {
+        EMBEDDED_SVG_DEPTH.with(|d| d.set(d.get() - 1));
+        return None;
+    }
+    let result = parse_embedded_svg_inner(data, opt, resolvers);
+    EMBEDDED_SVG_DEPTH.with(|d| d.set(d.get() - 1));
+    result
+}
+
+#[cfg(feature = "svg")]
+fn parse_embedded_svg_inner(
+    data: &[u8],
+    opt: &resvg::usvg::Options,
+    resolvers: &resvg::usvg::Resolvers<'_>,
+) -> Option<resvg::usvg::Tree> {
     let plain;
     let bytes: &[u8] = if is_gzip(data) {
         plain = gunzip_capped(data).ok()?;

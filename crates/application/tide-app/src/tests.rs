@@ -4493,6 +4493,29 @@ fn image_cache_evicts_down_to_cap_with_many_distinct_images() {
 }
 
 #[test]
+fn broken_image_is_negative_cached_until_file_changes() {
+    let dir = unique_temp_dir("image-broken");
+    std::fs::write(dir.join("pic.png"), b"bad").expect("placeholder");
+    let counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counting = counter.clone();
+    let failing_loader: crate::types::ImageLoader = std::sync::Arc::new(move |_s, _w, _h| {
+        counting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err("nope".to_string())
+    });
+    let mut app = bound_image_app(&dir, "![a](pic.png)\n").with_image_loader(failing_loader);
+    assert_eq!(image_loader_calls(&counter), 1, "first refresh tries decode");
+    assert!(first_image_slot_is_card(&app));
+    // A second refresh must not re-decode the same broken bytes.
+    app.handle_event(key(KC::Right)).expect("move");
+    assert_eq!(image_loader_calls(&counter), 1, "failure memoized");
+    // Changing the file (length) invalidates the failure entry.
+    std::fs::write(dir.join("pic.png"), b"bad-but-longer").expect("rewrite");
+    app.handle_event(key(KC::Left)).expect("move back");
+    assert_eq!(image_loader_calls(&counter), 2, "changed file retries");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn subdir_image_destination_resolves_relative_to_document_dir() {
     let dir = unique_temp_dir("image-subdir");
     std::fs::create_dir_all(dir.join("img")).expect("img dir");

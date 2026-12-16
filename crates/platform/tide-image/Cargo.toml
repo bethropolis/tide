@@ -14,7 +14,7 @@ default = []
 # SVG/SVGZ rasterization via resvg (see docs/plans/svg-support.md §2.1).
 # Off by default in this crate; tide-bootstrap (the composition root)
 # enables it for the shipped editor.
-svg = ["dep:resvg"]
+svg = ["dep:resvg", "dep:flate2"]
 
 [dependencies]
 image = { workspace = true }
@@ -23,6 +23,7 @@ thiserror = { workspace = true }
 # `tiny_skia` and `usvg`, so no separate tiny-skia workspace
 # dependency is needed.
 resvg = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
 
 [lints]
 workspace = true

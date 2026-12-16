@@ -290,6 +290,19 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 // Entities
 // ---------------------------------------------------------------------
 
+/// Whether a decoded char must never reach model text: C0/C1
+/// controls (except tab/newline, which HTML collapsing handles)
+/// and Unicode bidi/format controls that can spoof displayed text
+/// order. Numeric entities naming such chars decode to U+FFFD.
+fn is_forbidden_text_char(c: char) -> bool {
+    if c.is_control() && !matches!(c, '\t' | '\n' | '\r') {
+        return true;
+    }
+    matches!(c,
+        '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
+        | '\u{2066}'..='\u{2069}' | '\u{feff}' | '\u{2060}' | '\u{200b}')
+}
+
 /// Decodes one entity at the start of `input` (which begins with
 /// `&`), returning the decoded char and bytes consumed.
 fn parse_entity(input: &str) -> Option<(char, usize)> {
@@ -318,6 +331,11 @@ fn parse_entity(input: &str) -> Option<(char, usize)> {
             char::from_u32(code).unwrap_or('\u{fffd}')
         }
     };
+    let decoded = if is_forbidden_text_char(decoded) {
+        '\u{fffd}'
+    } else {
+        decoded
+    };
     Some((decoded, semi + 1))
 }
 
@@ -341,23 +359,40 @@ fn decode_text(input: &str, base: usize) -> Vec<(String, usize, usize)> {
             i += consumed;
         } else {
             char_ranges.push((decoded.len(), base + i, base + i + ch.len_utf8()));
-            decoded.push(ch);
+            decoded.push(if is_forbidden_text_char(ch) {
+                '\u{fffd}'
+            } else {
+                ch
+            });
             i += ch.len_utf8();
         }
     }
+    // Linear scan: grapheme boundaries are monotonic in decoded
+    // byte order, so a single forward pointer over `char_ranges`
+    // replaces the former from-start/from-end linear searches per
+    // grapheme (O(n^2) on a long single text token).
     let mut out = Vec::new();
+    let mut char_index = 0usize;
     for (byte_start, grapheme) in decoded.grapheme_indices(true) {
         let byte_end = byte_start + grapheme.len();
-        let first = char_ranges
-            .iter()
-            .find(|(offset, _, _)| *offset == byte_start)
-            .expect("grapheme start is a char start");
-        let last = char_ranges
-            .iter()
-            .rev()
-            .find(|(offset, _, _)| *offset < byte_end)
-            .expect("grapheme end is a char end");
-        out.push((grapheme.to_owned(), first.1, last.2));
+        while char_index + 1 < char_ranges.len()
+            && char_ranges[char_index + 1].0 < byte_end
+        {
+            char_index += 1;
+        }
+        // `char_ranges[char_index]` is the last char starting before
+        // `byte_end`; walk back to the char starting at `byte_start`
+        // only within this grapheme (bounded by its char count).
+        let mut first = char_index;
+        while first > 0 && char_ranges[first].0 > byte_start {
+            first -= 1;
+        }
+        debug_assert_eq!(char_ranges[first].0, byte_start);
+        out.push((
+            grapheme.to_owned(),
+            char_ranges[first].1,
+            char_ranges[char_index].2,
+        ));
     }
     out
 }
@@ -407,7 +442,14 @@ impl Builder {
     fn push_grapheme(&mut self, grapheme: &str, range: SourceRange) {
         self.text.push_str(grapheme);
         self.sources.push(range);
-        for open in &mut self.inline_stack {
+        // Bound the copy-into-every-open-inline amplification:
+        // only the innermost opens still receive text once nesting
+        // is deep. Outer spans beyond the cap lose their text copy
+        // (pathological nesting only; normal nesting is far below
+        // the cap and unaffected). New opens past the cap are
+        // dropped entirely at their push sites.
+        let skip = self.inline_stack.len().saturating_sub(MAX_COPIED_INLINE_OPENS);
+        for open in self.inline_stack.iter_mut().skip(skip) {
             open.text.push_str(grapheme);
         }
     }
@@ -584,10 +626,14 @@ fn builder_emit_img(
     builder.finish_up_to(kind, end, map);
 }
 
+/// Maximum inline opens that still receive per-grapheme text
+/// copies (see `Builder::push_grapheme`).
+const MAX_COPIED_INLINE_OPENS: usize = 32;
+
 fn sanitise_placeholder_src(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
-        .filter(|c| !c.is_control() && *c != '[' && *c != ']' && *c != '\u{1f}')
+        .filter(|c| !is_forbidden_text_char(*c) && !c.is_control() && *c != '[' && *c != ']' && *c != '\u{1f}')
         .collect();
     let mut truncated: Vec<char> = cleaned.chars().take(48).collect();
     if cleaned.chars().count() > 48 {
@@ -2068,6 +2114,34 @@ mod tests {
             "&#233;".len(),
             "numeric entity range"
         );
+    }
+
+    #[test]
+    fn forbidden_entity_chars_decode_to_replacement() {
+        // ESC (C0 control) and RLO (bidi override) must not enter
+        // model text; both become U+FFFD.
+        let segs = decode_text("a&#27;b&#8238;c", 0);
+        let texts: Vec<&str> = segs.iter().map(|(g, _, _)| g.as_str()).collect();
+        assert_eq!(texts, ["a", "\u{fffd}", "b", "\u{fffd}", "c"]);
+    }
+
+    #[test]
+    fn decode_text_combining_grapheme_maps_outer_chars() {
+        // "e" + combining acute + entity: one grapheme spanning the
+        // base/combining chars, then the decoded entity.
+        let segs = decode_text("e\u{301}&amp;", 5);
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0].0, "e\u{301}");
+        assert_eq!((segs[0].1, segs[0].2), (5, 8));
+        assert_eq!(segs[1].0, "&");
+        assert_eq!((segs[1].1, segs[1].2), (8, 13));
+    }
+
+    #[test]
+    fn placeholder_src_strips_bidi_controls() {
+        let cleaned = sanitise_placeholder_src("https://x/\u{202e}bad\u{200f}");
+        assert!(!cleaned.contains('\u{202e}'));
+        assert!(!cleaned.contains('\u{200f}'));
     }
 
     #[test]

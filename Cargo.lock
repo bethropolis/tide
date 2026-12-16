@@ -2190,6 +2190,7 @@ dependencies = [
 name = "tide-image"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "image",
  "resvg",
  "thiserror",

@@ -84,6 +84,8 @@ unicode_segmentation = { package = "unicode-segmentation", version = "1.14" }
 unicode_width = { package = "unicode-width", version = "0.2" }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 resvg = { version = "0.51", default-features = false, features = ["text", "system-fonts", "raster-images", "svgz"] }
+# Streaming gzip for capped SVGZ decompression (tide-image, svg feature).
+flate2 = "1"
 tide_app = { package = "tide-app", path = "crates/application/tide-app" }
 tide_bootstrap = { package = "tide-bootstrap", path = "crates/application/tide-bootstrap" }
 tide_types = { package = "tide-types", path = "crates/core/tide-types" }

@@ -1,7 +1,7 @@
 //! Shared block-image resolver (off-thread doc §3.5 slice 3).
 //!
 //! Owns the injected [`ImageLoader`] plus the bounded decoded-image
-//! cache (LRU, [`MAX_CACHED_IMAGES`] entries, no negative cache)
+//! cache (LRU, [`MAX_CACHED_IMAGES`] entries, failures negative-cached)
 //! behind interior mutability, so ONE instance can serve both the
 //! app-thread synchronous refresh path and the off-thread render
 //! worker: the composition root constructs a single
@@ -47,12 +47,14 @@
 //! postdate the recorded metadata; the next refresh's metadata
 //! comparison usually catches the change, but a same-length/
 //! same-mtime swap inside the window would go unnoticed until
-//! the file changes again. Failures (missing file, loader
-//! error) are deliberately not cached — there is no negative
-//! cache — so the next resolve retries them: a file created or
-//! fixed after a failed attempt is picked up without any
-//! invalidation plumbing, at the cost of re-checking on every
-//! resolve while it stays broken.
+//! the file changes again. Loader failures are negative-cached
+//! under the same validity triple (bounded alongside the pixel
+//! cache): a corrupt/expensive image is not re-decoded on every
+//! refresh, and any change to the file (mtime/length) or the URI
+//! invalidates the failure entry so a fixed image is picked up
+//! without extra plumbing. Missing files never reach the loader
+//! (metadata fails first) and stay uncached, so a created file
+//! appears on the next resolve.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -130,11 +132,25 @@ pub(crate) struct ImageCacheEntry {
     pub(crate) data_uri: Option<String>,
 }
 
+/// One negative-cache entry: a loader failure remembered under the
+/// same validity triple a success would carry, until the source
+/// changes (file mtime/length/target, or the data URI bytes).
+struct ImageFailureEntry {
+    modified: Option<SystemTime>,
+    len: u64,
+    target: (u32, u32),
+    last_used: u64,
+    data_uri: Option<String>,
+}
+
 /// Mutable cache state behind the resolver's `Mutex`.
 struct ImageResolverInner {
     /// Decoded-image cache keyed by [`ImageCacheKey`], bounded to
     /// [`MAX_CACHED_IMAGES`] entries by LRU eviction.
     cache: HashMap<ImageCacheKey, ImageCacheEntry>,
+    /// Failed-decode memo keyed by [`ImageCacheKey`], bounded to
+    /// [`MAX_CACHED_IMAGES`] entries by LRU eviction.
+    failures: HashMap<ImageCacheKey, ImageFailureEntry>,
     /// Monotonic tick stamped into `ImageCacheEntry::last_used`.
     clock: u64,
 }
@@ -176,6 +192,7 @@ impl ImageResolver {
             loader,
             inner: Mutex::new(ImageResolverInner {
                 cache: HashMap::new(),
+                failures: HashMap::new(),
                 clock: 0,
             }),
         }
@@ -311,6 +328,35 @@ impl ImageResolver {
                     _ => None,
                 }
             };
+            // Negative-cache hit: this exact source already failed
+            // to decode; skip the loader until its validity triple
+            // changes. (Checked under the same lock discipline as
+            // the pixel cache above.)
+            let negatively_cached = {
+                let mut inner = self.lock_inner();
+                inner.clock = inner.clock.saturating_add(1);
+                let tick = inner.clock;
+                match inner.failures.get_mut(&key) {
+                    Some(entry)
+                        if entry.target == target
+                            && match &source {
+                                ImageSource::Path(_) => {
+                                    entry.modified == modified && entry.len == len
+                                }
+                                ImageSource::Data { uri } => {
+                                    entry.data_uri.as_deref() == Some(uri.as_str())
+                                }
+                            } =>
+                    {
+                        entry.last_used = tick;
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if negatively_cached {
+                continue;
+            }
             let pixels = match cached {
                 Some(pixels) => pixels,
                 None => match (self.loader)(&source, target.0, target.1) {
@@ -319,6 +365,7 @@ impl ImageResolver {
                             let mut inner = self.lock_inner();
                             inner.clock = inner.clock.saturating_add(1);
                             let tick = inner.clock;
+                            inner.failures.remove(&key);
                             inner.cache.insert(
                                 key,
                                 ImageCacheEntry {
@@ -336,8 +383,25 @@ impl ImageResolver {
                         }
                         decoded
                     }
-                    // No negative caching: retry on the next resolve.
-                    Err(_) => continue,
+                    Err(_) => {
+                        let mut inner = self.lock_inner();
+                        inner.clock = inner.clock.saturating_add(1);
+                        let tick = inner.clock;
+                        inner.failures.insert(
+                            key.clone(),
+                            ImageFailureEntry {
+                                modified,
+                                len,
+                                target,
+                                last_used: tick,
+                                data_uri: match &source {
+                                    ImageSource::Path(_) => None,
+                                    ImageSource::Data { uri } => Some(uri.clone()),
+                                },
+                            },
+                        );
+                        continue;
+                    }
                 },
             };
             images.insert(destination.clone(), pixels);
@@ -348,6 +412,19 @@ impl ImageResolver {
         // holds clones for every resolved destination this pass).
         {
             let mut inner = self.lock_inner();
+            while inner.failures.len() > MAX_CACHED_IMAGES {
+                let victim = inner
+                    .failures
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_used)
+                    .map(|(key, _)| key.clone());
+                match victim {
+                    Some(key) => {
+                        inner.failures.remove(&key);
+                    }
+                    None => break,
+                }
+            }
             while inner.cache.len() > MAX_CACHED_IMAGES {
                 let victim = inner
                     .cache

@@ -1356,6 +1356,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             revision,
             width: options.width,
             syntax_epoch: self.syntax_epoch,
+            badge_epoch: self.badges.epoch,
             submitted_at: std::time::Instant::now(),
             submitted_status,
         });
@@ -1418,6 +1419,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             || result.revision != self.buffer.revision()
             || pending.width != current_width
             || pending.syntax_epoch != self.syntax_epoch
+            || pending.badge_epoch != self.badges.epoch
         {
             self.render_stats.dropped_stale = self.render_stats.dropped_stale.saturating_add(1);
             return Ok(false);

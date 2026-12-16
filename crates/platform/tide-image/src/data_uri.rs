@@ -77,41 +77,50 @@ fn too_large(max_bytes: usize) -> ImageError {
 /// is rejected. The decoded size is checked against `max_bytes`
 /// before allocating.
 pub(crate) fn decode_base64(input: &[u8], max_bytes: usize) -> Result<Vec<u8>, ImageError> {
-    let cleaned: Vec<u8> = input
-        .iter()
-        .copied()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
-
+    // Pass 1: validate and count non-whitespace bytes *without*
+    // allocating a cleaned copy, so an oversized payload is
+    // rejected before any proportional allocation.
+    let mut total = 0usize;
     let mut padding = 0usize;
-    for &b in cleaned.iter().rev() {
+    // A non-whitespace body can only decode to ~3/4 its length; if
+    // even that already exceeds the cap there is no need to keep
+    // scanning a huge input.
+    let max_b64 = max_bytes.saturating_mul(4) / 3 + 8;
+    for &b in input {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        total += 1;
+        if total > max_b64 {
+            return Err(too_large(max_bytes));
+        }
         if b == b'=' {
             padding += 1;
+            if padding > 2 {
+                return Err(ImageError::Unsupported("invalid base64 padding".into()));
+            }
         } else {
-            break;
+            if padding > 0 {
+                return Err(ImageError::Unsupported(
+                    "misplaced base64 padding".into(),
+                ));
+            }
+            if base64_value(b).is_none() {
+                return Err(ImageError::Unsupported(format!(
+                    "invalid base64 character {:?}",
+                    b as char
+                )));
+            }
         }
     }
-    if padding > 2 {
-        return Err(ImageError::Unsupported("invalid base64 padding".into()));
-    }
-    let body = &cleaned[..cleaned.len() - padding];
-    if body.len() % 4 == 1 {
+    let body_len = total - padding;
+    if body_len % 4 == 1 {
         return Err(ImageError::Unsupported("invalid base64 length".into()));
     }
-    // Validate alphabet up front so the decode loop cannot fail midway.
-    for &b in body {
-        if base64_value(b).is_none() {
-            return Err(ImageError::Unsupported(format!(
-                "invalid base64 character {:?}",
-                b as char
-            )));
-        }
-    }
-
     // Exact decoded size: full groups of 4 chars -> 3 bytes, plus a
     // trailing group of 2 chars -> 1 byte or 3 chars -> 2 bytes.
-    let decoded_len = (body.len() / 4) * 3
-        + match body.len() % 4 {
+    let decoded_len = (body_len / 4) * 3
+        + match body_len % 4 {
             0 => 0,
             2 => 1,
             3 => 2,
@@ -121,33 +130,41 @@ pub(crate) fn decode_base64(input: &[u8], max_bytes: usize) -> Result<Vec<u8>, I
         return Err(too_large(max_bytes));
     }
 
+    // Pass 2: stream-decode directly from the input (whitespace
+    // skipped, trailing padding excluded). Everything was validated
+    // above, so no failure path remains here.
     let mut out = Vec::with_capacity(decoded_len);
-    let full = body.len() / 4 * 4;
-    for chunk in body[..full].as_chunks::<4>().0 {
-        let n = (u32::from(base64_value(chunk[0]).unwrap_or_default()) << 18)
-            | (u32::from(base64_value(chunk[1]).unwrap_or_default()) << 12)
-            | (u32::from(base64_value(chunk[2]).unwrap_or_default()) << 6)
-            | u32::from(base64_value(chunk[3]).unwrap_or_default());
-        out.push((n >> 16) as u8);
-        out.push((n >> 8) as u8);
-        out.push(n as u8);
+    let mut group: u32 = 0;
+    let mut n: u8 = 0;
+    let mut consumed = 0usize;
+    for &b in input {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if consumed >= body_len {
+            break;
+        }
+        consumed += 1;
+        group = (group << 6) | u32::from(base64_value(b).unwrap_or_default());
+        n += 1;
+        if n == 4 {
+            out.push((group >> 16) as u8);
+            out.push((group >> 8) as u8);
+            out.push(group as u8);
+            group = 0;
+            n = 0;
+        }
     }
-    match &body[full..] {
-        [a, b] => {
-            let n = (u32::from(base64_value(*a).unwrap_or_default()) << 18)
-                | (u32::from(base64_value(*b).unwrap_or_default()) << 12);
-            out.push((n >> 16) as u8);
+    match n {
+        0 => {}
+        2 => out.push((group >> 4) as u8),
+        3 => {
+            out.push((group >> 10) as u8);
+            out.push((group >> 2) as u8);
         }
-        [a, b, c] => {
-            let n = (u32::from(base64_value(*a).unwrap_or_default()) << 18)
-                | (u32::from(base64_value(*b).unwrap_or_default()) << 12)
-                | (u32::from(base64_value(*c).unwrap_or_default()) << 6);
-            out.push((n >> 16) as u8);
-            out.push((n >> 8) as u8);
-        }
-        [] => {}
         _ => return Err(ImageError::Unsupported("invalid base64 length".into())),
     }
+    debug_assert_eq!(out.len(), decoded_len);
     Ok(out)
 }
 
@@ -215,6 +232,23 @@ mod tests {
         assert_eq!(decode_base64(b"TQ", 16).unwrap(), b"M");
         // Whitespace (e.g. line-wrapped payloads) is ignored.
         assert_eq!(decode_base64(b" TW\nFu\r\n", 16).unwrap(), b"Man");
+    }
+
+    #[test]
+    fn base64_oversized_rejected_without_cleaned_copy() {
+        let huge = "A".repeat(1024 * 1024);
+        assert!(matches!(
+            decode_base64(huge.as_bytes(), 16),
+            Err(ImageError::TooLarge(_))
+        ));
+        // Wholesale whitespace does not count toward the cap.
+        let spaced = " TWFu \n".repeat(4);
+        assert_eq!(decode_base64(spaced.as_bytes(), 16).unwrap(), b"ManManManMan");
+        // Misplaced padding is malformed, not accepted.
+        assert!(matches!(
+            decode_base64(b"TW=u", 16),
+            Err(ImageError::Unsupported(_))
+        ));
     }
 
     #[test]

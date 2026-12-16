@@ -943,6 +943,29 @@ mod tests {
 
     #[cfg(feature = "svg")]
     #[test]
+    fn svgz_forged_isize_trailer_still_capped_by_streaming() {
+        use std::io::Write;
+        // A payload that really expands past the decompressed cap,
+        // but whose gzip ISIZE trailer lies and claims 4 bytes.
+        // The streaming cap must reject it regardless.
+        let payload = vec![b'a'; MAX_SVG_DECOMPRESSED_BYTES + 1];
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        encoder.write_all(&payload).expect("compress");
+        let mut gz = encoder.finish().expect("finish");
+        assert!(gz.len() < MAX_SVG_BYTES, "compressed fixture fits input cap");
+        let n = gz.len();
+        gz[n - 4..].copy_from_slice(&4u32.to_le_bytes());
+        assert!(
+            matches!(
+                load_scaled_bytes(&gz, Some("svgz"), 10, 10),
+                Err(ImageError::TooLarge(_))
+            ),
+            "forged ISIZE must not bypass the streamed cap"
+        );
+    }
+
+    #[cfg(feature = "svg")]
+    #[test]
     fn svg_embedded_png_data_uri_renders() {
         let b64 = base64_encode(&png_bytes(4, 4, [10, 20, 200, 255]));
         let svg = format!(
