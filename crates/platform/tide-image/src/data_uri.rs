@@ -101,9 +101,7 @@ pub(crate) fn decode_base64(input: &[u8], max_bytes: usize) -> Result<Vec<u8>, I
             }
         } else {
             if padding > 0 {
-                return Err(ImageError::Unsupported(
-                    "misplaced base64 padding".into(),
-                ));
+                return Err(ImageError::Unsupported("misplaced base64 padding".into()));
             }
             if base64_value(b).is_none() {
                 return Err(ImageError::Unsupported(format!(
@@ -243,7 +241,10 @@ mod tests {
         ));
         // Wholesale whitespace does not count toward the cap.
         let spaced = " TWFu \n".repeat(4);
-        assert_eq!(decode_base64(spaced.as_bytes(), 16).unwrap(), b"ManManManMan");
+        assert_eq!(
+            decode_base64(spaced.as_bytes(), 16).unwrap(),
+            b"ManManManMan"
+        );
         // Misplaced padding is malformed, not accepted.
         assert!(matches!(
             decode_base64(b"TW=u", 16),

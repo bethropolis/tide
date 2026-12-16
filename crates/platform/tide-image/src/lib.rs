@@ -952,7 +952,10 @@ mod tests {
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
         encoder.write_all(&payload).expect("compress");
         let mut gz = encoder.finish().expect("finish");
-        assert!(gz.len() < MAX_SVG_BYTES, "compressed fixture fits input cap");
+        assert!(
+            gz.len() < MAX_SVG_BYTES,
+            "compressed fixture fits input cap"
+        );
         let n = gz.len();
         gz[n - 4..].copy_from_slice(&4u32.to_le_bytes());
         assert!(
@@ -961,6 +964,30 @@ mod tests {
                 Err(ImageError::TooLarge(_))
             ),
             "forged ISIZE must not bypass the streamed cap"
+        );
+    }
+
+    #[cfg(feature = "svg")]
+    #[test]
+    fn svg_doctype_billion_laughs_is_rejected() {
+        // A billion-laughs chain (depth < 10 but exponentially many
+        // references) must be rejected by the XML entity loop
+        // detector as Unsupported rather than expanded.
+        let refs = |name: &str| format!("&{name};").repeat(10);
+        let mut dtd = String::from("<!DOCTYPE svg [<!ENTITY a \"lol\">");
+        for (from, to) in [("a", "b"), ("b", "c"), ("c", "d"), ("d", "e"), ("e", "f")] {
+            dtd.push_str(&format!("<!ENTITY {to} \"{}\">", refs(from)));
+        }
+        dtd.push_str("]>");
+        let svg = format!(
+            "{dtd}<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4\" height=\"4\"><text x=\"0\" y=\"3\">&f;</text></svg>"
+        );
+        assert!(
+            matches!(
+                load_scaled_bytes(svg.as_bytes(), Some("svg"), 10, 10),
+                Err(ImageError::Unsupported(_))
+            ),
+            "billion-laughs entity chain must be rejected, not expanded"
         );
     }
 

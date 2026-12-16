@@ -795,7 +795,14 @@ fn estimate_unit_height(
         }
         UnitKind::Block => {
             let block = &document.blocks[start];
-            match sole_image_height(block, width, image_mode, dims_of, color_scheme, crate::badge::endpoint_host(badge_resolver)) {
+            match sole_image_height(
+                block,
+                width,
+                image_mode,
+                dims_of,
+                color_scheme,
+                crate::badge::endpoint_host(badge_resolver),
+            ) {
                 Some((height, exact)) => (height, exact),
                 None => (
                     estimate_block_height(
@@ -1231,7 +1238,11 @@ pub(crate) fn estimate_rendered_height(
     color_scheme: crate::ColorScheme,
 ) -> usize {
     let _ = table_column_width;
-    let resolved = crate::badge::resolve_pictures(block, color_scheme, crate::badge::endpoint_host(badge_resolver));
+    let resolved = crate::badge::resolve_pictures(
+        block,
+        color_scheme,
+        crate::badge::endpoint_host(badge_resolver),
+    );
     let block = resolved.as_ref();
     let width = width.max(1);
     let (prefix_width, continuation_width) = prefix_widths(block, suppress_quote_prefix);

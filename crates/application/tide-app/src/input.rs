@@ -338,8 +338,10 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             }
         }
         if key.code == KeyCode::F(1) {
-            // F1 help (both modes, either pane).
-            return Ok(self.toggle_help());
+            // F1 opens help (both modes, either pane); while help is
+            // open its handler owns the key (only Esc / overlay
+            // chords close it).
+            return Ok(self.open_help());
         }
         // Invariant guard: focus cannot rest on a hidden sidebar.
         if self.focus == PaneFocus::Explorer && !self.show_explorer {
@@ -641,8 +643,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             EditorAction::CopyLinkDestination => Ok(self.copy_link_destination()),
             // Contextual Ctrl+C: with a selection it copies (the
             // historical behaviour); with nothing selected it is
-            // the quit key. The yank path (`y`) calls `copy_or_cut`
-            // directly and is unaffected.
+            // the quit key.
             EditorAction::Copy => {
                 if self.selection().is_some() {
                     self.copy_or_cut(false)

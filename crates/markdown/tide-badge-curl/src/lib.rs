@@ -5,10 +5,17 @@
 //! `curl` is spawned with an argv vector only:
 //!
 //! ```text
-//! curl --silent --show-error --fail --max-redirs 0 --proto =https \
+//! curl -q --silent --show-error --fail --max-redirs 0 --proto =https \
 //!      --max-time <secs> --max-filesize 65536 \
 //!      --header "Accept: application/json" -- https://<host><json_path>
 //! ```
+//!
+//! `-q` must be the first option: it disables `~/.curlrc`, so a local
+//! curlrc cannot inject `--insecure`/`--output` etc. The child also
+//! runs with a scrubbed environment (only a small allowlist of safe
+//! variables), so proxy/`LD_*`/curl-specific variables cannot weaken
+//! the request. stdout/stderr are read with hard byte caps (child
+//! killed on overflow) rather than trusting `Command::output()`.
 //!
 //! Safety properties, all enforced *before* any process is spawned:
 //! - https only (`--proto =https` and the URL is built by us);
@@ -27,7 +34,8 @@
 
 #![forbid(unsafe_code)]
 
-use std::process::Command;
+use std::io::Read;
+use std::process::{Command, Stdio};
 
 use tide_badge::{parse_color, sanitize_badge_text};
 use tide_badge_api::{BadgeFetcher, FetchError, FetchedBadge};
@@ -37,6 +45,9 @@ use tide_badge_api::{BadgeFetcher, FetchError, FetchedBadge};
 /// cap exists so a hostile/broken endpoint cannot make us buffer or
 /// parse unbounded input.
 pub const MAX_BODY_BYTES: usize = 65_536;
+
+/// Cap on collected curl stderr bytes (display-only error detail).
+const MAX_STDERR_BYTES: usize = 8_192;
 
 /// Default per-fetch timeout in seconds (`--max-time`).
 pub const DEFAULT_TIMEOUT_SECS: u64 = 5;
@@ -116,6 +127,7 @@ impl CurlBadgeFetcher {
     fn base_argv(&self, url: String, accept: Option<&str>) -> Vec<String> {
         let mut argv = vec![
             "curl".to_string(),
+            "-q".to_string(),
             "--silent".to_string(),
             "--show-error".to_string(),
             "--fail".to_string(),
@@ -138,13 +150,32 @@ impl CurlBadgeFetcher {
     }
 
     /// Runs a validated argv and returns the stdout body (shared by
-    /// the JSON and text fetches).
+    /// the JSON and text fetches). The child environment is scrubbed
+    /// to an allowlist, and both streams are read with hard caps so a
+    /// slow/oversized response cannot make us buffer unboundedly even
+    /// if curl's `--max-filesize` is bypassed.
     fn run_curl(&self, argv: &[String]) -> Result<Vec<u8>, FetchError> {
         let Some((program, args)) = argv.split_first() else {
             return Err(FetchError::Failed("empty curl argv".to_string()));
         };
-        let output = match Command::new(program).args(args).output() {
-            Ok(o) => o,
+        let mut command = Command::new(program);
+        command
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env_clear();
+        // Preserve only what curl genuinely needs (program lookup,
+        // home-independent default paths, and system CA overrides
+        // some distributions rely on). Proxy variables, LD_* and
+        // CURL_* environment configuration are deliberately dropped.
+        for name in ["PATH", "HOME", "TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR"] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+        let mut child = match command.spawn() {
+            Ok(child) => child,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Err(FetchError::Failed("curl not found".to_string()));
             }
@@ -152,20 +183,53 @@ impl CurlBadgeFetcher {
                 return Err(FetchError::Failed(format!("failed to run curl: {e}")));
             }
         };
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        // Drain stderr on a helper thread while stdout is read with
+        // the cap below, so a chatty stderr can never fill its pipe
+        // and deadlock the child.
+        let stderr_handle = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(stderr) = stderr {
+                let _ = stderr
+                    .take((MAX_STDERR_BYTES + 1) as u64)
+                    .read_to_end(&mut buf);
+            }
+            buf
+        });
+        let mut body = Vec::new();
+        let read_result = match stdout {
+            Some(mut stdout) => stdout
+                .by_ref()
+                .take((MAX_BODY_BYTES + 1) as u64)
+                .read_to_end(&mut body),
+            None => Ok(0),
+        };
+        if read_result.is_err() || body.len() > MAX_BODY_BYTES {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stderr_handle.join();
+            return Err(if body.len() > MAX_BODY_BYTES {
+                FetchError::Failed("response too large".to_string())
+            } else {
+                FetchError::Failed("failed to read curl stdout".to_string())
+            });
+        }
+        let status = child
+            .wait()
+            .map_err(|e| FetchError::Failed(format!("failed to wait for curl: {e}")))?;
+        let stderr = stderr_handle.join().unwrap_or_default();
+        if !status.success() {
+            let stderr = String::from_utf8_lossy(&stderr);
             let detail = sanitize_badge_text(stderr.trim());
             let detail: String = detail.chars().take(200).collect();
             return Err(FetchError::Failed(if detail.is_empty() {
-                format!("curl exited with {}", output.status)
+                format!("curl exited with {status}")
             } else {
-                format!("curl exited with {}: {detail}", output.status)
+                format!("curl exited with {status}: {detail}")
             }));
         }
-        if output.stdout.len() > MAX_BODY_BYTES {
-            return Err(FetchError::Failed("response too large".to_string()));
-        }
-        Ok(output.stdout)
+        Ok(body)
     }
 }
 
@@ -345,6 +409,7 @@ mod tests {
             argv,
             [
                 "curl",
+                "-q",
                 "--silent",
                 "--show-error",
                 "--fail",
@@ -484,6 +549,7 @@ mod tests {
             argv,
             [
                 "curl",
+                "-q",
                 "--silent",
                 "--show-error",
                 "--fail",
@@ -520,6 +586,25 @@ mod tests {
                 "fetch_text must reject pre-spawn host={host:?} path={path:?}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_curl_caps_oversized_stdout_without_buffering_it_all() {
+        // Defense-in-depth: even if the spawned helper ignores
+        // --max-filesize and emits more than the cap, run_curl stops
+        // reading at MAX_BODY_BYTES + 1, kills it, and reports the
+        // body as too large instead of buffering unbounded output.
+        let f = fetcher();
+        let argv = vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "head -c 200000 /dev/zero".to_string(),
+        ];
+        assert!(matches!(
+            f.run_curl(&argv),
+            Err(FetchError::Failed(ref why)) if why.contains("too large")
+        ));
     }
 
     #[test]

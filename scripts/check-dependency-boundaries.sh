@@ -21,4 +21,15 @@ check_absent 'ignore::' 'tide-walker-ignore'
 check_absent 'nucleo::' 'tide-search-nucleo'
 check_absent 'notify::' 'tide-watch-notify'
 check_absent 'arboard::' 'tide-clipboard-arboard'
+# New providers documented in docs/architecture/dependency-rules.md:
+# tide-badge-curl is the sole curl provider and is selected only by
+# the tide-bootstrap composition root; resvg stays inside tide-image's
+# svg feature; serde_json is only for badge JSON parsing; flate2 only
+# for capped SVGZ streaming.
+if grep -R -n --include='*.rs' -E '(^|[^A-Za-z0-9_])tide_badge_curl::' crates/ --exclude-dir=tide-badge-curl --exclude-dir=tide-bootstrap --exclude-dir=tests; then
+  echo "Boundary violation: tide_badge_curl:: outside tide-badge-curl/tide-bootstrap (composition root)"; exit 1
+fi
+check_absent 'resvg::' 'tide-image'
+check_absent 'serde_json::' 'tide-badge-curl'
+check_absent 'flate2::' 'tide-image'
 echo "Dependency boundaries passed."

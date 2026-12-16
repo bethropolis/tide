@@ -38,6 +38,12 @@ SVG rendering (approved 2026-12-13, see `docs/plans/svg-support.md`):
   for parsing embedded data URIs; Tide's own code takes no
   `base64` dependency — `tide-image` ships a tiny capped RFC 4648
   decoder (`src/data_uri.rs`) for the paths Tide controls.
+- `flate2` 1: streaming gzip for capped `.svgz` decompression in
+  `tide-image` (same optional `svg` feature). usvg's whole-buffer
+  `decompress_svgz` allocates before a post-check and can be fooled by
+  a forged ISIZE trailer; Tide reads the gzip stream through a
+  `take(cap + 1)` limiter instead. No other crate depends on
+  `flate2` directly (enforced by `scripts/check-dependency-boundaries.sh`).
 
 Badge fetching (approved 2026-12-13, see `docs/plans/badges-and-html-headers.md` §4/§5):
 - `serde_json` 1: parses the small dynamic-badge JSON documents

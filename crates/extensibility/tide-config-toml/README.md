@@ -23,7 +23,7 @@ treat an absent key as "keep the base value".
 `[editor] copy_on_select` (default **true** via `DEFAULT_COPY_ON_SELECT`, so
 files without the key parse as `true`) makes finishing a mouse selection copy
 it automatically; set `copy_on_select = false` to require an explicit
-`Ctrl+C`/`y`. `render`/`save` write the key like the other known keys, and the
+`Ctrl+C`. `render`/`save` write the key like the other known keys, and the
 overlay loaders treat an absent key as "keep the base value".
 
 `[editor] svg_background` (default `"theme"` via `DEFAULT_SVG_BACKGROUND`) is always

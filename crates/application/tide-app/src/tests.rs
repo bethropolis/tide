@@ -4503,7 +4503,11 @@ fn broken_image_is_negative_cached_until_file_changes() {
         Err("nope".to_string())
     });
     let mut app = bound_image_app(&dir, "![a](pic.png)\n").with_image_loader(failing_loader);
-    assert_eq!(image_loader_calls(&counter), 1, "first refresh tries decode");
+    assert_eq!(
+        image_loader_calls(&counter),
+        1,
+        "first refresh tries decode"
+    );
     assert!(first_image_slot_is_card(&app));
     // A second refresh must not re-decode the same broken bytes.
     app.handle_event(key(KC::Right)).expect("move");

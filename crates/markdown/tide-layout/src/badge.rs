@@ -169,9 +169,9 @@ pub(crate) fn resolve_pictures<'a>(
         }
         let (_, _, _, link) = picture_candidates(span);
         let chosen = picture_destination(span, scheme);
-        let is_badge = chosen.as_deref().is_some_and(|url| {
-            tide_badge::parse_badge_url(url, endpoint_host).is_some()
-        });
+        let is_badge = chosen
+            .as_deref()
+            .is_some_and(|url| tide_badge::parse_badge_url(url, endpoint_host).is_some());
         if is_badge {
             span.kind = InlineKind::Badge;
             span.label = chosen;

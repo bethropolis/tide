@@ -223,12 +223,25 @@ fn remap_under_root(path: &Path, root: &Path) -> Option<PathBuf> {
         return Some(path.to_path_buf());
     }
     let canonical_root = root.canonicalize().ok()?;
-    let canonical_path = path.canonicalize().ok()?;
-    let rel = canonical_path.strip_prefix(&canonical_root).ok()?;
-    if rel.as_os_str().is_empty() {
-        Some(root.to_path_buf())
+    if let Ok(canonical_path) = path.canonicalize() {
+        let rel = canonical_path.strip_prefix(&canonical_root).ok()?;
+        return if rel.as_os_str().is_empty() {
+            Some(root.to_path_buf())
+        } else {
+            Some(root.join(rel))
+        };
+    }
+    // The path no longer exists (Removed/rename-away cannot
+    // canonicalize): canonicalize its parent and re-join the file
+    // name so a relatively-rooted tree still maps the deletion.
+    let name = path.file_name()?;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty())?;
+    let canonical_parent = parent.canonicalize().ok()?;
+    let rel_parent = canonical_parent.strip_prefix(&canonical_root).ok()?;
+    if rel_parent.as_os_str().is_empty() {
+        Some(root.join(name))
     } else {
-        Some(root.join(rel))
+        Some(root.join(rel_parent).join(name))
     }
 }
 
@@ -674,6 +687,16 @@ fn pump_render_requests(
     if disconnected {
         *request_tx = None;
         *result_rx = None;
+        // A request already sent to the dead worker is gone: recover
+        // synchronously instead of leaving the stale frame wedged.
+        match app.recover_lost_render() {
+            Ok(true) => applied = true,
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(error = %error, "render worker-death recovery failed (continuing)");
+                applied = true;
+            }
+        }
     }
     forward_render_request(app, request_tx, result_rx, pending, config);
     applied
@@ -1548,6 +1571,29 @@ mod tests {
         );
         assert_eq!(actions.files_removed, [from]);
         assert_eq!(actions.files_created, vec![to]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watcher_removed_path_maps_under_noncanonical_root() {
+        use tide_watch_api::WatchKind;
+        let dir = config_temp_dir("watcher-remove-relative");
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).expect("mkdir sub");
+        // A lexical root (not equal to its canonical form) makes
+        // strip_prefix fail for the absolute watcher path; the
+        // removed file cannot canonicalize (it is gone), so mapping
+        // must fall back to canonicalizing its parent.
+        let lexical_root = sub.join("..");
+        let gone = sub.join("gone.md");
+        let actions = watcher_actions(
+            &[watch_ev(WatchKind::Removed, &[gone.as_path()])],
+            &lexical_root,
+            None,
+        );
+        assert!(!actions.dirs_to_invalidate.is_empty(), "{actions:?}");
+        assert_eq!(actions.files_removed.len(), 1, "{actions:?}");
+        assert!(actions.files_removed[0].ends_with("gone.md"), "{actions:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

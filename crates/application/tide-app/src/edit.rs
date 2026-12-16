@@ -312,7 +312,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// `Copied N chars` status is shown then. No-op when the config
     /// disables it or there is no selection. Keyboard selections never
     /// reach this helper — only a mouse release does — so they keep
-    /// requiring an explicit `Ctrl+C`/`y`. Copying is always allowed,
+    /// requiring an explicit `Ctrl+C`. Copying is always allowed,
     /// including from a read-only file (like `Ctrl+C`), so no
     /// read-only guard applies.
     pub(crate) fn auto_copy_selection(&mut self) {
@@ -866,11 +866,11 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// the cursor, advances one line, or materializes one unit.
     fn move_visual_windowed(&mut self, delta_lines: isize) {
         self.ensure_cursor_materialized();
-        let Some(pos) = position_of_source_snapped(&self.model, self.cursor) else {
+        let Some(mut pos) = position_of_source_snapped(&self.model, self.cursor) else {
             return;
         };
         let sign = delta_lines.signum();
-        let total = self.virtual_line_count();
+        let mut total = self.virtual_line_count();
         let mut target = pos.line as isize + delta_lines;
         let mut guard = total.saturating_add(2);
         while target >= 0 && (target as usize) < total {
@@ -886,9 +886,17 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                 .is_some_and(|unit| !self.materialized_units.contains(&unit));
             if unmaterialized {
                 self.materialize_unit_at_line(line);
-                // The refresh rebuilt the model/index around the
-                // target unit; re-test the same line against the
-                // fresh slice (its absolute line is unchanged).
+                // The refresh may refine inexact unit heights above
+                // the target, shifting absolute line numbers. Re-anchor
+                // on the cursor's fresh position instead of trusting
+                // the pre-refresh `line` ("absolute line unchanged"
+                // only holds when no estimate above changed).
+                let Some(fresh) = position_of_source_snapped(&self.model, self.cursor) else {
+                    return;
+                };
+                pos = fresh;
+                total = self.virtual_line_count();
+                target = pos.line as isize + delta_lines;
                 continue;
             }
             if let Some(byte) = source_at(

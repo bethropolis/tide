@@ -83,17 +83,6 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         Action::Redraw
     }
 
-    /// Opens the help overlay (F1; while open the help handler owns
-    /// keys and only Esc closes it).
-    pub(crate) fn toggle_help(&mut self) -> Action {
-        if self.help.is_some() {
-            self.help = None;
-            Action::Redraw
-        } else {
-            self.open_help()
-        }
-    }
-
     /// Row count of the static help table.
     pub(crate) fn help_row_count(&self) -> usize {
         HELP_ROWS.len()

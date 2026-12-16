@@ -364,15 +364,15 @@ pub struct App<B: TextBuffer, P: MarkdownParser> {
     /// Outline picker state while open (Ctrl+O, modal like the
     /// palette).
     pub(crate) outline: Option<OutlineState>,
-    /// Find-bar state while open (`/` in Normal or Ctrl+F anywhere in
-    /// the document).
+    /// Find-bar state while open (`Ctrl+F` anywhere; it moves focus
+    /// to the document pane first).
     pub(crate) find: Option<FindState>,
     /// New-file / Save-As prompt state while open (`Ctrl+N`, or
     /// `Ctrl+S` on an unnamed buffer); modal and mutually exclusive
     /// with the palette, outline and find bar.
     pub(crate) newfile: Option<NewFileState>,
-    /// Help-overlay state while open (`F1` in
-    /// Normal); modal and mutually exclusive with the palette,
+    /// Help-overlay state while open (`F1` in either mode and either
+    /// pane); modal and mutually exclusive with the palette,
     /// outline, find bar and new-file prompt (see `help` module).
     pub(crate) help: Option<HelpState>,
     /// Last accepted find query, repeated by Normal-mode `n`/`N`.

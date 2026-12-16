@@ -26,7 +26,7 @@
 //! It defaults to `true` ([`DEFAULT_COPY_ON_SELECT`]), so finishing a
 //! mouse selection (drag or Shift+click release) copies it to the yank
 //! buffer and clipboard automatically ("highlight = copy"); set
-//! `editor.copy_on_select = false` to require an explicit `Ctrl+C`/`y`.
+//! `editor.copy_on_select = false` to require an explicit `Ctrl+C`.
 //!
 //! `image_mode` likewise needs no validation: recognised values are
 //! `auto` (the default), `halfblock`, and `card`; unknown values are
@@ -298,7 +298,7 @@ pub struct EditorConfig {
     /// release with a non-empty selection) automatically copies it to
     /// the yank buffer and the clipboard provider. Default
     /// [`DEFAULT_COPY_ON_SELECT`] (`true`). Keyboard selections never
-    /// auto-copy; they keep the explicit `Ctrl+C`/`y` path.
+    /// auto-copy; they keep the explicit `Ctrl+C` path.
     #[serde(default = "default_copy_on_select")]
     pub copy_on_select: bool,
     /// Image rendering mode: `"auto"`, `"halfblock"`, or `"card"`.

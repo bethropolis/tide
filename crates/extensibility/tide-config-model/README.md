@@ -15,7 +15,7 @@ without one to avoid tofu placeholders.
 `DEFAULT_COPY_ON_SELECT`, so documents without the key parse as `true`)
 makes finishing a mouse selection copy it automatically ("highlight =
 copy"); set `[editor] copy_on_select = false` to require an explicit
-`Ctrl+C`/`y`. Like `file_icons`, it needs no validation.
+`Ctrl+C`. Like `file_icons`, it needs no validation.
 
 `image_mode` (`editor.image_mode`, default `"auto"` via `DEFAULT_IMAGE_MODE`) selects
 image rendering: `"auto"`, `"halfblock"`, or `"card"`; unknown values are treated as

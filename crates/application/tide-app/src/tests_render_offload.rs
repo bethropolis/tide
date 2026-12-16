@@ -171,6 +171,47 @@ fn apply_with_stale_id_dropped_then_current_applies() {
 }
 
 #[test]
+fn apply_with_stale_badge_epoch_dropped() {
+    let mut app = make_app("# hi");
+    let request = submit_and_drain(&mut app);
+    let revision = app.buffer.revision();
+    app.badges.epoch = app.badges.epoch.saturating_add(1);
+    let stale = RenderResult {
+        request_id: request.request_id,
+        revision,
+        result: Ok(outcome_for("# hi", revision, 0)),
+    };
+    assert!(!app.apply_render_result(stale).expect("apply"));
+    assert_eq!(app.render_stats().dropped_stale, 1);
+    assert_eq!(app.render_stats().applied, 0);
+}
+
+#[test]
+fn recover_lost_render_force_syncs_only_for_sent_request() {
+    let mut app = make_enabled_app(&large_markdown());
+    // Request still sitting unsent in the outbox: nothing lost yet,
+    // recovery must not fire (the pump respawns and resends it).
+    let source: Arc<str> = Arc::from(app.buffer_text());
+    app.submit_render(app.buffer.revision(), source, LayoutOptions::new(40));
+    assert!(!app.recover_lost_render().expect("recover"), "unsent kept");
+
+    // Once drained (sent to a worker that then dies), recovery runs
+    // one synchronous refresh and clears pending.
+    let _ = app.drain_render_request().expect("drain");
+    let before = app.render_stats().forced_sync;
+    assert!(
+        app.recover_lost_render().expect("recover"),
+        "sent recovered"
+    );
+    assert_eq!(app.render_stats().forced_sync, before + 1);
+    assert_eq!(app.model.revision, app.buffer.revision());
+    assert!(
+        !app.recover_lost_render().expect("recover"),
+        "pending cleared"
+    );
+}
+
+#[test]
 fn apply_with_stale_revision_dropped() {
     let mut app = make_app("# hi");
     let request = submit_and_drain(&mut app);

@@ -340,8 +340,7 @@ impl BadgeState {
             return false;
         };
         let now = self.now_secs();
-        entry.fetched_at <= now
-            && now.saturating_sub(entry.fetched_at) < MIN_BADGE_REFETCH_SECS
+        entry.fetched_at <= now && now.saturating_sub(entry.fetched_at) < MIN_BADGE_REFETCH_SECS
     }
 
     /// Enforces the in-memory bounds on `specs`, `cache_entries`,
@@ -398,8 +397,7 @@ impl BadgeState {
         self.cache_dirty_successes = self.cache_dirty_successes.saturating_add(1);
         let now = self.now_secs();
         self.cache_dirty_successes >= BADGE_PERSIST_EVERY_N_SUCCESSES
-            || now.saturating_sub(self.cache_last_persisted_at)
-                >= BADGE_PERSIST_INTERVAL_SECS
+            || now.saturating_sub(self.cache_last_persisted_at) >= BADGE_PERSIST_INTERVAL_SECS
     }
 
     /// Marks the cache clean after a persist attempt.
@@ -760,9 +758,7 @@ fn serialize_badge_cache(entries: &[BadgeCacheEntry]) -> String {
                 out.push_str(&format!("color = \"{r:02x}{g:02x}{b:02x}\"\n"));
             }
             if let Some((r, g, b)) = entry.label_color {
-                out.push_str(&format!(
-                    "label_color = \"{r:02x}{g:02x}{b:02x}\"\n"
-                ));
+                out.push_str(&format!("label_color = \"{r:02x}{g:02x}{b:02x}\"\n"));
             }
             out.push_str(&format!("fetched_at = {}\n\n", entry.fetched_at));
         }
@@ -1025,7 +1021,11 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                 continue;
             }
             if self.badges.inflight.get(&request.key) == Some(&request.request_id)
-                && !self.badges.outbox.iter().any(|queued| queued.request_id == request.request_id)
+                && !self
+                    .badges
+                    .outbox
+                    .iter()
+                    .any(|queued| queued.request_id == request.request_id)
             {
                 requeue.push(request.clone());
             }
@@ -1480,10 +1480,14 @@ mod tests {
             clock_override: Some(1000),
             ..BadgeState::default()
         };
-        state.cache_entries.insert("k".to_string(), entry("k", "v", 9999));
+        state
+            .cache_entries
+            .insert("k".to_string(), entry("k", "v", 9999));
         assert!(!state.badges_fresh("k"), "far-future entry is stale");
         // Within skew is still fresh.
-        state.cache_entries.insert("k2".to_string(), entry("k2", "v", 1100));
+        state
+            .cache_entries
+            .insert("k2".to_string(), entry("k2", "v", 1100));
         assert!(state.badges_fresh("k2"), "small clock skew tolerated");
         let path = temp_cache_path("future").join("badges.toml");
         std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
@@ -1503,7 +1507,9 @@ mod tests {
             clock_override: Some(1000),
             ..BadgeState::default()
         };
-        state.cache_entries.insert("k".to_string(), entry("k", "v", 1000));
+        state
+            .cache_entries
+            .insert("k".to_string(), entry("k", "v", 1000));
         state.specs.insert("k".to_string(), BadgeSpec::new("v"));
         assert!(!state.badges_fresh("k"), "TTL 0: always stale on TTL test");
         assert!(
@@ -1522,20 +1528,35 @@ mod tests {
         let mut state = BadgeState::default();
         for i in 0..(MAX_BADGE_CACHE_ENTRIES + 20) {
             let key = format!("https://img.shields.io/x{i}");
-            state.cache_entries.insert(key.clone(), entry(&key, "m", i as u64));
+            state
+                .cache_entries
+                .insert(key.clone(), entry(&key, "m", i as u64));
             state.specs.insert(key, BadgeSpec::new("m"));
         }
         state.enforce_bounds();
         assert_eq!(state.cache_entries.len(), MAX_BADGE_CACHE_ENTRIES);
         assert_eq!(state.specs.len(), MAX_BADGE_CACHE_ENTRIES);
-        assert!(!state.cache_entries.contains_key("https://img.shields.io/x0"));
-        assert!(state.cache_entries.contains_key("https://img.shields.io/x19") == false
-            || state.cache_entries.len() == MAX_BADGE_CACHE_ENTRIES);
+        assert!(
+            !state
+                .cache_entries
+                .contains_key("https://img.shields.io/x0")
+        );
+        assert!(
+            state
+                .cache_entries
+                .contains_key("https://img.shields.io/x19")
+                == false
+                || state.cache_entries.len() == MAX_BADGE_CACHE_ENTRIES
+        );
     }
 
     #[test]
     fn label_color_roundtrips_through_disk_cache() {
-        let mut e = entry("https://github.com/o/r/actions/workflows/ci/badge.svg", "pass", 100);
+        let mut e = entry(
+            "https://github.com/o/r/actions/workflows/ci/badge.svg",
+            "pass",
+            100,
+        );
         e.label_color = Some((0x55, 0x55, 0x55));
         let text = serialize_badge_cache(&[e]);
         assert!(text.contains("label_color = \"555555\""), "{text}");

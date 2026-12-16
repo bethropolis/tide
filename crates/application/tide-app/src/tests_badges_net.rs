@@ -334,8 +334,8 @@ fn b_toggle_only_acts_while_help_open() {
     );
 
     // Open help (F1), press b: flips to off.
-    let ctrl_g = TerminalEvent::Key(KE::press(KC::F(1), Modifiers::from_bits(0)));
-    assert_eq!(app.handle_event(ctrl_g).expect("open help"), Action::Redraw);
+    let f1 = TerminalEvent::Key(KE::press(KC::F(1), Modifiers::from_bits(0)));
+    assert_eq!(app.handle_event(f1).expect("open help"), Action::Redraw);
     assert!(app.is_help_open());
     app.handle_event(key(KC::Char('b'))).expect("b in help");
     assert_eq!(app.badges_mode(), BadgesMode::Off);
@@ -379,8 +379,8 @@ fn b_toggle_persists_workspace_mode_when_wired() {
         Vec::new(),
         Some(ws_path.clone()),
     );
-    let ctrl_g = TerminalEvent::Key(KE::press(KC::F(1), Modifiers::from_bits(0)));
-    app.handle_event(ctrl_g).expect("open help");
+    let f1 = TerminalEvent::Key(KE::press(KC::F(1), Modifiers::from_bits(0)));
+    app.handle_event(f1).expect("open help");
     app.handle_event(key(KC::Char('b'))).expect("b in help");
     assert_eq!(app.badges_mode(), BadgesMode::Off);
     let restored = tide_workspace::load_restored_workspace(&ws_path)
@@ -440,14 +440,21 @@ fn toggle_off_retracts_forwarded_result() {
     app.handle_event(f1).expect("open help");
     app.handle_event(key(KC::Char('b'))).expect("b in help");
     assert_eq!(app.badges_mode(), BadgesMode::Off);
-    assert!(!app.apply_badge_result(ok_result(&reqs[0], "tag", "v9")), "forwarded result dropped");
+    assert!(
+        !app.apply_badge_result(ok_result(&reqs[0], "tag", "v9")),
+        "forwarded result dropped"
+    );
     // Toggling back on re-enqueues on the next refresh.
     app.handle_event(key(KC::Char('b'))).expect("b back on");
     assert_eq!(app.badges_mode(), BadgesMode::Strict);
     app.handle_event(key(KC::Esc)).expect("close help");
     nudge(&mut app);
     let reqs2 = app.drain_badge_requests();
-    assert_eq!(reqs2.len(), 1, "re-enqueued after toggle back on: {reqs2:?}");
+    assert_eq!(
+        reqs2.len(),
+        1,
+        "re-enqueued after toggle back on: {reqs2:?}"
+    );
 }
 
 #[test]

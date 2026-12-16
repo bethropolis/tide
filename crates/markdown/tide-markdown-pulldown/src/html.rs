@@ -375,9 +375,7 @@ fn decode_text(input: &str, base: usize) -> Vec<(String, usize, usize)> {
     let mut char_index = 0usize;
     for (byte_start, grapheme) in decoded.grapheme_indices(true) {
         let byte_end = byte_start + grapheme.len();
-        while char_index + 1 < char_ranges.len()
-            && char_ranges[char_index + 1].0 < byte_end
-        {
+        while char_index + 1 < char_ranges.len() && char_ranges[char_index + 1].0 < byte_end {
             char_index += 1;
         }
         // `char_ranges[char_index]` is the last char starting before
@@ -448,7 +446,10 @@ impl Builder {
         // (pathological nesting only; normal nesting is far below
         // the cap and unaffected). New opens past the cap are
         // dropped entirely at their push sites.
-        let skip = self.inline_stack.len().saturating_sub(MAX_COPIED_INLINE_OPENS);
+        let skip = self
+            .inline_stack
+            .len()
+            .saturating_sub(MAX_COPIED_INLINE_OPENS);
         for open in self.inline_stack.iter_mut().skip(skip) {
             open.text.push_str(grapheme);
         }
@@ -633,7 +634,13 @@ const MAX_COPIED_INLINE_OPENS: usize = 32;
 fn sanitise_placeholder_src(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
-        .filter(|c| !is_forbidden_text_char(*c) && !c.is_control() && *c != '[' && *c != ']' && *c != '\u{1f}')
+        .filter(|c| {
+            !is_forbidden_text_char(*c)
+                && !c.is_control()
+                && *c != '['
+                && *c != ']'
+                && *c != '\u{1f}'
+        })
         .collect();
     let mut truncated: Vec<char> = cleaned.chars().take(48).collect();
     if cleaned.chars().count() > 48 {

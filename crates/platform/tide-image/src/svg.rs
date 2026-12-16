@@ -132,8 +132,8 @@ fn font_resolver(source: &[u8]) -> &'static resvg::usvg::FontdbResolver {
 #[cfg(feature = "svg")]
 fn gunzip_capped(bytes: &[u8]) -> Result<Vec<u8>, ImageError> {
     use std::io::Read;
-    let mut limited = flate2::read::GzDecoder::new(bytes)
-        .take(MAX_SVG_DECOMPRESSED_BYTES as u64 + 1);
+    let mut limited =
+        flate2::read::GzDecoder::new(bytes).take(MAX_SVG_DECOMPRESSED_BYTES as u64 + 1);
     let mut decompressed = Vec::new();
     limited
         .read_to_end(&mut decompressed)

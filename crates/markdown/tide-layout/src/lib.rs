@@ -1135,7 +1135,11 @@ fn pending_image_slot(
         return None;
     }
     // A sole `<picture>` slots by its scheme-resolved candidate.
-    let resolved = crate::badge::resolve_pictures(block, opts.color_scheme, crate::badge::endpoint_host(opts.badge_resolver.as_deref()));
+    let resolved = crate::badge::resolve_pictures(
+        block,
+        opts.color_scheme,
+        crate::badge::endpoint_host(opts.badge_resolver.as_deref()),
+    );
     let block = resolved.as_ref();
     let span = block.inlines.first()?;
     if block.inlines.len() != 1 || span.kind != InlineKind::Image || block.text != span.text {

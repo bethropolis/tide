@@ -285,7 +285,11 @@ pub(crate) fn rendered_lines(
     // `<picture>` spans resolve here (theme choice by scheme) so
     // every rendered path — including table cells — sees plain
     // Badge/Image spans.
-    let resolved = crate::badge::resolve_pictures(block, opts.color_scheme, crate::badge::endpoint_host(opts.badge_resolver.as_deref()));
+    let resolved = crate::badge::resolve_pictures(
+        block,
+        opts.color_scheme,
+        crate::badge::endpoint_host(opts.badge_resolver.as_deref()),
+    );
     let block = resolved.as_ref();
     let width = opts.width.max(1);
     // Base body style: headings keep headingN even inside a quote,

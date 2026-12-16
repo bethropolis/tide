@@ -119,8 +119,8 @@ The bound path's extension decides how the app treats it
   created by typing and saving. Code files carry no Markdown
   document semantics at all: the outline reports itself unavailable
   (no `#` comment lines as headings), and details folding, task
-  toggling, link activation/copy and the code-block yank have
-  nothing to act on. Navigation, selections, find, palette and
+  toggling, link activation/copy and code-block copy actions
+  have nothing to act on. Navigation, selections, find, palette and
   explorer remain available. Undo/redo need no guard for genuinely
   read-only files because opening a file clears history (a newly
   created code file's edits undo normally until it is reopened).

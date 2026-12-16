@@ -118,7 +118,7 @@ What the running app actually consumes today:
 - `editor.copy_on_select` (default `true`): releasing a mouse drag (or
   Shift+click) with a non-empty selection copies it to the yank buffer
   and clipboard (`Copied N chars`); set `false` to copy only via
-  `Ctrl+C`/`y`. Keyboard selections never auto-copy.
+  `Ctrl+C`. Keyboard selections never auto-copy.
 - `editor.max_markdown_bytes` (default 16777216, 16 MiB; `0` is a
   validation error) caps rich Markdown rendering: a larger Markdown
   file opens as plain, read-only source with a status hint naming the
@@ -320,7 +320,7 @@ picker is modal.
 
 Clicking a drawn heading jumps to it; the wheel moves the selection.
 
-### Find bar — `/` (Normal) or Ctrl+F opens
+### Find bar — Ctrl+F opens (document pane)
 
 Typing filters the buffer live: all matches are highlighted, the current
 one distinctly. Highlighting never touches your selection (the selection

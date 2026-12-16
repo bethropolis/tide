@@ -13,7 +13,7 @@
 //! - `[editor] copy_on_select` defaults to `true`
 //!   ([`tide_config_model::DEFAULT_COPY_ON_SELECT`]), so finishing a
 //!   mouse selection copies it automatically; set `copy_on_select =
-//!   false` to require an explicit `Ctrl+C`/`y`. Like `file_icons`, any
+//!   false` to require an explicit `Ctrl+C`. Like `file_icons`, any
 //!   `bool` is meaningful and needs no validation.
 //! - `[editor] max_markdown_bytes` defaults to 16 MiB
 //!   ([`tide_config_model::DEFAULT_MAX_MARKDOWN_BYTES`]); larger Markdown

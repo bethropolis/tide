@@ -505,11 +505,7 @@ mod tests {
         assert_eq!(theme.style(sn::KEYWORD).foreground, Some((205, 185, 245)));
         assert_eq!(theme.style(sn::STRING).foreground, Some((170, 216, 166)));
         let comment = theme.style(sn::COMMENT);
-        assert!(
-            comment
-                .attributes
-                .contains(Attributes::ITALIC)
-        );
+        assert!(comment.attributes.contains(Attributes::ITALIC));
         assert_eq!(theme.style(sn::NUMBER).foreground, Some((240, 201, 228)));
         assert_eq!(theme.style(sn::FUNCTION).foreground, Some((150, 182, 235)));
         assert_eq!(theme.style(sn::TYPE).foreground, Some((241, 224, 182)));

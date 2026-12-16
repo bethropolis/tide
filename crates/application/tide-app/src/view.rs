@@ -796,7 +796,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         // (driven by `source`
         // alone), and every Markdown-semantic consumer — outline
         // headings, `<details>` folding, task toggles, link
-        // activation/copy, code-block yank — would otherwise misfire
+        // activation/copy, code-block copy actions — would otherwise misfire
         // on ordinary source text (`# comment`, `[x](y)` in a string,
         // fenced-looking lines). An empty block list neutralises all
         // of them at once; selection, find and cursor movement are
@@ -1408,6 +1408,25 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// model, and resets the status to the default only when the
     /// caller left the submitted status untouched — a transient
     /// status set meanwhile is preserved.
+    /// Recovers when the off-thread render worker disappears while
+    /// a submitted request was in flight (its result channel
+    /// disconnected before the request answered): the drained
+    /// request is lost and would otherwise leave the stale frame and
+    /// `pending_render` wedged (only a later edit would resubmit, and
+    /// continuous typing keeps resetting the lag budget). Clears the
+    /// pending render and recomputes synchronously. Returns `false`
+    /// when nothing was lost (no pending render, or the request is
+    /// still sitting unsent in the outbox for a respawned worker).
+    pub fn recover_lost_render(&mut self) -> Result<bool, AppError> {
+        if self.pending_render.is_none() || self.render_outbox.is_some() {
+            return Ok(false);
+        }
+        self.pending_render = None;
+        self.render_stats.forced_sync = self.render_stats.forced_sync.saturating_add(1);
+        self.refresh_force_sync()?;
+        Ok(true)
+    }
+
     pub fn apply_render_result(&mut self, result: RenderResult) -> Result<bool, AppError> {
         let Some(pending) = self.pending_render.clone() else {
             self.render_stats.dropped_stale = self.render_stats.dropped_stale.saturating_add(1);
