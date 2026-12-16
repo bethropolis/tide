@@ -103,8 +103,8 @@ What the running app actually consumes today:
   (violet accent, no new chrome): Tide keeps your terminal's
   background for the document, painting surfaces only for the
   sidebar, status line, and overlays. Landed palette anchors —
-  accent `#B4A0F5`, border `#45435F`, sidebar surface `#181825`,
-  selection `#393053`, code `#242236`; muted is `#6C7086`.
+  accent `#B4A0F5`, border `#76748F`, sidebar surface `#181825`,
+  selection `#393053`, code `#242236`; muted is `#8C91AA`.
   `surface`/`sidebar_bg` share one field this wave and
   `overlay_border` takes the border colour. See
   `crates/markdown/tide-theme/README.md` for the palette.

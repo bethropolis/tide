@@ -70,18 +70,18 @@ fn build(name: &str, p: &Palette) -> Theme {
         (n::TEXT, fg(p.text)),
         // Heading ladder (plan §B): H1 strong violet bold, H2 accent
         // bold, H3 the lighter/desaturated purple tier at regular
-        // weight, H4 body text bold, H5 secondary bold, H6 secondary
-        // dimmed. H6 uses `secondary` + DIM rather than the brief's
-        // decorative `muted` (#6C7086, ~3.4:1 on the dark base) so
-        // headings keep the 4.5:1 floor (see contrast tests).
+        // weight, H4 body text bold, H5 secondary bold, H6 the
+        // readable secondary tier at regular weight (no DIM:
+        // a dimmed secondary falls below the 4.5:1 text floor once
+        // terminal DIM rendering is accounted for).
         (n::HEADING1, fga(p.accent2, bold)),
         (n::HEADING2, fga(p.accent, bold)),
         (n::HEADING3, fg(p.purple)),
         (n::HEADING4, fga(p.text, bold)),
         (n::HEADING5, fga(p.secondary, bold)),
-        (n::HEADING6, fga(p.secondary, dim)),
+        (n::HEADING6, fg(p.secondary)),
         (n::CODE, fg(p.green)),
-        (n::SOURCE, fga(p.text, dim)),
+        (n::SOURCE, fg(p.text)),
         (n::BLOCKQUOTE, fga(p.muted, italic)),
         (n::LIST_MARKER, fg(p.accent)),
         // Per-depth unordered-list marker ladder: layout emits
@@ -145,7 +145,7 @@ fn build(name: &str, p: &Palette) -> Theme {
         (n::OVERLAY_BORDER, fg(p.border)),
         (n::KEYWORD, fga(p.purple, bold)),
         (n::STRING, fg(p.green)),
-        (n::COMMENT, fga(p.muted, italic | dim)),
+        (n::COMMENT, fga(p.muted, italic)),
         (n::NUMBER, fg(p.pink)),
         (n::FUNCTION, fg(p.blue)),
         (n::TYPE, fg(p.yellow)),
@@ -204,7 +204,7 @@ fn build(name: &str, p: &Palette) -> Theme {
         (n::EXPLORER_DIR, fga(p.accent, bold)),
         (n::EXPLORER_ACTIVE_FILE, fga(p.purple, bold)),
         (n::EXPLORER_MODIFIED, fga(p.yellow, bold)),
-        (n::EXPLORER_GUIDE, fga(p.muted, dim)),
+        (n::EXPLORER_GUIDE, fga(p.muted, italic)),
         // Subtle accent-tinted hover wash: `hover_bg`, the
         // midpoint of the sidebar surface and the selection
         // wash, deliberately distinct from `selection_bg` /
@@ -217,7 +217,7 @@ fn build(name: &str, p: &Palette) -> Theme {
         // plain muted tone (no bold, no accent colour) when focused.
         (n::EXPLORER_DIVIDER, fga(p.code_bg, dim)),
         (n::EXPLORER_DIVIDER_FOCUSED, fg(p.border)),
-        (n::LINE_NUMBER, fga(p.muted, dim)),
+        (n::LINE_NUMBER, fg(p.muted)),
         (n::ICON_RUST, fg(p.orange)),
         (n::ICON_MARKDOWN, fg(p.blue)),
         (n::ICON_CODE, fg(p.green)),
@@ -241,7 +241,7 @@ fn build(name: &str, p: &Palette) -> Theme {
         .collect();
     for &(name, style) in &[
         (n::OPERATOR, fg(p.teal)),
-        (n::PUNCTUATION, fga(p.text, dim)),
+        (n::PUNCTUATION, fg(p.text)),
         (n::CONSTANT, fg(p.orange)),
         (n::PLAIN, fg(p.text)),
     ] {
@@ -283,11 +283,12 @@ impl Theme {
                 text: (205, 214, 244),
                 // "Soft Ink / Purple" dark accents: primary accent
                 // #B4A0F5, stronger H1 violet #9D7BEB, hairline
-                // border #45435F, readable secondary tier #A6ADC8,
-                // and the sidebar surface #181825.
+                // border #76748F (3:1 graphical floor on base,
+                // sidebar, and code_bg), readable secondary tier
+                // #A6ADC8, and the sidebar surface #181825.
                 accent: (180, 160, 245),
                 accent2: (157, 123, 235),
-                border: (69, 67, 95),
+                border: (118, 116, 143),
                 secondary: (166, 173, 200),
                 sidebar_bg: (24, 24, 37),
                 // #28243C: midpoint of sidebar_bg (24, 24, 37)
@@ -306,13 +307,10 @@ impl Theme {
                 // (keyword, footnote, quote bar, inline code, image,
                 // active explorer file, and the H3 tier).
                 purple: (205, 185, 245),
-                // Brief muted #6C7086 by decision (plan Open
-                // decision 2 / bridge §4): only ~3.4:1 on the dark
-                // base, so the contrast tests exempt the
-                // muted/decorative tokens that use it (comment,
-                // line_number, explorer_guide, rule, borders);
-                // readable text uses `text`/`secondary` instead.
-                muted: (108, 112, 134),
+                // Readable muted tier #8C91AA: >=4.5:1 on the dark
+                // base, sidebar, and code_bg, so blockquote prose and
+                // code comments (which use this role) meet WCAG AA.
+                muted: (140, 145, 170),
                 teal: (160, 219, 208),
                 orange: (235, 182, 147),
                 pink: (240, 201, 228),
@@ -510,7 +508,7 @@ mod tests {
         assert!(
             comment
                 .attributes
-                .contains(Attributes::ITALIC | Attributes::DIM)
+                .contains(Attributes::ITALIC)
         );
         assert_eq!(theme.style(sn::NUMBER).foreground, Some((240, 201, 228)));
         assert_eq!(theme.style(sn::FUNCTION).foreground, Some((150, 182, 235)));
@@ -519,10 +517,11 @@ mod tests {
         assert_eq!(theme.style(sn::PLAIN).foreground, Some(text));
         assert_eq!(theme.style(sn::OPERATOR).foreground, Some((160, 219, 208)));
         assert!(
-            theme
+            !theme
                 .style(sn::PUNCTUATION)
                 .attributes
-                .contains(Attributes::DIM)
+                .contains(Attributes::DIM),
+            "PUNCTUATION is text: no DIM, which would undercut the AA floor"
         );
         assert_eq!(theme.style(sn::CONSTANT).foreground, Some((235, 182, 147)));
     }
@@ -914,7 +913,7 @@ mod tests {
         }
         // Heading ladder: H1 accent2 bold, H2 accent bold, H3 lighter
         // purple regular, H4 text bold, H5 secondary bold, H6
-        // secondary dim.
+        // secondary regular (no DIM).
         assert_eq!(dark.style(sn::HEADING1).foreground, Some((157, 123, 235)));
         assert_eq!(dark.style(sn::HEADING2).foreground, Some(accent));
         assert_eq!(dark.style(sn::HEADING3).foreground, Some((205, 185, 245)));
@@ -922,9 +921,11 @@ mod tests {
         assert_eq!(dark.style(sn::HEADING5).foreground, Some((166, 173, 200)));
         assert_eq!(dark.style(sn::HEADING6).foreground, Some((166, 173, 200)));
         assert!(
-            dark.style(sn::HEADING6)
+            !dark
+                .style(sn::HEADING6)
                 .attributes
-                .contains(Attributes::DIM)
+                .contains(Attributes::DIM),
+            "HEADING6 is text: no DIM, which would undercut the AA floor"
         );
         assert!(
             !dark
@@ -941,7 +942,7 @@ mod tests {
         ] {
             assert_eq!(
                 dark.style(token).foreground,
-                Some((69, 67, 95)),
+                Some((118, 116, 143)),
                 "dark {token} takes the border colour"
             );
         }
@@ -961,42 +962,70 @@ mod tests {
     }
 
     #[test]
-    fn text_tokens_meet_wcag_aa_contrast_on_effective_background() {
-        // Effective background: a style's own background when set,
-        // otherwise the assumed terminal background for the built-in
-        // dark theme (base (30, 30, 46)).
+    fn every_token_meets_its_wcag_contrast_floor() {
+        // Every token in the theme's vocabulary is classified and
+        // measured against the background it is actually drawn on:
+        // its own background when the style sets one, else the
+        // surface it appears on — the sidebar fill for sidebar/
+        // status/overlay chrome, code_bg for syntax tokens, and the
+        // assumed terminal base (30, 30, 46) otherwise.
         //
-        // RELAXED FLOOR (visual-refresh decision 2, bridge §4 —
-        // revertible alone with the brief muted hex): the brief's
-        // muted #6C7086 is only ~3.4:1 on the dark base, so the 4.5:1
-        // WCAG AA floor is relaxed ONLY for the muted/decorative
-        // tokens below. There is no style literally named `muted` —
-        // muted is a palette role; its carriers here are BLOCKQUOTE
-        // (body text), COMMENT, LINE_NUMBER, EXPLORER_GUIDE and RULE,
-        // plus the four border tokens. Everything else — body,
-        // headings, links, status, tasks, selection, syntax — keeps
-        // the 4.5:1 assertion.
+        // Floors: text content (the default for every token) must
+        // meet WCAG AA normal text, 4.5:1 (1.4.3). Explicitly listed
+        // non-text graphical vocabulary meets the 3:1 non-text floor
+        // (1.4.11). Two documented decorative exemptions are below.
+        // The iteration over `style_names()` (plus a stale-exception
+        // check) guarantees a future token cannot slip through
+        // unguarded.
         //
-        // On the dark base, both muted tokens (~3.4:1) and borders
-        // (~1.7:1) are relaxed to a >1.5:1 sanity floor.
-        let cases: [(Theme, Rgb); 1] = [(Theme::dark(), (30, 30, 46))];
-        let strict_tokens = [
-            sn::TEXT,
-            sn::HEADING1,
-            sn::HEADING2,
-            sn::HEADING3,
-            sn::HEADING4,
-            sn::HEADING5,
-            sn::HEADING6,
-            sn::LINK,
-            sn::LIST_MARKER,
-            sn::LIST_MARKER_1,
-            sn::LIST_MARKER_2,
-            sn::LIST_MARKER_3,
-            sn::EMPHASIS,
-            sn::STRONG,
-            sn::INLINE_CODE,
-            sn::CODE,
+        // DIM is accounted for conservatively: terminal DIM renders
+        // roughly half-intensity, so a DIM token's effective
+        // foreground is modelled as 50% blended toward its background.
+        // Text tokens therefore carry no DIM attribute at all.
+        let theme = Theme::dark();
+        let base_bg = (30, 30, 46);
+        let sidebar_bg = theme
+            .style(sn::SIDEBAR_BG)
+            .background
+            .expect("sidebar_bg has a background");
+        let code_bg = theme
+            .style(sn::CODE_BG)
+            .background
+            .expect("code_bg has a background");
+
+        // Graphical vocabulary: icons, borders, tree guides, rules and
+        // bars. These convey structure, not prose.
+        let non_text = [
+            sn::RULE,
+            sn::QUOTE_BAR,
+            sn::CODE_BORDER,
+            sn::TABLE_BORDER,
+            sn::DETAILS_BORDER,
+            sn::PANE_BORDER,
+            sn::PANE_BORDER_ACTIVE,
+            sn::OVERLAY_BORDER,
+            sn::EXPLORER_GUIDE,
+            sn::EXPLORER_DIVIDER_FOCUSED,
+            sn::ICON_RUST,
+            sn::ICON_MARKDOWN,
+            sn::ICON_CODE,
+            sn::ICON_CONFIG,
+            sn::ICON_GIT,
+            sn::ICON_IMAGE,
+            sn::ICON_DOC,
+            sn::ICON_DEFAULT,
+        ];
+        // Deliberately exempt (documented, not accidents):
+        // - the unfocused explorer divider is a one-cell hairline with
+        //   no informational content (the focused variant carries the
+        //   state and is held to 3:1 above);
+        // - image_backdrop is a colour fill approximating the terminal
+        //   background, carried in both fg and bg by design, not a
+        //   foreground to read against.
+        let decorative = [sn::EXPLORER_DIVIDER, sn::IMAGE_BACKDROP];
+
+        // Tokens drawn on a painted surface other than their own bg.
+        let sidebar_tokens = [
             sn::STATUS_BAR,
             sn::STATUS_FILE,
             sn::STATUS_MODIFIED,
@@ -1004,11 +1033,19 @@ mod tests {
             sn::STATUS_MSG_OK,
             sn::STATUS_MSG_WARN,
             sn::STATUS_MSG_ERR,
-            sn::SELECTION,
-            sn::TASK_CHECKED,
-            sn::TASK_UNCHECKED,
-            sn::FOOTNOTE,
-            sn::QUOTE_BAR,
+            sn::EXPLORER_HEADER,
+            sn::EXPLORER_DIR,
+            sn::EXPLORER_ACTIVE_FILE,
+            sn::EXPLORER_MODIFIED,
+            sn::EXPLORER_GUIDE,
+            sn::EXPLORER_DIVIDER,
+            sn::EXPLORER_DIVIDER_FOCUSED,
+            sn::OVERLAY_BORDER,
+        ];
+        let code_tokens = [
+            sn::CODE,
+            sn::CODE_LANG,
+            sn::COMMENT,
             sn::KEYWORD,
             sn::STRING,
             sn::NUMBER,
@@ -1020,50 +1057,59 @@ mod tests {
             sn::CONSTANT,
             sn::PLAIN,
         ];
-        // Muted-role tokens (palette `muted` foreground).
-        let muted_tokens = [
-            sn::BLOCKQUOTE,
-            sn::COMMENT,
-            sn::LINE_NUMBER,
-            sn::EXPLORER_GUIDE,
-            sn::RULE,
-        ];
-        let border_tokens = [
-            sn::CODE_BORDER,
-            sn::TABLE_BORDER,
-            sn::DETAILS_BORDER,
-            sn::PANE_BORDER,
-        ];
-        for (theme, theme_bg) in &cases {
-            for token in strict_tokens {
-                let style = theme.style(token);
-                let foreground = style
-                    .foreground
-                    .unwrap_or_else(|| panic!("{token} has no foreground in {}", theme.name()));
-                let effective_bg = style.background.unwrap_or(*theme_bg);
-                let ratio = contrast_ratio(foreground, effective_bg);
-                assert!(
-                    ratio >= 4.5,
-                    "{} token {token}: fg {foreground:?} on bg {effective_bg:?} \
-                     is only {ratio:.2}:1 (< 4.5:1)",
-                    theme.name()
-                );
+
+        // Stale exception lists would silently stop guarding a
+        // renamed token.
+        for token in non_text
+            .iter()
+            .chain(decorative.iter())
+            .chain(sidebar_tokens.iter())
+            .chain(code_tokens.iter())
+        {
+            assert!(
+                theme.get(token).is_some(),
+                "classified token {token} missing from {}",
+                theme.name()
+            );
+        }
+        for token in theme.style_names() {
+            if decorative.contains(&token) {
+                continue;
             }
-            // Muted role: relaxed to a sanity floor on the dark base.
-            for token in muted_tokens.iter().chain(border_tokens.iter()) {
-                let style = theme.style(token);
-                let foreground = style
-                    .foreground
-                    .unwrap_or_else(|| panic!("{token} has no foreground in {}", theme.name()));
-                let effective_bg = style.background.unwrap_or(*theme_bg);
-                let ratio = contrast_ratio(foreground, effective_bg);
-                assert!(
-                    ratio > 1.5,
-                    "{} relaxed token {token}: fg {foreground:?} on bg \
-                     {effective_bg:?} is only {ratio:.2}:1 (sanity floor)",
-                    theme.name()
-                );
-            }
+            let style = theme.style(token);
+            let foreground = style
+                .foreground
+                .unwrap_or_else(|| panic!("{token} has no foreground in {}", theme.name()));
+            let background = style.background.unwrap_or_else(|| {
+                if sidebar_tokens.contains(&token) {
+                    sidebar_bg
+                } else if code_tokens.contains(&token) {
+                    code_bg
+                } else {
+                    base_bg
+                }
+            });
+            let foreground = if style.attributes.contains(Attributes::DIM) {
+                (
+                    (u16::from(foreground.0) + u16::from(background.0)) as u8 / 2,
+                    (u16::from(foreground.1) + u16::from(background.1)) as u8 / 2,
+                    (u16::from(foreground.2) + u16::from(background.2)) as u8 / 2,
+                )
+            } else {
+                foreground
+            };
+            let (floor, kind) = if non_text.contains(&token) {
+                (3.0, "non-text")
+            } else {
+                (4.5, "text")
+            };
+            let ratio = contrast_ratio(foreground, background);
+            assert!(
+                ratio >= floor,
+                "{} token {token} ({kind}): fg {foreground:?} on bg {background:?} \
+                 is only {ratio:.2}:1 (< {floor}:1)",
+                theme.name()
+            );
         }
     }
 }

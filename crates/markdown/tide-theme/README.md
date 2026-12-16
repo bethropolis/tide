@@ -32,14 +32,15 @@ given; the remaining tokens keep their role without a hex stated
 here.
 
 - Text: body, heading, link, status, and selection foregrounds carry
-  the readable text; the muted text token is `#6C7086` (see the
+  the readable text; the muted text token is `#8C91AA` (see the
   contrast policy below). Headings form a stepped ladder:
   H1 `#9D7BEB` bold, H2 `#B4A0F5` bold, H3 `#CDB9F5`, H4 text
-  (`#CDD6F4`) bold, H5 secondary (`#A6ADC8`) bold, H6 secondary dim.
+  (`#CDD6F4`) bold, H5 secondary (`#A6ADC8`) bold, H6 secondary
+  (`#A6ADC8`) regular.
 - Accent: `#B4A0F5`.
-- Borders: the border colour is `#45435F`, used for the border
-  roles (code, table, details, and pane) rather than the muted
-  text colour.
+- Borders: the border colour is `#76748F`, used for the border
+  roles (code, table, details, pane, overlay, and focused explorer
+  divider) rather than the muted text colour.
 - Selection: selection background `#393053`.
 - Code: `code_bg` is `#242236`.
 - Sidebar surface: `sidebar_bg` is `#181825`; `surface` and
@@ -67,7 +68,7 @@ Alongside the existing names, the refresh adds:
 - `sidebar_bg` — the explorer sidebar fill (same field as `surface`
   this wave).
 - `overlay_border` — the border of modal overlay boxes; coloured
-  with the border colour (`#45435F`).
+  with the border colour (`#76748F`).
 - `status_file` — the filename segment of the status line.
 - `status_modified` — the modified indicator segment of the status line.
 - `status_position` — the cursor-position segment of the status line.
@@ -83,15 +84,28 @@ render unsegmented on the surface fill.
 
 ## Contrast policy
 
-Text tokens keep a 4.5:1 contrast floor: body text, headings, links,
-status text, and selection. The floor is deliberately relaxed only for
-the muted/decorative set — `muted`, `comment`, `line_number`,
-`explorer_guide`, `rule`, and borders — so the brief's muted
-`#6C7086` can be used without weakening readable text. In practice
-the relaxed floor applies on the dark base: the muted tokens
-(`#6C7086` reaches only ≈3.4:1 there) and the border tokens, which
-stay relaxed as hairlines, are held to a >1.5:1 sanity floor instead
-of 4.5:1.
+The built-in theme is guarded by a complete WCAG contrast test:
+every token in `Theme::style_names()` is measured against the
+background it is actually drawn on — its own background when the
+style sets one, else the sidebar fill for sidebar/status/overlay
+chrome, `code_bg` for syntax tokens, and the assumed dark base
+`(30, 30, 46)` otherwise. Text tokens (including blockquote prose,
+comments, line numbers, and punctuation) meet the WCAG AA 4.5:1
+floor; explicitly listed non-text graphical tokens (icons, borders,
+guides, rules, bars, focused divider) meet the 3:1 non-text floor.
+Two documented decorative exemptions remain: the unfocused one-cell
+explorer divider, and `image_backdrop` (a background fill carried in
+both fg and bg by design). The test also rejects stale exception
+lists so renamed or newly added tokens cannot silently escape.
+
+Text tokens carry no `DIM` attribute: terminal DIM rendering lowers
+effective contrast, and the test models DIM as a 50% blend toward the
+background, so any future DIM text token must still clear its floor.
+The muted role was restored from the brief's `#6C7086` (only ~3.4:1
+on the dark base) to `#8C91AA` (≈5.3:1 on the base, ≈5.0:1 on
+`code_bg`, ≈5.6:1 on the sidebar) so blockquote prose meets AA, and
+the border role was brightened to `#76748F` (≥3.4:1 on every surface
+it is drawn on).
 
 ## Terminal background, surfaces, and `is_light()`
 
