@@ -11,6 +11,7 @@ use anyhow::Context;
 use tide_app::Action;
 use tide_bootstrap::{build_app_with_config, build_terminal_with_config, theme_for_config};
 use tide_terminal_api::{Support, Terminal, TerminalCursorShape};
+use tide_watch_api::Watcher as _;
 use usage_rs::Cli;
 
 /// Tide — a lightweight, Markdown-first terminal workspace.
@@ -158,8 +159,8 @@ fn watcher_target(
 /// iteration retries it. When the desired pair is unchanged
 /// (including a different file under the same tree root, or no target
 /// and nothing watched) this is a no-op.
-fn reaim_watcher<W: tide_watch_api::Watcher>(
-    watcher: &mut W,
+fn reaim_watcher(
+    watcher: &mut dyn tide_watch_api::Watcher,
     watched: &mut Option<(PathBuf, bool)>,
     desired: Option<(PathBuf, bool)>,
 ) {
@@ -174,6 +175,41 @@ fn reaim_watcher<W: tide_watch_api::Watcher>(
     {
         *watched = Some((path, recursive));
     }
+}
+
+/// Boxed watcher handed from the background setup thread to the run
+/// loop (`tide_watch_api::Watcher` is Send).
+type BoxedWatcher = Box<dyn tide_watch_api::Watcher + Send>;
+
+/// Message from the background watcher-setup thread: the ready
+/// watcher, its event receiver, and the target it actually attached.
+type WatcherReady = (
+    BoxedWatcher,
+    tide_watch_api::WatchReceiver,
+    Option<(PathBuf, bool)>,
+);
+
+/// Creates the filesystem watcher and performs its initial `watch`
+/// on a background thread so a recursive root watch (which walks the
+/// whole tree to install inotify watches) never blocks the first
+/// frame. Returns the channel that delivers the ready watcher bundle;
+/// setup failure drops the sender (the UI simply runs without a
+/// watcher, exactly like the synchronous failure path).
+fn spawn_watcher_setup(root: PathBuf, target: Option<(PathBuf, bool)>) -> Receiver<WatcherReady> {
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        if let Ok((mut watcher, receiver)) = tide_bootstrap::watcher_for_root(&root) {
+            let mut watched = None;
+            if let Some((path, recursive)) = target
+                && watcher.watch(&path, recursive).is_ok()
+            {
+                watched = Some((path, recursive));
+            }
+            let boxed: BoxedWatcher = Box::new(watcher);
+            let _ = ready_tx.send((boxed, receiver, watched));
+        }
+    });
+    ready_rx
 }
 
 /// Whether any (coalesced) watch event concerns `current`, using the
@@ -1064,11 +1100,14 @@ fn run(
         .explorer_tree()
         .map(|tree| tree.root().to_path_buf())
         .unwrap_or_else(|| tide_bootstrap::explorer_root(app.path().map(PathBuf::as_path)));
-    let (mut watcher, receiver) = match tide_bootstrap::watcher_for_root(&watch_root) {
-        Ok((watcher, receiver)) => (Some(watcher), Some(receiver)),
-        Err(_) => (None, None),
-    };
+    // Watcher setup (including the recursive root watch) runs on a
+    // background thread started after the first frame: a recursive
+    // `watch` walks the entire tree and must not delay first paint.
+    let mut watcher: Option<BoxedWatcher> = None;
+    let mut receiver: Option<tide_watch_api::WatchReceiver> = None;
     let mut watched_target: Option<(PathBuf, bool)> = None;
+    let mut watcher_ready: Option<Receiver<WatcherReady>> = None;
+    let mut watcher_started = false;
     // Watch events are coalesced per loop iteration: all currently
     // queued events are pushed in and drained once, so a burst of
     // backend events for one logical change triggers at most one
@@ -1125,6 +1164,20 @@ fn run(
     let mut watcher_pending_since: Option<Instant> = None;
 
     loop {
+        // Collect the background watcher once its initial watch has
+        // finished installing (non-blocking).
+        if let Some(ready) = watcher_ready.as_ref() {
+            match ready.try_recv() {
+                Ok((ready_watcher, ready_receiver, attached)) => {
+                    watcher = Some(ready_watcher);
+                    receiver = Some(ready_receiver);
+                    watched_target = attached;
+                    watcher_ready = None;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => watcher_ready = None,
+            }
+        }
         // Listing pump, point (a) (doc §2.2): apply any completed
         // listings before the draw gate is consumed so a landing
         // result draws this same iteration; an accepted result
@@ -1178,7 +1231,7 @@ fn run(
                 app.explorer_tree().map(|tree| tree.root()),
                 app.path().map(PathBuf::as_path),
             );
-            reaim_watcher(watcher, &mut watched_target, target);
+            reaim_watcher(watcher.as_mut(), &mut watched_target, target);
         }
         if redraw_gate.take_pending() {
             let view = app.view();
@@ -1225,6 +1278,14 @@ fn run(
         // batches stream in via the pumps above and below, never
         // replacing the lazy explorer tree.
         if first_draw_done {
+            if !watcher_started {
+                watcher_started = true;
+                let target = watcher_target(
+                    app.explorer_tree().map(|tree| tree.root()),
+                    app.path().map(PathBuf::as_path),
+                );
+                watcher_ready = Some(spawn_watcher_setup(watch_root.clone(), target));
+            }
             palette_index.ensure_started(&mut app, &watch_root);
         }
 
