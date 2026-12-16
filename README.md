@@ -13,6 +13,9 @@ grapheme-aware, screen positions are terminal cells. These are never mixed.
 
 ## Installing
 
+One installer for every platform — Linux, macOS, BSDs, WSL, and
+Windows via Git Bash/MSYS2/Cygwin (where it installs `tide.exe`):
+
 ```bash
 ./scripts/install.sh                  # builds (release) and installs to ~/.local/bin/tide
 ./scripts/install.sh --system         # install to /usr/local/bin (may need sudo)
@@ -20,9 +23,11 @@ grapheme-aware, screen positions are terminal cells. These are never mixed.
 ./scripts/install.sh --uninstall
 ```
 
-Requires a Rust toolchain (`cargo`, see `rust-toolchain.toml`). Run
-`./scripts/install.sh --help` for all options. If the install directory is
-not on your `PATH`, the script prints the `export PATH=...` line to add.
+Requires bash and a Rust toolchain (`cargo`, see
+`rust-toolchain.toml`). Run `./scripts/install.sh --help` for all
+options. If the install directory is not on your `PATH`, the script
+prints the `export PATH=...` line to add. Native Windows
+cmd/PowerShell is not supported — use Git Bash or WSL as above.
 
 ## Running
 

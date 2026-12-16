@@ -6,6 +6,9 @@
 #                      [--bin PATH] [--uninstall] [--help]
 #
 # Defaults install to ~/.local/bin (override with PREFIX env or --prefix).
+# Requires bash. Runs on Linux, macOS, and the BSDs (GNU and BSD
+# userlands), and on Windows via Git Bash/MSYS2/Cygwin (installs
+# tide.exe) or WSL. Native Windows cmd/PowerShell is not supported.
 set -euo pipefail
 
 # ---------------------------------------------------------------------------
@@ -64,6 +67,8 @@ ${BOLD}Examples:${RESET}
   scripts/install.sh --system
   scripts/install.sh --bin target/release/tide
   scripts/install.sh --uninstall
+
+Windows: run this script in Git Bash/MSYS2/Cygwin (installs tide.exe) or WSL.
 EOF
 }
 
@@ -108,7 +113,14 @@ case "$BINDIR" in
   /*) ;;
   *) BINDIR="$PWD/$BINDIR" ;;
 esac
-TARGET="$BINDIR/tide"
+
+# Windows shells (Git Bash/MSYS2/Cygwin) build tide.exe; WSL reports
+# Linux and correctly gets the plain tide binary for use in the distro.
+EXE=""
+case "$(uname -s 2>/dev/null)" in
+  MINGW*|MSYS*|CYGWIN*) EXE=".exe" ;;
+esac
+TARGET="$BINDIR/tide$EXE"
 
 # Repository root (parent of this script's directory).
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -121,7 +133,7 @@ banner
 if [[ "$UNINSTALL" -eq 1 ]]; then
   step "Uninstall"
   if [[ -e "$TARGET" ]]; then
-    rm -f -- "$TARGET" || die "could not remove $TARGET (permission denied?)"
+    rm -f "$TARGET" || die "could not remove $TARGET (permission denied?)"
     ok "removed $TARGET"
   else
     warn "nothing to remove: $TARGET does not exist"
@@ -155,7 +167,9 @@ if [[ -n "$PREBUILT" ]]; then
   fi
   [[ -f "$PREBUILT" ]] || die "no such file: $PREBUILT"
   [[ -x "$PREBUILT" ]] || die "not executable: $PREBUILT"
-  BINARY="$PREBUILT"
+  # Absolute-path canonicalization (no `realpath`: not portable) so the
+  # copy below needs no `--` operand separator.
+  BINARY="$(cd "$(dirname -- "$PREBUILT")" && pwd)/${PREBUILT##*/}"
   ok "found $BINARY"
 else
   step "Check toolchain"
@@ -165,19 +179,22 @@ else
   step "Build (release)"
   (cd "$REPO_ROOT" && cargo build --release -p tide-cli) \
     || die "build failed (see cargo output above)"
-  BINARY="$REPO_ROOT/target/release/tide"
+  BINARY="$REPO_ROOT/target/release/tide$EXE"
   [[ -x "$BINARY" ]] || die "build reported success but $BINARY is missing"
   ok "built $BINARY"
 fi
 
 step "Install"
-mkdir -p -- "$BINDIR" \
+mkdir -p "$BINDIR" \
   || die "could not create $BINDIR (permission denied? try --prefix ~/.local or --system with sudo)"
 TMP_TARGET="$BINDIR/.tide.tmp.$$"
-cp -- "$BINARY" "$TMP_TARGET" \
+cp "$BINARY" "$TMP_TARGET" \
   || die "could not copy binary into $BINDIR (permission denied?)"
-chmod 755 -- "$TMP_TARGET"
-mv -- "$TMP_TARGET" "$TARGET"
+# No `--` separators in this step: every operand is an absolute path, so
+# none can look like an option. (BSD chmod stops option parsing at its
+# mode operand, so `chmod 755 -- file` is read as a filename there.)
+chmod 755 "$TMP_TARGET"
+mv "$TMP_TARGET" "$TARGET"
 ok "installed $TARGET"
 
 step "Verify"
