@@ -863,7 +863,7 @@ pub fn load_badge_cache(path: &Path) -> Vec<BadgeCacheEntry> {
     // Cap *before* allocating: a huge planted cache file (e.g. in a
     // malicious repo's `./.tide/badges.toml` fallback) must not cause
     // an unbounded read at startup.
-    if std::fs::metadata(path).map_or(false, |m| m.len() > MAX_BADGE_CACHE_BYTES as u64) {
+    if std::fs::metadata(path).is_ok_and(|m| m.len() > MAX_BADGE_CACHE_BYTES as u64) {
         return Vec::new();
     }
     let Ok(mut file) = std::fs::File::open(path) else {
@@ -1542,11 +1542,19 @@ mod tests {
                 .contains_key("https://img.shields.io/x0")
         );
         assert!(
-            state
+            !state
                 .cache_entries
                 .contains_key("https://img.shields.io/x19")
-                == false
-                || state.cache_entries.len() == MAX_BADGE_CACHE_ENTRIES
+        );
+        assert!(
+            state
+                .cache_entries
+                .contains_key("https://img.shields.io/x20")
+        );
+        assert!(
+            state
+                .cache_entries
+                .contains_key("https://img.shields.io/x531")
         );
     }
 
