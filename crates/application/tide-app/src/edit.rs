@@ -16,7 +16,7 @@ use tide_types::ByteOffset;
 
 use crate::App;
 use crate::app::EditGroupKind;
-use crate::types::{Action, AppError, EditorMode, FileKind};
+use crate::types::{Action, AppError, EditorMode, FileKind, NewFilePromptKind};
 use crate::view::snap_to_grapheme_boundary;
 
 impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
@@ -47,7 +47,16 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// document is cleared (B06) so no stale matches or heading
     /// ranges survive into the new buffer.
     pub(crate) fn open_file(&mut self, path: PathBuf) -> Result<bool, AppError> {
-        if self.is_modified() {
+        // Already open in another tab: just switch to it.
+        if let Some(index) = self.parked_tab_index_of(&path) {
+            self.activate_tab(index)?;
+            return Ok(true);
+        }
+        // A different file opens in a new tab (the live document is
+        // parked, edits and undo history intact); only reloading the
+        // live file itself still needs it to be clean.
+        let new_tab = self.needs_new_tab(&path);
+        if !new_tab && self.is_modified() {
             self.status = "Unsaved changes — save first (Ctrl+S)".to_owned();
             return Ok(false);
         }
@@ -64,8 +73,14 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         };
         // Remember where the previously active document was left
         // before switching away from it.
-        self.capture_current_view_state();
+        if new_tab {
+            self.park_active_into_new_tab();
+        } else {
+            self.capture_current_view_state();
+        }
         self.replace_buffer_contents(&text)?;
+        self.collapsed_details.clear();
+        self.pending_reveal = None;
         self.history = History::new();
         self.edit_group = None;
         self.pending_quit = false;
@@ -129,6 +144,82 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         }
         self.capture_current_view_state();
         Ok(true)
+    }
+
+    /// Closes the current document back to the empty, unnamed buffer
+    /// (the landing screen), keeping the explorer and session wiring.
+    ///
+    /// Unsaved changes follow `autosave_on_close` (`s` in
+    /// Normal mode):
+    /// - on (default): a bound file is saved first. If the save is
+    ///   refused or fails (external-change arm, I/O error) the
+    ///   document stays open with `save`'s status. An unnamed buffer
+    ///   has nowhere to save to, so the Save-As prompt opens instead
+    ///   and the buffer stays open until the user names it.
+    /// - off: the close is refused with a status.
+    ///
+    /// A clean document closes directly. The bound path is removed
+    /// from the session, overlays are cleared and the buffer is
+    /// replaced with history reset, so nothing of the old document
+    /// survives.
+    pub(crate) fn close_file(&mut self) -> Result<Action, AppError> {
+        if self.is_blank_document() && self.tabs.len() < 2 {
+            // Already an empty scratch buffer: nothing to close.
+            return Ok(Action::None);
+        }
+        if self.is_modified() {
+            if !self.autosave_on_close {
+                self.status = "Unsaved changes — save first (Ctrl+S)".to_owned();
+                return Ok(Action::Redraw);
+            }
+            if self.path.is_none() {
+                // Nowhere to auto-save: let the user name it (the
+                // prompt's confirm binds and saves; the buffer stays
+                // open, so a second Esc closes it).
+                return Ok(self.open_newfile_prompt(NewFilePromptKind::SaveAs));
+            }
+            self.save()?;
+            if self.is_modified() {
+                // `save` refused (external-change arm, image kind)
+                // or failed (I/O): its status explains, the
+                // document stays open.
+                return Ok(Action::Redraw);
+            }
+        }
+        if let Some(path) = self.path.clone() {
+            self.session.close(&path);
+        }
+        // With other tabs open, closing removes this one and activates a
+        // neighbour; the last tab falls through to the blank buffer.
+        if self.remove_active_tab()? {
+            return Ok(Action::Redraw);
+        }
+        self.replace_buffer_contents("")?;
+        self.history = History::new();
+        self.edit_group = None;
+        self.pending_quit = false;
+        self.save_overwrite_armed = false;
+        self.path = None;
+        self.file_kind = FileKind::Markdown;
+        self.read_only = false;
+        self.image_preview = false;
+        self.over_markdown_limit = false;
+        self.saved_disk_state = None;
+        self.mode = EditorMode::Normal;
+        self.cursor = 0;
+        self.selection_anchor = None;
+        self.scroll_line = 0;
+        self.collapsed_details.clear();
+        self.pending_reveal = None;
+        self.find = None;
+        self.outline = None;
+        self.palette = None;
+        self.newfile = None;
+        self.badges.hint_pending = true;
+        self.badges.seen_refresh = false;
+        self.refresh_force_sync()?;
+        self.ensure_cursor_visible();
+        Ok(Action::Redraw)
     }
 
     /// Replaces the entire buffer contents directly (bypassing history;
@@ -1036,7 +1127,7 @@ const MAX_SVGZ_TEXT_BYTES: usize = 32 * 1024 * 1024;
 /// crate: the inflate below is the small, capped core the source
 /// view needs, while actual rasterization stays behind the
 /// injected `ImageLoader` (bootstrap/`tide-image`).
-fn read_bound_file_text(path: &Path) -> std::io::Result<String> {
+pub(crate) fn read_bound_file_text(path: &Path) -> std::io::Result<String> {
     if FileKind::from_path(Some(path)) == FileKind::Image {
         let extension = path
             .extension()

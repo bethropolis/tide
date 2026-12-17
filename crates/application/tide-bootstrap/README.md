@@ -18,13 +18,11 @@ palette follow `editor.file_icons`: set `file_icons = false` under
 `[editor]` in `config.toml` to render plain names instead. The icons
 require a terminal font with Nerd Font glyphs.
 
-Explorer root policy (`initial_explorer_root`, from the explicit
-startup path alone, independent of any restored session): an explicit
-directory argument roots the explorer at that directory and opens an
-empty, unbound buffer (session restore suppressed); an explicit file
-roots it at the file's parent (the current directory for a bare
-relative filename); with no argument it roots at the current
-directory, even if a restored document elsewhere opens in the buffer.
+An explicit directory argument roots the explorer there and opens an
+empty buffer. An explicit file opens that file and roots the explorer at
+its parent, or at the current directory for a bare relative filename.
+With no argument, Tide starts a fresh session with an empty buffer and
+roots the explorer at the current directory.
 Watcher-driven refreshes preserve the startup tree root.
 
 Workspace restore/save (`workspace.toml`, same config-dir rules as the
@@ -38,7 +36,7 @@ which saves via `App::save_workspace_to` on clean exit.
 On Unix, `build_app_with_config` wires an external-link opener that
 spawns `xdg-open` with the URL as a single argv entry (never via a
 shell); non-Unix targets leave the opener unset. Startup mode is
-Normal for an existing file and Insert with no file; Esc no longer
+Normal. Open or create a file to enter Insert mode. Esc no longer
 quits (Ctrl+C quits when nothing is selected).
 
 ## Dependencies

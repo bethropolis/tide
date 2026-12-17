@@ -158,7 +158,7 @@ pub const EMPTY_TAGLINE: &str = "empty_tagline";
 pub const EMPTY_KEY: &str = "empty_key";
 /// Empty-state hint descriptions and dim footer.
 pub const EMPTY_HINT: &str = "empty_hint";
-/// Overlay/status surface fill.
+/// Overlay surface fill.
 pub const SURFACE: &str = "surface";
 /// Explorer sidebar background fill.
 pub const SIDEBAR_BG: &str = "sidebar_bg";

@@ -282,6 +282,7 @@ struct LayoutCacheKey {
     images: u64,
     /// Whether block images slot as pixels or cards.
     image_mode: LayoutImageMode,
+    native_images: bool,
     /// Plain-text (code file) mode: changes the whole layout shape.
     plain_text: bool,
     /// Syntax hint used in plain-text mode; different hints can
@@ -482,6 +483,7 @@ impl LayoutCache {
             syntax_epoch,
             images: images_hash(&opts.images),
             image_mode: opts.image_mode,
+            native_images: opts.native_images,
             plain_text: opts.plain_text,
             plain_language: opts.plain_language.clone(),
             left_padding: opts.left_padding,

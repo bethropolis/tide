@@ -52,7 +52,7 @@ pub enum UnicodeWidthProfile {
 /// as support. Adapters may only report [`Support::Yes`] for what
 /// they have positively determined (an environment hint they trust,
 /// a mode they themselves enable, a protocol answer, or a config
-/// override) — brand names of terminals never imply support.
+/// override).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TerminalCapabilities {
     /// 24-bit colour (`COLORTERM=truecolor` / direct colour escapes).

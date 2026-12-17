@@ -1352,6 +1352,32 @@ fn explorer_toggle_navigate_and_enter_opens_file() {
 }
 
 #[test]
+fn explorer_reflows_prose_to_the_visible_document_width() {
+    let root = PathBuf::from("/root");
+    let tree = tide_explorer::ExplorerTree::build(root.clone(), [(root.join("a.md"), false)]);
+    let mut app = App::new(
+        CropBuffer::from_text("one two three four five six seven"),
+        PulldownParser::new(),
+        Some(root.join("a.md")),
+        40,
+        10,
+    )
+    .expect("app")
+    .with_explorer(tree)
+    .with_explorer_open(true);
+    assert_eq!(app.model.width, 40 - app.sidebar_width());
+    assert!(app.model.lines.len() > 1);
+    for line in &app.model.lines {
+        assert!(tide_text::display_width(&line.text()) < app.model.width);
+    }
+    app.handle_event(ctrl_key('e')).expect("hide");
+    assert_eq!(app.model.width, 40);
+    assert_eq!(app.model.lines.len(), 1);
+    app.handle_event(ctrl_key('e')).expect("show");
+    assert!(app.model.lines.len() > 1);
+}
+
+#[test]
 fn explorer_can_start_open_with_explorer_open() {
     let root = PathBuf::from("/root");
     let tree = tide_explorer::ExplorerTree::build(
@@ -3265,6 +3291,112 @@ fn esc_switches_modes_clears_selection_and_never_quits() {
 }
 
 #[test]
+fn esc_closes_open_file_and_autosaves_by_default() {
+    let dir = unique_temp_dir("esc-close-autosave");
+    let file = dir.join("note.md");
+    std::fs::write(&file, "one\n").expect("seed");
+    let mut app = App::new(
+        CropBuffer::from_text("one\n"),
+        PulldownParser::new(),
+        Some(file.clone()),
+        40,
+        10,
+    )
+    .expect("app");
+    app.handle_event(key(KC::Char('i'))).expect("insert");
+    app.handle_event(key(KC::Char('!'))).expect("type");
+    app.handle_event(key(KC::Esc)).expect("to normal");
+    assert!(app.is_modified());
+    assert_eq!(app.path(), Some(&file), "Insert Esc never closes");
+    // Normal Esc with no selection: auto-save, then close.
+    app.handle_event(key(KC::Esc)).expect("close");
+    assert_eq!(
+        std::fs::read_to_string(&file).expect("read back"),
+        "!one\n",
+        "auto-save wrote the buffer before closing"
+    );
+    assert_eq!(app.path(), None, "document closed");
+    assert_eq!(app.buffer_text(), "");
+    assert!(!app.is_modified());
+    assert_eq!(app.mode(), EditorMode::Normal);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn esc_refuses_to_close_modified_file_when_autosave_is_off() {
+    let file = PathBuf::from("/work/doc.md");
+    let mut app = make_named_app("one\n");
+    app.handle_event(key(KC::Char('i'))).expect("insert");
+    app.handle_event(key(KC::Char('!'))).expect("type");
+    app.handle_event(key(KC::Esc)).expect("to normal");
+    app.handle_event(key(KC::Char('s'))).expect("autosave off");
+    assert!(
+        app.status().contains("Autosave on close: off"),
+        "{}",
+        app.status()
+    );
+    app.handle_event(key(KC::Esc)).expect("refused close");
+    assert_eq!(app.path(), Some(&file), "path kept");
+    assert_eq!(app.buffer_text(), "!one\n", "buffer kept");
+    assert!(app.status().contains("Unsaved changes"), "{}", app.status());
+    // Toggling back on lets the same Esc close it (the fake path's
+    // save fails, so the document stays with the save status).
+    app.handle_event(key(KC::Char('s'))).expect("autosave on");
+    assert!(
+        app.status().contains("Autosave on close: on"),
+        "{}",
+        app.status()
+    );
+}
+
+#[test]
+fn esc_closes_clean_file_without_saving() {
+    let mut app = make_named_app("one\n");
+    app.handle_event(key(KC::Esc)).expect("close");
+    assert_eq!(app.path(), None);
+    assert_eq!(app.buffer_text(), "");
+}
+
+#[test]
+fn esc_clears_selection_before_closing() {
+    let mut app = make_named_app("abc\n");
+    app.handle_event(shift_key(KC::Right)).expect("extend");
+    assert!(app.selection().is_some());
+    app.handle_event(key(KC::Esc)).expect("clear selection");
+    assert_eq!(app.selection(), None);
+    assert_eq!(
+        app.path().map(PathBuf::as_path),
+        Some(Path::new("/work/doc.md")),
+        "not closed yet"
+    );
+    app.handle_event(key(KC::Esc)).expect("close");
+    assert_eq!(app.path(), None);
+}
+
+#[test]
+fn esc_on_modified_unnamed_buffer_opens_save_as_when_autosave_on() {
+    let mut app = make_app("hello"); // unnamed, Insert
+    type_chars(&mut app, "!");
+    app.handle_event(key(KC::Esc)).expect("to normal");
+    assert!(app.is_modified());
+    app.handle_event(key(KC::Esc)).expect("close attempt");
+    assert!(
+        app.is_newfile_open(),
+        "nowhere to auto-save: the Save-As prompt opens"
+    );
+    assert_eq!(app.buffer_text(), "!hello");
+}
+
+#[test]
+fn esc_closes_clean_unnamed_buffer() {
+    let mut app = make_app("hello");
+    app.handle_event(key(KC::Esc)).expect("to normal");
+    app.handle_event(key(KC::Esc)).expect("close");
+    assert_eq!(app.buffer_text(), "");
+    assert_eq!(app.selection(), None);
+}
+
+#[test]
 fn ctrl_c_quits_in_both_modes_and_either_focus() {
     let mut normal = make_named_app("x");
     assert_eq!(
@@ -3898,14 +4030,32 @@ fn explorer_wheel_scrolls_offset_without_moving_selection() {
     assert_eq!(app.view().overlay.sidebar_selected, 0);
 
     // A taller terminal fits more entries: resize clamps the
-    // stored offset to the new last page (20 - (19 - 1) = 2).
+    // stored offset to the new last page (20 - 15 = 5; the sidebar
+    // starts at `pane_top`, one row above the editor body).
     app.handle_event(TerminalEvent::Resize {
         width: 40,
         height: 20,
     })
     .expect("resize");
-    assert_eq!(app.explorer_scroll_offset(), 2);
-    assert_eq!(app.view().overlay.sidebar_scroll, 2);
+    assert_eq!(app.explorer_scroll_offset(), 5);
+    assert_eq!(app.view().overlay.sidebar_scroll, 5);
+}
+
+#[test]
+fn tall_terminal_mouse_coordinates_account_for_pane_and_footer_padding() {
+    let mut app = make_app("abc");
+    app.handle_event(TerminalEvent::Resize {
+        width: 80,
+        height: 24,
+    })
+    .expect("resize");
+    app.handle_event(mouse_down(3, 2)).expect("click body");
+    assert_eq!(app.cursor_byte(), 1);
+    for row in [1, 21, 22, 23] {
+        app.handle_event(mouse_down(4, row))
+            .expect("click padding or footer");
+        assert_eq!(app.cursor_byte(), 1, "row {row}");
+    }
 }
 
 #[test]
@@ -4883,15 +5033,22 @@ fn bug_b02_open_file_must_not_discard_unsaved_edits() {
     let mut app = make_app(""); // unnamed => Insert mode
     type_chars(&mut app, "precious");
     assert!(app.is_modified());
+    // Opening another file parks the dirty document in its own tab
+    // instead of refusing or discarding it.
     let opened = app.open_file(other.clone()).expect("open_file");
-    assert!(!opened, "open must be refused while modified");
+    assert!(opened, "open succeeds in a new tab");
+    assert_eq!(app.tab_count(), 2);
+    assert_eq!(app.path(), Some(&other));
+    assert!(!app.is_modified());
+    assert!(app.any_tab_modified(), "the parked tab keeps its edit");
+    app.activate_tab(0).expect("switch back");
     assert!(
         app.buffer_text().contains("precious"),
         "unsaved edit discarded; buffer = {:?}",
         app.buffer_text()
     );
-    assert_eq!(app.path(), None, "bound path untouched on refusal");
-    assert!(app.status().contains("Unsaved changes"), "{}", app.status());
+    assert_eq!(app.path(), None);
+    assert!(app.is_modified());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

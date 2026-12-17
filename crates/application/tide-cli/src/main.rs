@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use tide_app::Action;
-use tide_bootstrap::{build_app_with_config, build_terminal_with_config, theme_for_config};
+use tide_bootstrap::{build_app_with_graphics, build_terminal_with_config, theme_for_config};
 use tide_terminal_api::{Support, Terminal, TerminalCursorShape};
 use tide_watch_api::Watcher as _;
 use usage_rs::Cli;
@@ -888,6 +888,8 @@ enum IndexMsg {
 
 /// Files per palette-index batch from the worker (doc §3.2: 1,024).
 const INDEX_BATCH_SIZE: usize = 1024;
+/// Check for worker results promptly while an open palette is loading.
+const INDEX_POLL_INTERVAL: Duration = Duration::from_millis(16);
 
 /// Owns the palette-index worker lifecycle (doc §3.2): the
 /// generation counter, the worker's cancel flag, and its result
@@ -903,6 +905,7 @@ const INDEX_BATCH_SIZE: usize = 1024;
 /// same way (cancel + drop + `begin_files_reindex(clear=true)`).
 struct PaletteIndexState {
     generation: u64,
+    seed_invalidated: bool,
     cancel: Option<Arc<AtomicBool>>,
     receiver: Option<Receiver<IndexMsg>>,
 }
@@ -911,6 +914,7 @@ impl PaletteIndexState {
     fn new() -> Self {
         Self {
             generation: 0,
+            seed_invalidated: false,
             cancel: None,
             receiver: None,
         }
@@ -952,17 +956,15 @@ impl PaletteIndexState {
         self.receiver = Some(receiver);
     }
 
-    /// Begins generation 1 over the startup seed (called once,
-    /// after the first frame — the palette keeps offering the
-    /// root-level seed files until batches land). No-op once any
-    /// generation has begun (a rescan restart may legitimately
-    /// have beaten the first-frame spawn).
+    /// Starts the recursive crawl when the file palette is first
+    /// opened. Keep the root-level seed and watcher patches unless
+    /// a pathless rescan invalidated them before the first open.
     fn ensure_started(&mut self, app: &mut tide_bootstrap::EditorApp, root: &Path) {
-        if self.generation != 0 {
+        if self.generation != 0 || !app.is_palette_open() {
             return;
         }
         self.generation = 1;
-        app.begin_files_reindex(1, false);
+        app.begin_files_reindex(self.generation, self.seed_invalidated);
         self.spawn(root);
     }
 
@@ -974,6 +976,10 @@ impl PaletteIndexState {
     /// applied before the restart are superseded by the new crawl;
     /// patches applied afterwards dedupe against its batches.
     fn restart(&mut self, app: &mut tide_bootstrap::EditorApp, root: &Path) {
+        if self.generation == 0 {
+            self.seed_invalidated = true;
+            return;
+        }
         self.generation = if self.generation == u64::MAX {
             1
         } else {
@@ -1082,7 +1088,11 @@ fn run(
     // `config` moves into the app builder, so both pumps spawn
     // their workers from the same config the app was built with.
     let badge_config = config.badges.clone();
-    let mut app = build_app_with_config(path.clone(), config, width, height)
+    let image_mode = config.editor.image_mode.trim();
+    let native_images = terminal.capabilities().kitty_graphics == Support::Yes
+        && !image_mode.eq_ignore_ascii_case("halfblock")
+        && !image_mode.eq_ignore_ascii_case("card");
+    let mut app = build_app_with_graphics(path.clone(), config, width, height, native_images)
         .context("failed to build editor")?;
 
     // Filesystem watcher: created when the backend is available,
@@ -1127,10 +1137,9 @@ fn run(
     // directory-listing worker below is spawned lazily on the
     // first queued request, and listings apply per-directory, so
     // there is no whole-tree application to wait for. The palette
-    // file index is likewise background work (doc §3.2/S4): after
-    // the first frame `palette_index` begins generation 1 over
-    // the root-level seed and streams sorted batches in; the app
-    // dedupes them against the seed and any watcher patches.
+    // file index likewise starts on demand: opening the palette
+    // begins the background crawl, and the app dedupes its sorted
+    // batches against the seed and any watcher patches.
     let mut phases = tide_bootstrap::StartupPhases::new();
     let mut first_draw_done = false;
     let mut palette_index = PaletteIndexState::new();
@@ -1243,10 +1252,15 @@ fn run(
             // at the end of this block as before, before any event
             // handling mutates the app.
             let shape = view.cursor_shape;
-            let mut body = None;
+            let mut rendered = None;
             terminal
                 .draw(|frame| {
-                    body = Some(tide_bootstrap::draw_frame_with_body(frame, &view, &theme));
+                    rendered = Some(tide_bootstrap::draw_frame_with_graphics(
+                        frame,
+                        &view,
+                        &theme,
+                        native_images,
+                    ));
                 })
                 .context("failed to draw frame")?;
             // OSC 8 hyperlinks: only when positively detected or
@@ -1254,12 +1268,15 @@ fn run(
             // presenter itself also no-ops unless enabled. Runs are
             // presented after the draw so the terminal associates
             // them with the cells just written.
-            if terminal.capabilities().osc8_hyperlinks == Support::Yes
-                && let Some(body) = body
-            {
-                let runs = tide_bootstrap::osc8_links_for_view(&view, body);
-                if let Err(err) = terminal.present_links(&runs) {
-                    tracing::warn!(error = %err, "failed to present hyperlinks");
+            if let Some((body, images)) = rendered {
+                if terminal.capabilities().osc8_hyperlinks == Support::Yes {
+                    let runs = tide_bootstrap::osc8_links_for_view(&view, body);
+                    if let Err(err) = terminal.present_links(&runs) {
+                        tracing::warn!(error = %err, "failed to present hyperlinks");
+                    }
+                }
+                if native_images && let Err(err) = terminal.present_images(&images) {
+                    tracing::warn!(error = %err, "failed to present images");
                 }
             }
             if let Err(err) =
@@ -1289,7 +1306,7 @@ fn run(
             palette_index.ensure_started(&mut app, &watch_root);
         }
 
-        // Poll with a timeout so watcher events are drained promptly
+        // Poll with a timeout so worker and watcher events are drained promptly
         // even while the user is idle. A timeout arms no redraw by
         // itself (see `RedrawGate`); only the handler's `Redraw` and
         // watcher batches below do. Phase 3: after the first
@@ -1303,7 +1320,11 @@ fn run(
         let mut first_poll = true;
         while handled < MAX_EVENTS_PER_FRAME {
             let timeout = if first_poll {
-                Duration::from_millis(200)
+                if app.is_palette_open() && palette_index.receiver.is_some() {
+                    INDEX_POLL_INTERVAL
+                } else {
+                    Duration::from_millis(200)
+                }
             } else {
                 Duration::ZERO
             };
@@ -1368,8 +1389,8 @@ fn run(
                     // `Unloaded` directories (fresh on first
                     // expand), so untouched branches cost nothing;
                     // a path-less rescan invalidates every loaded
-                    // directory plus the root and restarts the
-                    // palette index at a fresh generation (§4.3):
+                    // directory plus the root and invalidates the
+                    // palette seed or restarts an existing index:
                     // the old crawl is cancelled and its late
                     // batches are dropped by the app's generation
                     // check, while patches in this same batch were
@@ -1459,6 +1480,7 @@ fn run(
         // that landed during this iteration's event/watcher
         // handling (including a rescan restart's first batches)
         // before the next draw gate is consumed.
+        palette_index.ensure_started(&mut app, &watch_root);
         if palette_index.pump(&mut app) {
             redraw_gate.note_action(Action::Redraw);
         }
@@ -1789,7 +1811,7 @@ mod tests {
         assert!(app.drain_dir_listing_requests().is_empty());
 
         // Load `sub` through the real lister + apply flow.
-        app.handle_event(sidebar_mouse_down(0, 1))
+        app.handle_event(sidebar_mouse_down(2, 2))
             .expect("expand sub");
         let requests = app.drain_dir_listing_requests();
         assert_eq!(requests.len(), 1);
@@ -1875,6 +1897,7 @@ mod tests {
         let (sender, receiver) = std::sync::mpsc::channel();
         let mut state = PaletteIndexState {
             generation: 1,
+            seed_invalidated: false,
             cancel: None,
             receiver: Some(receiver),
         };
@@ -1939,7 +1962,56 @@ mod tests {
     }
 
     #[test]
+    fn palette_index_defers_watcher_rescan_until_first_open() {
+        use tide_terminal_api::{KeyCode, KeyEvent, Modifiers, TerminalEvent};
+
+        let dir = config_temp_dir("index-on-demand");
+        let stale = dir.join("stale.md");
+        let nested = dir.join("nested");
+        std::fs::write(&stale, "x").expect("seed");
+        std::fs::create_dir(&nested).expect("nested dir");
+        std::fs::write(nested.join("fresh.md"), "x").expect("nested file");
+        let mut app = tide_bootstrap::build_app(Some(dir.clone()), 80, 24).expect("build app");
+        let mut state = PaletteIndexState::new();
+
+        state.ensure_started(&mut app, &dir);
+        assert_eq!(app.files_generation(), 0);
+        assert!(state.receiver.is_none());
+
+        std::fs::remove_file(stale).expect("remove seeded file before rescan");
+        state.restart(&mut app, &dir);
+        state.ensure_started(&mut app, &dir);
+        assert_eq!(app.files_generation(), 0);
+        assert!(state.receiver.is_none());
+        assert!(!app.palette_indexing());
+
+        app.handle_event(TerminalEvent::Key(KeyEvent::press(
+            KeyCode::Char('p'),
+            Modifiers::CONTROL,
+        )))
+        .expect("open palette");
+        state.ensure_started(&mut app, &dir);
+        assert_eq!(app.files_generation(), 1);
+        let palette = app.view().overlay.palette.expect("palette open");
+        assert!(palette.indexing);
+        assert!(palette.items.is_empty(), "invalidated seed: {palette:?}");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.palette_indexing() {
+            state.pump(&mut app);
+            assert!(Instant::now() < deadline, "index crawl must finish");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let palette = app.view().overlay.palette.expect("palette open");
+        assert_eq!(palette.indexed_files, 1, "{palette:?}");
+        assert!(palette.items.iter().any(|item| item.ends_with("fresh.md")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn palette_index_restart_bumps_generation_and_reindexes() {
+        use tide_terminal_api::{KeyCode, KeyEvent, Modifiers, TerminalEvent};
+
         let dir = config_temp_dir("index-restart");
         for name in ["x.md", "y.md"] {
             std::fs::write(dir.join(name), "x").expect("seed");
@@ -1947,6 +2019,11 @@ mod tests {
         let mut app = tide_bootstrap::build_app(Some(dir.clone()), 80, 24).expect("build app");
         let mut state = PaletteIndexState::new();
 
+        app.handle_event(TerminalEvent::Key(KeyEvent::press(
+            KeyCode::Char('p'),
+            Modifiers::CONTROL,
+        )))
+        .expect("open palette");
         state.ensure_started(&mut app, &dir);
         assert_eq!(state.generation, 1);
         assert_eq!(app.files_generation(), 1);
@@ -1971,12 +2048,6 @@ mod tests {
         state.ensure_started(&mut app, &dir); // no-op: generation stays 2
         assert_eq!(app.files_generation(), 2);
 
-        use tide_terminal_api::{KeyCode, KeyEvent, Modifiers, TerminalEvent};
-        app.handle_event(TerminalEvent::Key(KeyEvent::press(
-            KeyCode::Char('p'),
-            Modifiers::CONTROL,
-        )))
-        .expect("open palette");
         let palette = app.view().overlay.palette.clone().expect("palette open");
         assert_eq!(palette.indexed_files, 2, "{palette:?}");
         assert!(palette.items.iter().any(|item| item.ends_with("x.md")));
@@ -2028,9 +2099,9 @@ mod tests {
             tide_bootstrap::dir_listing_worker_loop(request_rx, result_tx, gate_lister);
         });
 
-        // `sub/` is the only root entry (row 1) and preselected:
+        // `sub/` is the only root entry (below the gutter and header):
         // the press expands it and queues one listing request.
-        app.handle_event(sidebar_mouse_down(0, 1))
+        app.handle_event(sidebar_mouse_down(2, 2))
             .expect("sidebar press");
         let requests = app.drain_dir_listing_requests();
         assert_eq!(requests.len(), 1, "expand queues one request");

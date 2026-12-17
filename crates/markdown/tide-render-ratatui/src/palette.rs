@@ -6,7 +6,6 @@ use ratatui::{
     Frame,
     layout::Rect,
     text::{Line as UiLine, Span as UiSpan},
-    widgets::{Block, Borders, Paragraph},
 };
 use tide_render_model::{PaletteData, palette_box};
 use tide_theme::{Theme, style_name};
@@ -69,14 +68,15 @@ pub(crate) fn draw_palette(
             .style(style_name::TEXT)
             .overlay(theme.style(style_name::SELECTION_ROW)),
     );
-    let surface_style = to_ratatui(theme.style(style_name::SURFACE));
-    let border_style = to_ratatui(theme.style(style_name::OVERLAY_BORDER));
     let suffix = palette.indexing.then(|| indexing_suffix(palette));
     let prompt = match &suffix {
         Some(suffix) => format!("> {}{suffix}", palette.query),
         None => format!("> {}", palette.query),
     };
-    let mut lines: Vec<UiLine> = vec![UiLine::from(UiSpan::styled(prompt, base))];
+    let mut lines: Vec<UiLine> = vec![UiLine::from(UiSpan::styled(
+        prompt,
+        to_ratatui(theme.style(style_name::HEADING3)),
+    ))];
     if palette.indexing && palette.items.is_empty() {
         let dimmed = base.add_modifier(ratatui::style::Modifier::DIM);
         lines.push(UiLine::from(UiSpan::styled(
@@ -99,18 +99,10 @@ pub(crate) fn draw_palette(
         } else {
             base
         };
-        lines.push(UiLine::from(UiSpan::styled(item.clone(), style)));
+        lines.push(UiLine::from(item.clone()).style(style));
     }
 
-    if b.bordered() {
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_style(border_style)
-            .style(surface_style);
-        frame.render_widget(Paragraph::new(lines).block(block), box_area);
-    } else {
-        frame.render_widget(Paragraph::new(lines).style(surface_style), box_area);
-    }
+    crate::draw::draw_popup(frame, box_area, b.bordered(), theme, lines);
 }
 
 #[cfg(test)]
@@ -168,6 +160,7 @@ mod tests {
             Color::Rgb(4, 5, 6),
             "empty interior uses surface bg"
         );
+        assert_eq!(buffer[(30, 5)].bg, Color::Rgb(7, 8, 9));
         assert_eq!(buffer[(9, 5)].symbol(), "b");
         assert_eq!(
             buffer[(9, 5)].bg,

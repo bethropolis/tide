@@ -20,8 +20,10 @@ elsewhere while the palette is open are ignored).
 - `EditorMode` and `PaneFocus` are public types re-exported from
   `tide_app` (defined in `src/types.rs`); `App::mode()` / `App::focus()`
   report the current values. `EditorMode::default()` is `Normal`.
-- Startup mode: `App::new` with a bound path starts in **Normal**;
-  with no path (empty unnamed buffer) it starts in **Insert**.
+- CLI startup uses `App::new_file_editor` and always starts in
+  **Normal**. On the welcome screen, Insert commands open the
+  new-file prompt. `App::new` still supports unnamed scratch buffers
+  for library callers.
   `with_restored_session` on an app bound to a path (re)sets Normal.
   Other builders preserve the mode. Successfully opening a file
   (`open_file`, via palette/explorer/link) always lands in
@@ -56,11 +58,14 @@ elsewhere while the palette is open are ignored).
   which cases `AppView.cursor` (position) is also `None`. Consumers
   map `cursor_shape: None` to hiding the terminal cursor.
 
-**`Esc` never quits** (breaking change): in Insert it switches to
+**`Esc` never quits**: in Insert it switches to
 Normal (cursor/selection kept), in Normal document focus it clears
-the selection, and in the explorer pane it returns focus to the
-document without closing the sidebar. `Ctrl+C` is the only quit key
-from the document (it copies instead when a selection exists).
+the selection and, with no selection, closes the open document
+(auto-saving unsaved changes when auto-save on close is enabled —
+the default; `s` toggles it, and with it off a modified document is
+refused with a status), and in the explorer pane it returns focus to
+the document without closing the sidebar. `Ctrl+C` is the only quit
+key from the document (it copies instead when a selection exists).
 
 ## File kinds and read-only code files
 
@@ -155,9 +160,11 @@ The bound path's extension decides how the app treats it
 Saving is atomic (temp sibling + rename, permissions and symlink
 preserved) and, when the file changed on disk since it was opened,
 the first `Ctrl+S` only warns — a second consecutive `Ctrl+S`
-overwrites. `Ctrl+C` with unsaved changes likewise asks first: a
-second consecutive `Ctrl+C` (with nothing selected) quits without
-saving. The `[+]`
+overwrites. Closing the document with `Esc` auto-saves first by
+default (`s` in Normal toggles that off; a modified document is then
+refused with a status). `Ctrl+C` with unsaved changes likewise asks
+first: a second consecutive `Ctrl+C` (with nothing selected) quits
+without saving. The `[+]`
 modified marker tracks the history save point, so undoing back to
 exactly the saved text clears it. Consecutive typed characters,
 Backspaces and Deletes coalesce into single undo steps (a cursor
@@ -184,6 +191,8 @@ palette/outline/find bar still wins).
 |---|---|
 | `Ctrl+C` | Copy the selection if one exists; otherwise quit (the only quit key from the document) — with unsaved changes, the first press warns and a second consecutive press quits |
 | `Ctrl+S` | Save (atomically); if the file changed on disk since it was opened, the first press warns and a second consecutive press overwrites. On an unnamed buffer it opens the Save-As prompt instead |
+| `Ctrl+W` | Close the active tab (same as `Esc` in Normal mode with no selection: auto-saves per `autosave_on_close`; the last tab becomes an empty buffer) |
+| `Alt+Left` / `Alt+Right` | Previous / next tab, wrapping |
 | `Ctrl+N` | Open the new-file prompt (prefilled `<explorer-root>/untitled.md`, or `./untitled.md` unwired); Enter creates and binds the file, Esc cancels |
 | `F1` | Open the help overlay (static keymap). While open: Esc closes, arrows/PgUp/PgDn/Home/End page, `Ctrl+P`/`Ctrl+F`/`Ctrl+N`/`Ctrl+O` close it and open that overlay |
 | `Ctrl+E` | Toggle explorer sidebar (ends on document focus) |
@@ -233,26 +242,24 @@ offsets, excluding the line terminator).
 | `o` | Insert the dominant line ending (above) at line end, cursor on the new line, then Insert |
 | `O` | Insert the dominant line ending (above) at line start, cursor on the new blank line above, then Insert |
 | `Enter` | Contextual, in order: fold/unfold `<details>` under cursor → activate link under cursor (otherwise a no-op) |
-| `Esc` | Clear the selection |
+| `Esc` | Clear the selection; with no selection, close the open document (auto-saves unsaved changes unless `s` turned that off, in which case a modified document is refused) |
 | `Tab` | Focus the explorer if the sidebar is shown, else a status hint (no-op) |
 | `n` / `N` | Repeat the last accepted find query: next / previous match (wraps) — `n` is never "new file" (that is `Ctrl+N`) |
 | `p` | Toggle an opened image file between Preview and Source view (no-op for other files; both views stay read-only) |
+| `s` | Toggle auto-save on close (on by default; the status line confirms) |
 | Other printable keys (incl. `q`, `x`, `:`) | Ignored (no edit) |
 | `Backspace` / `Delete` | Ignored in Normal mode |
 
 `i`/`a`/`I`/`A`/`o`/`O` collapse any selection before taking effect.
 
 Empty state: an empty, unnamed, unmodified buffer with no modal open
-shows a centred landing block (title, tagline, mode-dependent hints —
-Insert: `Type`, `Ctrl+N`, `F1`, `Ctrl+C`; Normal: `i`, `Ctrl+N`,
-`F1`, `Ctrl+C`; variant B with explorer entries adds `Ctrl+P`
-and `Ctrl+E` first — plus a dim root footer, `"<root> — empty folder"`
-when the wired tree has no entries; unwired, the root label is `.`).
-It collapses to one line below height 8 or width 36, hides on the
-first typed character (and stays hidden after deleting back to empty,
-since the buffer is then modified), never shows for a named empty
-file, and is hidden while the palette/outline/find/new-file/help modal
-is open. Finishing a mouse selection auto-copies it when
+shows a centred landing block with a title, tagline, and shortcuts.
+The filesystem editor lists `Ctrl+N`, `F1`, and `Ctrl+C`.
+The welcome screen also shows the root directory. When there are
+explorer entries, it adds `Ctrl+P` and `Ctrl+E`. Small terminals use a
+one-line fallback. The welcome screen disappears when a file opens or
+a modal is active, and comes back when the document is closed with
+`Esc`. Finishing a mouse selection auto-copies it when
 `editor.copy_on_select` is enabled (the default).
 
 ### Explorer-focused (sidebar shown, either editor mode)
@@ -278,9 +285,11 @@ navigation keys move the document, not the explorer selection.
 ### Mouse
 
 Sidebar geometry (Phase 5): row 0 is the header (the tree-root
-label), entries are drawn on body rows `1..body_rows()`, and the
-last sidebar column is the divider. The entry capacity is
-`body_rows() - 1` (at least 1).
+label), entries are drawn on sidebar rows `1..sidebar_rows()`, and the
+last sidebar column is the divider. The sidebar starts at `pane_top`
+(screen row 1 on terminals of 20+ rows), one row above the editor body
+(which sits below the tab bar and a margin row), so `sidebar_rows()` is
+`body_rows() + 1`. The entry capacity is `sidebar_rows() - 1` (at least 1).
 
 - A sidebar entry click selects the entry drawn on that row
   (mapped through the current scroll offset) and activates it on

@@ -39,9 +39,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 bash scripts/check-dependency-boundaries.sh
 ```
 
-- The file argument is optional. With no file, Tide starts with an empty,
-  unnamed buffer (`[No Name]` in the status line); `Ctrl+S` then reports
-  `No file name — cannot save`.
+- With no file argument, Tide starts on the welcome screen in Normal
+  mode. Open a file or press `Ctrl+N` to create one before entering
+  Insert mode. An Insert command from the welcome screen opens the
+  new-file prompt.
 - Naming a file that does not exist yet also starts from an empty buffer
   bound to that path; saving creates the file.
 - `--help` / `--version` are handled by the `usage-rs` parser in
@@ -151,7 +152,8 @@ What the running app actually consumes today:
   resolve relative to the document (remote URLs are never fetched), and
   `data:` destinations (`image/svg+xml` base64/percent-encoded,
   `image/png|jpeg|gif|webp` base64) decode from the URI itself. Both
-  render as true-colour half-blocks, or as a labelled card when decoding
+  use native graphics in `auto` mode on supported terminals, with true-colour
+  half-blocks as the fallback. Tide shows a labelled card when decoding
   is unavailable or `card` is selected. Images embedded in prose keep
   their alt text. Decoded images are cached (bounded, keyed by path,
   modification time, length, and target size — or by length/hash plus
@@ -159,6 +161,8 @@ What the running app actually consumes today:
   (`.svg`, `.svgz`, `.png`, `.jpg`, …) shows a read-only Preview of the
   picture; `p` in Normal mode toggles to its plain source view (SVG
   text, decompressed for `.svgz`; empty for rasters).
+  Native SVG previews rasterize the vector shapes at the display
+  resolution, including SVG icons with small declared dimensions.
 - `editor.svg_background` (default `"theme"`; also `"white"`, `"black"`,
   or `"#rrggbb"`, case-insensitive) controls the background baked
   behind rasterized SVGs: `"theme"` keeps SVG transparency (the
@@ -169,9 +173,9 @@ What the running app actually consumes today:
   `kitty_keyboard`, all unset by default) override terminal capability
   detection for the matching features — e.g. `osc8 = true` enables OSC 8
   hyperlinks on top of the styled link text. Detection is conservative:
-  undetected features stay off (see
-  `docs/architecture/terminal-compatibility.md`); native Kitty/Sixel
-  image protocols are not emitted yet and fall back to half-blocks.
+  Tide enables native Kitty graphics for direct Kitty, Rex and Warp sessions.
+  Set `kitty_graphics = true` for another compatible terminal, or
+  `kitty_graphics = false` to use half-blocks.
 - Overlay/merge (`ConfigOverlay::apply_to`, `load_merged_over`) backs
   the CLI's layered startup (per-user config under a `--config`
   overlay). `[terminal]` keys merge field-wise: a capability set in the
@@ -179,12 +183,10 @@ What the running app actually consumes today:
 
 ## Session and workspace files
 
-`tide-session` implements TOML persistence and is wired into the app:
-launching without a file argument restores the active document (and its
-cursor/scroll view state, snapped to grapheme boundaries) from the saved
-session, and a clean exit saves it back. An explicit file argument always
-wins and starts a fresh session. `tide-workspace` persistence remains
-library-only; the app has no multi-root concept yet.
+Each launch starts a fresh editing session. Run `tide` to open an empty
+buffer in the current directory, or `tide file.md` to open a specific file.
+On clean exit Tide saves a session snapshot and the multi-root workspace.
+Saved workspace roots are loaded on startup.
 
 | Library | Default path | Fallback | Contents |
 |---|---|---|---|
@@ -201,8 +203,8 @@ live session is left untouched.
 
 ## Controls
 
-Custom Normal/Insert editing (not vim): a bound file opens in Normal
-mode, an empty unnamed buffer in Insert mode. `Esc` never quits — only
+Tide starts in Normal mode. Once a file is open, press `i` to enter
+Insert mode. `Esc` never quits — only
 `Ctrl+C` does (and only when nothing is selected; otherwise it copies). The full, authoritative keymap lives in
 `crates/application/tide-app/README.md`; this is the condensed version.
 
@@ -215,6 +217,8 @@ mode, an empty unnamed buffer in Insert mode. `Esc` never quits — only
 | Ctrl+N | New file (prompt; creates and binds the file on Enter) |
 | F1 | Help overlay (static keymap) |
 | Ctrl+E | Toggle explorer sidebar |
+| Ctrl+W | Close the active tab (the last tab closes to an empty buffer) |
+| Alt+Left / Alt+Right | Previous / next tab (wraps); you can also click a tab, or its `×` to close it |
 | Ctrl+P | Fuzzy file palette |
 | Ctrl+O | Document outline picker |
 | Ctrl+F | Find bar |
@@ -248,22 +252,36 @@ mode, an empty unnamed buffer in Insert mode. `Esc` never quits — only
 | `p` | Toggle an opened image file between Preview and Source (no-op otherwise) |
 | Other printable keys | Ignored — Normal mode never inserts |
 
-An empty unnamed buffer shows a centred empty state instead of a blank
-screen: `Tide`, the tagline, and mode-appropriate hints (`Type`/`i` to
-start writing, `Ctrl+N` new file, `F1` help, `Ctrl+C` quit, plus
-`Ctrl+P`/`Ctrl+E` when the folder has files), collapsing to one line on
-small terminals. It disappears on the first typed character, for a named
-empty file, and while any modal (palette/outline/find/new-file/help) is
+Open files appear as tabs in the top row of the editor pane (terminals of
+20+ rows). Opening a file from the explorer or palette adds a tab, or
+switches to it if it is already open; each tab keeps its own unsaved
+edits, undo history, cursor and scroll. `●` marks unsaved changes and `×`
+closes a tab. Quitting warns if any tab has unsaved changes. Opening
+another file no longer requires saving first.
+
+An empty unnamed buffer shows a centred, block-letter `TIDE` wordmark (solid letters with an outline shadow),
+the tagline, and shortcuts (`Ctrl+N` new file,
+`F1` help, `Ctrl+C` quit, plus `Ctrl+P`/`Ctrl+E` when the folder has files).
+Command icons follow `editor.file_icons`, and shortcuts align on the right.
+Smaller terminals use a plain title or a one-line fallback. The empty
+state disappears when a file opens and while any modal
+(palette/outline/find/new-file/help) is
 open. Finishing a mouse selection copies it to the clipboard
 (`editor.copy_on_select`, on by default).
+
+On taller terminals the tab bar takes the top row, followed by a blank
+margin row before the editor and explorer, and the footer has a blank row
+above and below it. The footer spans the whole
+window, under the explorer, and wide Markdown panes keep a margin of up to
+8 cells on each side.
 
 ### Explorer sidebar — Ctrl+E toggles
 
 Open by default at startup (toggle anytime with `Ctrl+E`). Its root is
 decided once at startup: a directory argument (`tide some/dir`) roots it
 there and opens an empty buffer; a file argument roots it at the file's
-parent; with no argument it is always the current directory (a restored
-session document may still open, but does not move the root). Built via
+parent. With no argument, Tide roots the explorer at the current directory
+and opens an empty buffer. Built via
 the `ignore`-backed walker with a single-level filesystem fallback, and
 rebuilt whenever the file watcher reports a change in that directory
 (collapsed/expanded state and selection are preserved; new directories
@@ -274,10 +292,10 @@ the sidebar leaves it open.
 
 | Key | Action (while explorer pane is focused) |
 |---|---|
-| Up / Down (`k`/`j`) | Move selection over visible entries |
+| Up / Down | Move selection over visible entries |
 | PageUp / PageDown | Move selection by one visible page (clamped at both ends) |
-| Left (`h`) / Right (`l`) | Collapse / expand the selected directory (ignored on a file) |
-| Enter / Space | Toggle directory, or open file (sidebar stays open) |
+| Left / Right | Collapse / expand the selected directory (ignored on a file) |
+| Enter | Toggle directory, or open file (sidebar stays open) |
 | Esc | Focus the document (sidebar stays open) |
 | Ctrl+E | Toggle the sidebar (closing returns focus to the document) |
 
@@ -313,9 +331,9 @@ picker is modal.
 
 | Key | Action (while outline open) |
 |---|---|
-| Up / Down (`k`/`j`) | Move selection (clamped) |
+| Up / Down | Move selection (clamped) |
 | PageUp / PageDown | Move by one visible page |
-| Enter / Space | Jump the cursor to the heading's source and close |
+| Enter | Jump the cursor to the heading's source and close |
 | Esc or Ctrl+O | Close without moving the cursor |
 
 Clicking a drawn heading jumps to it; the wheel moves the selection.
@@ -383,8 +401,7 @@ palette and the explorer still work; edits and Insert mode are refused
 with a status hint; there are no Markdown semantics — no outline
 headings from `#` comments, no link/task activation on source text).
 An *empty/new* code file is editable so it can be created
-(`tide todo.txt` then type, then save). An unnamed buffer is treated
-as Markdown.
+(`tide todo.txt`, press `i`, then type and save).
 
 ## Watching
 
@@ -471,17 +488,13 @@ Not yet wired into the app (library implementations exist):
   the document, without re-opening it.
 - Explorer Home/End fall through to document cursor movement while the
   sidebar is focused.
-- Images render as true-colour half-blocks or cards only; native Kitty
-  graphics and Sixel presenters are not emitted yet (capability detection
-  and OSC 8 hyperlinks are wired; see
-  `docs/architecture/terminal-compatibility.md`).
+- The Kitty graphics presenter handles fully visible blocks. Images at
+  the bottom edge of the viewport or covered by a modal use half-blocks.
 - No configurable keybindings, no LSP, no Tokio/async runtime, no plugin
   execution.
 - Full reparse and relayout on every edit (see `LayoutCache` above);
   layout results and decoded images are cached, but parsing is not
   incremental.
-- Saving an unnamed buffer (`[No Name]`) is not possible; there is no
-  save-as prompt.
 
 The legacy Go editor is frozen at v1.4.0 on the `v1` branch.
 

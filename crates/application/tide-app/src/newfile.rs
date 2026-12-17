@@ -76,10 +76,6 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// this refuses up front (B02; see the module docs): status
     /// only, no prompt.
     pub(crate) fn open_newfile_prompt(&mut self, kind: NewFilePromptKind) -> Action {
-        if kind == NewFilePromptKind::New && self.path.is_some() && self.is_modified() {
-            self.status = "Unsaved changes — save first (Ctrl+S)".to_owned();
-            return Action::Redraw;
-        }
         self.focus_document();
         self.palette = None;
         self.outline = None;
@@ -171,9 +167,23 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             self.status = format!("Cannot create {}: {error}", parent.display());
             return Ok(Action::Redraw);
         }
-        // Remember where the previously bound document was left
-        // before switching away from it (as in `open_file`).
-        self.capture_current_view_state();
+        // A new file made while another file is open gets its own tab:
+        // the open document is parked (edits and undo intact) and the
+        // new file starts from an empty buffer. Save As on an unnamed
+        // buffer rebinds the live buffer instead.
+        if state.kind == NewFilePromptKind::New && self.path.is_some() {
+            self.park_active_into_new_tab();
+            self.replace_buffer_contents("")?;
+            self.history = tide_history::History::new();
+            self.edit_group = None;
+            self.cursor = 0;
+            self.selection_anchor = None;
+            self.scroll_line = 0;
+        } else {
+            // Remember where the previously bound document was left
+            // before switching away from it (as in `open_file`).
+            self.capture_current_view_state();
+        }
         self.session.open(target.clone());
         self.path = Some(target.clone());
         let byte_len = self.buffer.byte_len();

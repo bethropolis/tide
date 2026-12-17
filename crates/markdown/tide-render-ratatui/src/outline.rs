@@ -6,7 +6,6 @@ use ratatui::{
     Frame,
     layout::Rect,
     text::{Line as UiLine, Span as UiSpan},
-    widgets::{Block, Borders, Paragraph},
 };
 use tide_render_model::{OutlineData, palette_box};
 use tide_theme::{Theme, style_name};
@@ -58,8 +57,6 @@ pub(crate) fn draw_outline(
             .style(style_name::TEXT)
             .overlay(theme.style(style_name::SELECTION_ROW)),
     );
-    let surface_style = to_ratatui(theme.style(style_name::SURFACE));
-    let border_style = to_ratatui(theme.style(style_name::OVERLAY_BORDER));
     let mut lines: Vec<UiLine> = vec![UiLine::from(UiSpan::styled("Outline", title_style))];
     let (start, end) = outline.visible_window(b.capacity());
     let clamped_selected = outline.clamped_selected();
@@ -73,21 +70,10 @@ pub(crate) fn draw_outline(
         } else {
             base
         };
-        lines.push(UiLine::from(UiSpan::styled(
-            format!("{indent}{}", item.label),
-            style,
-        )));
+        lines.push(UiLine::from(format!("{indent}{}", item.label)).style(style));
     }
 
-    if b.bordered() {
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_style(border_style)
-            .style(surface_style);
-        frame.render_widget(Paragraph::new(lines).block(block), box_area);
-    } else {
-        frame.render_widget(Paragraph::new(lines).style(surface_style), box_area);
-    }
+    crate::draw::draw_popup(frame, box_area, b.bordered(), theme, lines);
 }
 
 #[cfg(test)]
@@ -155,6 +141,7 @@ mod tests {
             Color::Rgb(4, 5, 6),
             "empty interior uses surface bg"
         );
+        assert_eq!(buffer[(30, 4)].bg, Color::Rgb(7, 8, 9));
         assert_eq!(buffer[(9, 4)].symbol(), "H");
         assert_eq!(
             buffer[(9, 4)].bg,

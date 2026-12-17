@@ -23,7 +23,7 @@
 
 use tide_buffer_api::TextBuffer;
 use tide_markdown_api::MarkdownParser;
-use tide_render_model::palette_box;
+use tide_render_model::help_box;
 use tide_terminal_api::{KeyCode, KeyEvent};
 
 use crate::App;
@@ -35,15 +35,14 @@ pub(crate) const HELP_ROWS: &[(&str, &str)] = &[
     ("F1", "This help (Esc closes)"),
     ("Ctrl+S", "Save; on an unnamed buffer, Save As"),
     ("Ctrl+N", "New file"),
+    ("Ctrl+W", "Close tab"),
+    ("Alt+Left / Alt+Right", "Previous / next tab"),
     ("Ctrl+E", "Toggle explorer sidebar"),
     ("Ctrl+P", "Open file (fuzzy palette)"),
     ("Ctrl+O", "Document outline"),
     ("Ctrl+F", "Find"),
     ("n / N", "Repeat last find, next / previous (Normal)"),
-    (
-        "Ctrl+C",
-        "Copy selection; quit when nothing selected (twice if unsaved)",
-    ),
+    ("Ctrl+C", "Copy; quit if no selection (2× if unsaved)"),
     ("Ctrl+X / Ctrl+V", "Cut / paste"),
     ("Ctrl+Z / Ctrl+Shift+Z", "Undo / redo"),
     ("Ctrl+A", "Select all"),
@@ -52,14 +51,12 @@ pub(crate) const HELP_ROWS: &[(&str, &str)] = &[
     ("Ctrl+Home / Ctrl+End", "Document start / end"),
     ("Arrows", "Move (Shift extends selection)"),
     ("Home / End, PgUp / PgDn", "Line start/end, page up/down"),
-    (
-        "i a I A o O",
-        "Enter Insert at cursor / line positions (Normal)",
-    ),
-    ("Enter", "Fold/unfold details, then activate link (Normal)"),
-    ("p", "Toggle image preview / source (Normal, image files)"),
-    ("b", "Toggle dynamic badges online/off (this workspace)"),
-    ("Esc", "Insert→Normal; clear selection; close overlay"),
+    ("i a I A o O", "Enter Insert (Normal)"),
+    ("Enter", "Fold details / open link (Normal)"),
+    ("p", "Image preview / source (Normal)"),
+    ("s", "Autosave on close on/off (Normal)"),
+    ("b", "Dynamic badges on/off (workspace)"),
+    ("Esc", "Normal mode; deselect; close overlay/file"),
     ("Tab", "Focus explorer (Normal, if shown)"),
 ];
 
@@ -91,10 +88,18 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// Visible row capacity at maximum box height (outline rule:
     /// at least 1 so short terminals still page by one).
     pub(crate) fn help_visible_rows(&self) -> usize {
-        palette_box(
+        let width_of = |pick: fn(&(&'static str, &'static str)) -> &'static str| {
+            HELP_ROWS
+                .iter()
+                .map(|row| tide_text::display_width(pick(row)))
+                .max()
+                .unwrap_or(0)
+        };
+        help_box(
             usize::from(self.width),
             self.body_rows(),
             self.help_row_count(),
+            width_of(|row| row.0) + 2 + width_of(|row| row.1),
         )
         .capacity()
         .max(1)

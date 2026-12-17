@@ -151,6 +151,8 @@ pub struct EmptyStateData {
     pub footer: String,
     /// Mode-dependent `(key, description)` hint rows.
     pub hints: Vec<(String, String)>,
+    /// Show command icons when the editor's icon setting is enabled.
+    pub icons: bool,
     /// One-line small-window fallback (mode-specific; see above).
     pub one_line: String,
 }
@@ -269,6 +271,9 @@ pub struct OverlayData {
     pub empty_state: Option<EmptyStateData>,
     /// Help overlay, when open (modal, like the outline).
     pub help: Option<HelpData>,
+    /// Open documents, drawn as a tab bar in the top gutter row of the
+    /// editor pane (taller terminals only; empty draws nothing).
+    pub tabs: Vec<crate::TabItem>,
 }
 
 /// Computes the visible `(start, end)` slice of a list of
@@ -454,6 +459,34 @@ pub fn palette_box(terminal_width: usize, body_height: usize, item_count: usize)
     }
 }
 
+/// Help box: sized to its content (`content_width` cells plus a border and
+/// two columns of padding per side; a title row plus `row_count` rows),
+/// clamped to and centred in `terminal_width` x `body_height`.
+#[must_use]
+pub fn help_box(
+    terminal_width: usize,
+    body_height: usize,
+    row_count: usize,
+    content_width: usize,
+) -> PaletteBox {
+    if terminal_width == 0 || body_height == 0 {
+        return PaletteBox {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        };
+    }
+    let width = content_width.saturating_add(6).min(terminal_width);
+    let height = row_count.saturating_add(3).min(body_height);
+    PaletteBox {
+        x: (terminal_width - width) / 2,
+        y: (body_height - height) / 2,
+        width,
+        height,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -546,6 +579,7 @@ mod tests {
             tagline: "Markdown-first terminal workspace".to_owned(),
             footer: "/tmp/proj".to_owned(),
             hints: vec![("Ctrl+N".to_owned(), "New file".to_owned())],
+            icons: true,
             one_line: "Tide — Ctrl+N new file · F1 help · Ctrl+C quit".to_owned(),
         };
         assert_eq!(empty.variant, EmptyStateVariant::HasFiles);
@@ -613,6 +647,19 @@ mod tests {
         assert_eq!(sidebar_width_sized(80, false, Some(20)), 0);
         assert_eq!(sidebar_width_sized(1, true, Some(20)), 0);
         assert_eq!(sidebar_width_sized(0, true, Some(20)), 0);
+    }
+
+    #[test]
+    fn help_box_fits_content_and_clamps() {
+        let b = help_box(120, 40, 22, 69);
+        assert_eq!((b.x, b.y, b.width, b.height), (22, 7, 75, 25));
+        let narrow = help_box(40, 9, 22, 69);
+        assert_eq!(
+            (narrow.x, narrow.y, narrow.width, narrow.height),
+            (0, 0, 40, 9)
+        );
+        let zero = help_box(0, 0, 22, 69);
+        assert_eq!((zero.width, zero.height), (0, 0));
     }
 
     #[test]

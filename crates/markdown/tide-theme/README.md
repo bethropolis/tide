@@ -43,11 +43,9 @@ here.
   divider) rather than the muted text colour.
 - Selection: selection background `#393053`.
 - Code: `code_bg` is `#242236`.
-- Sidebar surface: `sidebar_bg` is `#181825`; `surface` and
-  `sidebar_bg` share this one palette field this wave. The
-  explorer hover wash (`hover_bg`) is its midpoint tint toward
-  the selection wash: `#28243C`, distinct from the selected-row
-  wash.
+- The explorer uses `sidebar_bg` (`#0F1018`), with a `#242036`
+  hover tint. The footer uses `statusbar` (`#1D1D2B`) and
+  overlay panels use `surface` (`#181825`).
 - Lists and code cards (Phase 6): unordered bullets colour by depth
   via `list_marker_1` / `list_marker_2` / `list_marker_3` (accent,
   lighter purple, secondary — `#B4A0F5`/`#CDB9F5`/`#A6ADC8`).
@@ -62,11 +60,8 @@ here.
 
 Alongside the existing names, the refresh adds:
 
-- `surface` — a local filled surface for sidebar, status, and overlay
-  areas (not a global editor background). This wave it shares the
-  `sidebar_bg` palette field (see above).
-- `sidebar_bg` — the explorer sidebar fill (same field as `surface`
-  this wave).
+- `surface` — the overlay panel fill.
+- `sidebar_bg` — the explorer sidebar fill.
 - `overlay_border` — the border of modal overlay boxes; coloured
   with the border colour (`#76748F`).
 - `status_file` — the filename segment of the status line.

@@ -29,7 +29,10 @@
 use std::sync::{Arc, OnceLock};
 
 use crate::data_uri::{self, MAX_DATA_URI_BYTES};
-use crate::{DecodedImage, ImageError, SvgBackground, exceeds_pixel_cap, fitted_dimensions};
+use crate::{
+    DecodedImage, ImageError, SvgBackground, exceeds_pixel_cap, fitted_dimensions,
+    scaled_dimensions,
+};
 
 /// Maximum accepted SVG input size in bytes (8 MiB), compressed
 /// size for `.svgz`.
@@ -366,6 +369,7 @@ pub(crate) fn load_scaled_svg(
     max_w: u32,
     max_h: u32,
     background: SvgBackground,
+    fill_viewport: bool,
 ) -> Result<DecodedImage, ImageError> {
     let max_w = max_w.max(1);
     let max_h = max_h.max(1);
@@ -409,7 +413,12 @@ pub(crate) fn load_scaled_svg(
         )));
     }
     let to_dim = |v: f32| v.ceil().clamp(1.0, u32::MAX as f32) as u32;
-    let (target_w, target_h) = fitted_dimensions(to_dim(iw), to_dim(ih), max_w, max_h);
+    let fit = if fill_viewport {
+        scaled_dimensions
+    } else {
+        fitted_dimensions
+    };
+    let (target_w, target_h) = fit(to_dim(iw), to_dim(ih), max_w, max_h);
     if exceeds_pixel_cap(target_w, target_h) {
         return Err(ImageError::TooLarge(format!(
             "rendered SVG would be {target_w}x{target_h}, limit is {} pixels",
@@ -417,8 +426,8 @@ pub(crate) fn load_scaled_svg(
         )));
     }
 
-    // Rasterize directly at the target size (vector-exact, no
-    // intermediate bitmap, never upscaled beyond intrinsic size).
+    // Rasterize the paths at the output resolution without stretching
+    // a bitmap of the SVG's declared intrinsic size.
     let scale = (target_w as f32 / iw).min(target_h as f32 / ih);
     let mut pixmap = resvg::tiny_skia::Pixmap::new(target_w, target_h).ok_or_else(|| {
         ImageError::TooLarge(format!("could not allocate {target_w}x{target_h} pixmap"))
@@ -466,6 +475,7 @@ pub(crate) fn load_scaled_svg(
     _max_w: u32,
     _max_h: u32,
     _background: SvgBackground,
+    _fill_viewport: bool,
 ) -> Result<DecodedImage, ImageError> {
     if bytes.len() > MAX_SVG_BYTES {
         return Err(ImageError::TooLarge(format!(

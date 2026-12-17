@@ -155,6 +155,11 @@ pub struct App<B: TextBuffer, P: MarkdownParser> {
     /// instead of overwriting (B13); a second consecutive Ctrl+S
     /// overwrites. Cleared by any other event.
     pub(crate) save_overwrite_armed: bool,
+    /// Whether closing the document (`Esc` in Normal with no
+    /// selection) saves unsaved changes first (default `true`) instead
+    /// of refusing. Toggled by `s` in Normal mode; session-volatile
+    /// (not persisted), like `image_preview`.
+    pub(crate) autosave_on_close: bool,
     /// Open typing-coalescing group kind (B15), if any. While set,
     /// `history` has an open transaction collecting consecutive
     /// inserts/backspaces/deletes into one undo step.
@@ -334,6 +339,8 @@ pub struct App<B: TextBuffer, P: MarkdownParser> {
     pub(crate) palette: Option<PaletteState>,
     /// Current editing mode (Normal/Insert), orthogonal to `focus`.
     pub(crate) mode: EditorMode,
+    /// The filesystem editor needs a named document before entering Insert.
+    requires_edit_path: bool,
     /// Current pane focus (Document/Explorer), orthogonal to `mode`.
     pub(crate) focus: PaneFocus,
     /// Optional opener invoked with the full destination when a
@@ -416,6 +423,10 @@ pub struct App<B: TextBuffer, P: MarkdownParser> {
     /// Cumulative off-thread render counters (see
     /// [`App::render_stats`]).
     pub(crate) render_stats: RenderStats,
+    /// Open documents: `None` marks the live one (`active_tab`), every
+    /// other entry is a parked snapshot (see `tabs.rs`).
+    pub(crate) tabs: Vec<Option<crate::tabs::TabSnapshot>>,
+    pub(crate) active_tab: usize,
 }
 
 impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
@@ -427,15 +438,36 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         width: u16,
         height: u16,
     ) -> Result<Self, AppError> {
+        Self::new_with_edit_policy(buffer, parser, path, width, height, false)
+    }
+
+    /// Creates a filesystem editor that starts in Normal mode. Unnamed
+    /// sessions can browse and create files before they start editing.
+    pub fn new_file_editor(
+        buffer: B,
+        parser: P,
+        path: Option<PathBuf>,
+        width: u16,
+        height: u16,
+    ) -> Result<Self, AppError> {
+        Self::new_with_edit_policy(buffer, parser, path, width, height, true)
+    }
+
+    fn new_with_edit_policy(
+        buffer: B,
+        parser: P,
+        path: Option<PathBuf>,
+        width: u16,
+        height: u16,
+        requires_edit_path: bool,
+    ) -> Result<Self, AppError> {
         let initial_len = buffer.byte_len();
         let initial_revision = buffer.revision();
         let mut session = Session::new();
         if let Some(path) = &path {
             session.open(path.clone());
         }
-        // Owner decision: a bound file starts in Normal mode; an
-        // unnamed buffer starts in Insert mode.
-        let start_mode = if path.is_some() {
+        let start_mode = if requires_edit_path || path.is_some() {
             EditorMode::Normal
         } else {
             EditorMode::Insert
@@ -483,6 +515,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             saved_disk_state,
             pending_quit: false,
             save_overwrite_armed: false,
+            autosave_on_close: true,
             edit_group: None,
             edit_group_end: 0,
             line_ending,
@@ -521,6 +554,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             files_truncated: false,
             palette: None,
             mode: start_mode,
+            requires_edit_path,
             focus: PaneFocus::Document,
             link_opener: None,
             image_resolver: None,
@@ -539,6 +573,8 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             next_render_id: 1,
             render_offload_enabled: false,
             render_stats: RenderStats::default(),
+            tabs: vec![None],
+            active_tab: 0,
         };
         // Construction-time force-sync (doc §3.2): the first frame
         // is never stale, and builders must leave a consistent model.
@@ -996,6 +1032,10 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     #[must_use]
     pub fn path(&self) -> Option<&PathBuf> {
         self.path.as_ref()
+    }
+
+    pub(crate) fn needs_edit_path(&self) -> bool {
+        self.requires_edit_path && self.path.is_none()
     }
 
     /// Current status-line text.

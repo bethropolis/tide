@@ -111,15 +111,15 @@ fn assert_cursor_visible(app: &App<CropBuffer, PulldownParser>) {
         "cursor line {line} outside visible [{scroll}, {})",
         scroll + rows
     );
-    let total = app.virtual_line_count();
     assert!(
-        scroll <= total.saturating_sub(rows),
+        scroll <= app.max_scroll(),
         "scroll {scroll} past virtual max {}",
-        total.saturating_sub(rows)
+        app.max_scroll()
     );
     let offset = app.model.line_offset;
     assert!(
-        scroll >= offset && scroll + rows <= offset + app.model.lines.len(),
+        scroll >= offset
+            && (scroll + rows).min(app.virtual_line_count()) <= offset + app.model.lines.len(),
         "visible window [{scroll}, {}) not fully materialized \
          (slice starts {offset}, len {})",
         scroll + rows,
@@ -349,7 +349,7 @@ fn windowed_plain_resize_clamps_scroll_both_ways() {
         },
     );
     assert_cursor_visible(&app);
-    assert_eq!(app.view().scroll_line, total - 29);
+    assert_eq!(app.view().scroll_line, total - 25);
     assert_eq!(cursor_line(&app), 599);
 
     // Shorter: cursor stays visible, scroll re-clamps.

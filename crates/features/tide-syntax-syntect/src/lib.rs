@@ -11,6 +11,10 @@
 
 #![forbid(unsafe_code)]
 
+mod config;
+mod dockerfile;
+mod typescript;
+
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -95,8 +99,28 @@ impl SyntectHighlighter {
         source: &str,
         language_hint: Option<&str>,
     ) -> Vec<HighlightedSpan> {
+        if let Some(spans) = config::highlight_config(source, language_hint) {
+            return spans;
+        }
+        if dockerfile::is_dockerfile_hint(language_hint) {
+            return dockerfile::highlight_dockerfile(source);
+        }
+        let typescript = typescript::is_typescript_hint(language_hint);
         let set = syntax_set();
-        let Some(syntax) = find_syntax(set, language_hint) else {
+        // TypeScript reuses the bundled JavaScript grammar plus an overlay.
+        let jsx = language_hint.is_some_and(|h| {
+            h.trim()
+                .trim_start_matches('.')
+                .rsplit('.')
+                .next()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("jsx"))
+        });
+        let hint = if typescript || jsx {
+            Some("js")
+        } else {
+            language_hint
+        };
+        let Some(syntax) = find_syntax(set, hint) else {
             return self.highlight_plain(source);
         };
 
@@ -116,6 +140,9 @@ impl SyntectHighlighter {
                 ),
             }
             line_start += line.len();
+        }
+        if typescript {
+            return typescript::overlay(spans, source);
         }
         spans
     }
@@ -402,6 +429,69 @@ mod tests {
 
     fn find_style<'a>(spans: &'a [HighlightedSpan], text: &str) -> Option<&'a HighlightedSpan> {
         spans.iter().find(|s| s.text == text)
+    }
+
+    #[test]
+    fn common_languages_resolve_to_non_plain_highlighting() {
+        let highlighter = SyntectHighlighter::new();
+        for (hint, source) in [
+            ("rs", "pub fn f() {}\n"),
+            ("js", "const a = 1;\n"),
+            ("jsx", "const a = 1;\n"),
+            ("ts", "const a: number = 1;\n"),
+            ("tsx", "const a: number = 1;\n"),
+            ("mts", "export const a = 1;\n"),
+            ("json", "{\"a\": 1}\n"),
+            ("yaml", "a: 1\n"),
+            ("yml", "a: 1\n"),
+            ("toml", "a = 1\n"),
+            ("sh", "echo hi # c\n"),
+            ("py", "def f():\n    pass\n"),
+            ("go", "func main() {}\n"),
+            ("Dockerfile", "FROM node\n"),
+            ("Dockerfile.dev", "FROM node\n"),
+            ("Makefile", "all:\n\techo hi\n"),
+            (".env", "A=1\n"),
+            ("css", "a { color: red; }\n"),
+            ("html", "<a href=\"x\">y</a>\n"),
+            ("sql", "SELECT 1;\n"),
+        ] {
+            let spans = highlighter.highlight(source, Some(hint));
+            assert_partitions(source, &spans);
+            assert!(
+                spans.iter().any(|span| span.style != style::PLAIN),
+                "{hint} produced only plain spans"
+            );
+        }
+    }
+
+    #[test]
+    fn typescript_keywords_and_types_are_styled_over_the_js_grammar() {
+        let highlighter = SyntectHighlighter::new();
+        let source = "interface A { readonly id: number; }\nconst x = y as string; // c\nconst o = { type: 1 };\n";
+        let spans = highlighter.highlight(source, Some("ts"));
+        assert_partitions(source, &spans);
+        for (text, token) in [
+            ("interface", style::KEYWORD),
+            ("readonly", style::KEYWORD),
+            ("number", style::TYPE),
+            ("as", style::KEYWORD),
+            ("string", style::TYPE),
+            ("// c", style::COMMENT),
+        ] {
+            assert!(
+                spans
+                    .iter()
+                    .any(|span| span.text.trim() == text && span.style == token),
+                "{text}: {spans:?}"
+            );
+        }
+        // An object key named like a keyword stays plain.
+        assert!(
+            !spans
+                .iter()
+                .any(|span| span.text == "type" && span.style == style::KEYWORD)
+        );
     }
 
     #[test]

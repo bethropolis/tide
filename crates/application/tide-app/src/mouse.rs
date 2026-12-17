@@ -162,7 +162,26 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             // click-to-close).
             return Ok(Action::None);
         }
-        let row = usize::from(mouse.row);
+        let Some(row) = usize::from(mouse.row)
+            .checked_sub(tide_render_model::body_top(usize::from(self.height)))
+        else {
+            // The gutter row above the panes is the tab bar (editor
+            // columns only); elsewhere it is blank padding.
+            if mouse.row == 0 && column >= self.sidebar_width() {
+                return self.handle_tab_click(column - self.sidebar_width());
+            }
+            // The sidebar starts at `pane_top`, one row above the body:
+            // its header row sits in this gutter band.
+            let pane_top = tide_render_model::pane_top(usize::from(self.height));
+            if pane_top > 0
+                && usize::from(mouse.row) == pane_top
+                && column < self.sidebar_width().saturating_sub(1)
+            {
+                self.focus_explorer();
+                return Ok(Action::Redraw);
+            }
+            return Ok(Action::None);
+        };
         let sidebar = self.sidebar_width();
         // 1) Divider: the last sidebar column starts a width drag.
         // Dragging the divider deliberately does NOT take keyboard
@@ -173,11 +192,14 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             return Ok(Action::Redraw);
         }
         if column < sidebar {
+            // Sidebar rows are measured from `pane_top`, one row above
+            // the editor body (row 0 = tree header).
+            let row = row + tide_render_model::pane_top(usize::from(self.height));
             // Click on the status row (drawn full-width below the
             // body, including under the sidebar column): ignore, as
             // for body clicks below. Rows past the terminal height
             // cannot occur from a real terminal.
-            if row >= self.body_rows() {
+            if row >= tide_render_model::sidebar_rows(usize::from(self.height)) {
                 return Ok(Action::None);
             }
             // 2) Header row (row 0 draws the tree-root label):
@@ -245,9 +267,8 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             }
             return Ok(action);
         }
-        if row == self.body_rows() {
-            // Click on the status row: ignore. Rows past it clamp to
-            // the last body row (hit-testing clamps overshoot).
+        if row >= self.body_rows() && mouse.row < self.height {
+            // Click on the footer or its padding: ignore.
             return Ok(Action::None);
         }
         let row = row.min(self.body_rows().saturating_sub(1));
@@ -296,6 +317,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                 true,
                 Some(column + 1),
             ));
+            self.reflow_sidebar();
             return Ok(Action::Redraw);
         }
         if !self.mouse_dragging {
@@ -307,7 +329,9 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         self.require_current_model()?;
         // Dragging onto the status row clamps to the last body row;
         // dragging into the sidebar clamps to the first body column.
-        let row = (usize::from(mouse.row)).min(self.body_rows().saturating_sub(1));
+        let row = usize::from(mouse.row)
+            .saturating_sub(tide_render_model::body_top(usize::from(self.height)))
+            .min(self.body_rows().saturating_sub(1));
         let column = usize::from(mouse.column).saturating_sub(self.sidebar_width());
         let Some(byte) = self.source_byte_at_cell(column, row) else {
             return Ok(Action::None);
@@ -370,7 +394,8 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         // status row scrolls the document like any other column.
         if self.show_explorer
             && usize::from(mouse.column) < self.sidebar_width()
-            && usize::from(mouse.row) < self.body_rows()
+            && usize::from(mouse.row)
+                < tide_render_model::body_top(usize::from(self.height)) + self.body_rows()
         {
             // Wheel over the sidebar focuses it and scrolls the
             // entry window by 3 entries, clamped to the last full
@@ -390,7 +415,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             }
             return Action::Redraw;
         }
-        let max_scroll = self.virtual_line_count().saturating_sub(self.body_rows());
+        let max_scroll = self.max_scroll();
         let previous_scroll = self.scroll_line;
         self.scroll_line = if down {
             (self.scroll_line + WHEEL_LINES).min(max_scroll)
@@ -434,9 +459,15 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             return Ok(Action::None);
         }
         let column = usize::from(mouse.column);
-        let row = usize::from(mouse.row);
+        let rows = usize::from(self.height);
+        let row = usize::from(mouse.row).saturating_sub(tide_render_model::pane_top(rows));
         let sidebar = self.sidebar_width();
-        let hovered = if sidebar == 0 || column >= sidebar || row == 0 || row >= self.body_rows() {
+        let hovered = if sidebar == 0
+            || column >= sidebar
+            || usize::from(mouse.row) < tide_render_model::pane_top(rows)
+            || row == 0
+            || row >= tide_render_model::sidebar_rows(rows)
+        {
             None
         } else {
             let len = self.visible_explorer_entries().len();

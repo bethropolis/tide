@@ -74,6 +74,55 @@ fn prompt_query(app: &TestApp) -> String {
 }
 
 #[test]
+fn filesystem_session_requires_a_file_before_insert() {
+    let dir = unique_temp_dir("named-editing");
+    let mut app = TestApp::new_file_editor(
+        CropBuffer::from_text(""),
+        PulldownParser::new(),
+        None,
+        80,
+        24,
+    )
+    .expect("file editor")
+    .with_explorer(ExplorerTree::new(dir.clone()));
+    assert_eq!(app.mode(), EditorMode::Normal);
+    let view = app.view();
+    let hints = &view
+        .overlay
+        .empty_state
+        .as_ref()
+        .expect("welcome screen")
+        .hints;
+    assert_eq!(hints[0].0, "Ctrl+N");
+    assert!(hints.iter().all(|(key, _)| key != "i" && key != "Type"));
+
+    type_chars(&mut app, "xyz");
+    app.handle_event(TerminalEvent::Paste("clipboard".into()))
+        .expect("paste");
+    assert!(app.buffer_text().is_empty());
+    for key_char in ['i', 'a', 'I', 'A', 'o', 'O'] {
+        app.handle_event(key(KC::Char(key_char)))
+            .expect("attempt insert");
+        assert!(app.is_newfile_open());
+        assert_eq!(app.mode(), EditorMode::Normal);
+        assert!(app.path().is_none());
+        app.handle_event(key(KC::Esc)).expect("cancel");
+    }
+
+    app.handle_event(ctrl_key('n')).expect("new file");
+    app.handle_event(key(KC::Enter)).expect("create file");
+    let target = dir.join("untitled.md");
+    assert_eq!(app.path(), Some(&target));
+    assert!(target.is_file());
+    assert_eq!(app.mode(), EditorMode::Normal);
+    app.handle_event(key(KC::Char('i'))).expect("enter insert");
+    assert_eq!(app.mode(), EditorMode::Insert);
+    type_chars(&mut app, "hello");
+    assert_eq!(app.buffer_text(), "hello");
+    std::fs::remove_dir_all(dir).expect("remove temporary directory");
+}
+
+#[test]
 fn ctrl_n_creates_untitled_md_in_explorer_root_and_saves_scratch() {
     let dir = unique_temp_dir("ctrl-n");
     let target = dir.join("untitled.md");
@@ -182,7 +231,7 @@ fn save_as_esc_leaves_buffer_and_path_unchanged() {
 }
 
 #[test]
-fn ctrl_n_refused_for_modified_named_buffer() {
+fn ctrl_n_opens_prompt_for_modified_named_buffer() {
     let dir = unique_temp_dir("ctrl-n-modified");
     let file = dir.join("doc.md");
     std::fs::write(&file, "orig").expect("seed");
@@ -201,15 +250,10 @@ fn ctrl_n_refused_for_modified_named_buffer() {
 
     app.handle_event(ctrl_key('n')).expect("ctrl+n");
     assert!(
-        !app.is_newfile_open(),
-        "B02: no prompt for a dirty named buffer"
+        app.is_newfile_open(),
+        "a dirty named buffer is parked in a tab on confirm, so the prompt opens"
     );
-    assert!(
-        app.status().contains("Unsaved changes"),
-        "status mirrors open_file: {}",
-        app.status()
-    );
-    assert_eq!(app.path(), Some(&file), "binding unchanged");
+    assert_eq!(app.path(), Some(&file), "binding unchanged until confirm");
     assert_eq!(app.buffer_text(), "Xorig");
     let _ = std::fs::remove_dir_all(&dir);
 }

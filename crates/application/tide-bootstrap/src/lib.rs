@@ -56,7 +56,7 @@ pub type EditorApp = TideApp<CropBuffer, PulldownParser>;
 /// (`docs/plans/performance.md`): when enabled, bootstrap and the CLI
 /// log per-phase timings to stderr via `tracing`
 /// (target `tide_startup`) so startup regressions are attributable
-/// (session restore, file read, parse/layout, explorer walk,
+/// (workspace restore, file read, parse/layout, explorer walk,
 /// clipboard, terminal, first draw) without a profiler.
 #[must_use]
 pub fn startup_tracing_enabled() -> bool {
@@ -118,63 +118,39 @@ pub fn build_app(path: Option<PathBuf>, width: u16, height: u16) -> Result<Edito
 /// Wires the concrete providers: syntect syntax highlighting, nucleo
 /// fuzzy matching, the system clipboard (when a display backend is
 /// available), and an explorer tree + palette file list. The explorer
-/// root is chosen by [`initial_explorer_root`] from the original
-/// explicit path alone, independently of any restored session: an
-/// explicit directory roots the explorer there and opens no file
-/// (empty, unbound buffer; session restore is suppressed), an explicit
-/// file roots it at that file's parent, and with no argument it is the
-/// current directory — even when a restored document elsewhere opens
-/// in the buffer. The multi-root workspace is restored alongside the
-/// session (see `resolve_workspace`): restored roots that still exist
-/// are kept, and that same startup root becomes the primary root. The
-/// explorer tree still builds from the startup root alone.
+/// root is chosen by [`initial_explorer_root`]: a directory argument
+/// roots the explorer there and opens an empty buffer, a file argument
+/// opens that file and roots the explorer at its parent, and no argument
+/// starts with an empty buffer rooted at the current directory. The
+/// workspace keeps saved roots that still exist and makes the startup
+/// root primary (see `resolve_workspace`).
 pub fn build_app_with_config(
     path: Option<PathBuf>,
     config: tide_config_model::Config,
     width: u16,
     height: u16,
 ) -> Result<EditorApp, AppError> {
+    build_app_with_graphics(path, config, width, height, false)
+}
+
+/// Builds the editor with high-resolution images for native graphics.
+pub fn build_app_with_graphics(
+    path: Option<PathBuf>,
+    config: tide_config_model::Config,
+    width: u16,
+    height: u16,
+    native_images: bool,
+) -> Result<EditorApp, AppError> {
     let mut phases = StartupPhases::new();
-    // An explicit directory argument is not a file to open: it roots
-    // the explorer (see `initial_explorer_root`) and yields an empty,
-    // unbound buffer. It also suppresses session restore entirely:
-    // `restored` only loads when no explicit path was given, so a
-    // directory (like an explicit file) never picks up the restored
-    // session's document or view state.
-    let explicit_is_dir = path.as_deref().is_some_and(|p| p.is_dir());
-    // Explorer root from the original explicit path alone — computed
-    // before `path` is shadowed by the chosen initial file so a
-    // restored document opened from elsewhere cannot move the root
-    // (no-arg launches root at the cwd; see `initial_explorer_root`).
     let root = initial_explorer_root(path.as_deref());
-    // Session restore (non-fatal): only when the caller passed no
-    // explicit path. A missing/unreadable/malformed session file
-    // simply means "start fresh" — never a startup failure. An
-    // explicit CLI path always wins over the session's active doc
-    // (see `choose_initial_path`).
-    let restored: Option<Session> = if path.is_none() {
-        tide_session::load_restored_session(&tide_session::default_session_path())
-            .ok()
-            .flatten()
-    } else {
-        None
-    };
-    // Workspace restore (non-fatal, like the session): roots are not
-    // a document, so unlike the session this loads even with an
-    // explicit path — the startup root is then simply moved to the
-    // front (see `resolve_workspace`). A missing/unreadable/malformed
-    // workspace file means "start from the startup root alone".
+    let path = path.filter(|path| !path.is_dir());
+    // An unavailable workspace file means the startup root stands alone.
     let restored_workspace =
         tide_workspace::load_restored_workspace(&tide_workspace::default_workspace_path())
             .ok()
             .flatten();
     let workspace = resolve_workspace(restored_workspace, &root, |p| p.exists());
-    phases.mark("session_restore");
-    let path = if explicit_is_dir {
-        None
-    } else {
-        choose_initial_path(path.as_deref(), restored.as_ref(), |p| p.exists())
-    };
+    phases.mark("workspace_restore");
     let text = match &path {
         Some(p) => initial_file_text(p)?,
         None => String::new(),
@@ -206,8 +182,11 @@ pub fn build_app_with_config(
     // `Arc` and clones it onto every render request, so worker-side
     // resolution hits the same loader + decode cache instead of a
     // divergent per-thread cache.
-    let image_resolver = Arc::new(ImageResolver::new(image_loader(svg_background)));
-    let app = TideApp::new(
+    let image_resolver = Arc::new(
+        ImageResolver::new(image_loader(svg_background, native_images))
+            .with_native_graphics(native_images),
+    );
+    let app = TideApp::new_file_editor(
         buffer,
         pulldown_parser_for_badges(&badges_config),
         path,
@@ -252,13 +231,6 @@ pub fn build_app_with_config(
         None => app,
     };
     phases.mark("explorer_root_listing");
-    // Apply the restored session last: its view state for the bound
-    // document (cursor/anchor snapped to grapheme boundaries and
-    // clamped, scroll clamped) takes effect on the fully wired app.
-    let app = match restored {
-        Some(session) => app.with_restored_session(session),
-        None => app,
-    };
     // Clipboard: probe the system backend up front (once — it used
     // to be constructed twice); when it exists use arboard,
     // otherwise degrade to the in-memory clipboard so headless runs
@@ -304,19 +276,24 @@ pub fn build_app_with_config(
 /// rasterize the payload bytes with the decoded mime as the format
 /// hint. SVGs are composited over `svg_background` (theme = alpha
 /// preserved; raster paths unaffected).
-fn image_loader(svg_background: tide_image::SvgBackground) -> ImageLoader {
+fn image_loader(svg_background: tide_image::SvgBackground, native_images: bool) -> ImageLoader {
     Arc::new(move |source, max_w, max_h| {
         let decoded = match source {
-            ImageSource::Path(path) => {
-                tide_image::load_scaled_with_background(path, max_w, max_h, svg_background)
-            }
+            ImageSource::Path(path) => tide_image::load_with_svg_viewport(
+                path,
+                max_w,
+                max_h,
+                svg_background,
+                native_images,
+            ),
             ImageSource::Data { uri } => tide_image::decode_data_uri(uri).and_then(|decoded| {
-                tide_image::load_scaled_bytes_with_background(
+                tide_image::load_bytes_with_svg_viewport(
                     &decoded.data,
                     Some(&decoded.mime),
                     max_w,
                     max_h,
                     svg_background,
+                    native_images,
                 )
             }),
         };
@@ -365,45 +342,6 @@ fn initial_file_text(path: &Path) -> Result<String, AppError> {
     read.map_err(|err| AppError::Io(format!("{}: {err}", path.display())))
 }
 
-/// Chooses which file (if any) a freshly built editor opens.
-///
-/// * An explicit `path` always wins — even over a restored session,
-///   and even when it does not exist yet (a missing explicit file
-///   opens as an empty buffer bound to that path, as before).
-/// * Otherwise the restored session's active path wins, provided it
-///   still exists (`path_exists`); files deleted since the session
-///   was saved are skipped rather than resurrected as empty buffers,
-///   falling back to the first still-existing path in MRU order.
-/// * No explicit path and no usable restored file: `None` (empty
-///   buffer).
-fn choose_initial_path(
-    explicit: Option<&Path>,
-    restored: Option<&Session>,
-    path_exists: impl Fn(&Path) -> bool,
-) -> Option<PathBuf> {
-    if let Some(path) = explicit {
-        return Some(path.to_path_buf());
-    }
-    let session = restored?;
-    if let Some(active) = session.active_path()
-        && path_exists(active)
-    {
-        return Some(active.to_path_buf());
-    }
-    session
-        .mru_paths()
-        .iter()
-        .find(|path| path_exists(path))
-        .cloned()
-        .or_else(|| {
-            session
-                .open_paths()
-                .iter()
-                .find(|path| path_exists(path))
-                .cloned()
-        })
-}
-
 /// Combines a restored workspace with this launch's startup root:
 ///
 /// * restored roots that no longer exist (`exists` is false) are
@@ -448,18 +386,13 @@ pub(crate) fn choose_clipboard(probe_ok: bool) -> ClipboardChoice {
     }
 }
 
-/// Explorer root for a fresh launch, derived from the *explicit*
-/// startup path alone (never from a restored session's document):
+/// Explorer root for a fresh launch, derived from the startup path:
 ///
 /// * `Some(dir)` for an existing directory: the directory itself.
 /// * `Some(file)`: [`explorer_root`] — the file's parent, or the
 ///   current directory for a bare relative filename.
 /// * `None` (no-arg launch): the current directory, falling back to
 ///   `"."` when it cannot be determined.
-///
-/// A restored document may still open in the buffer on a no-arg
-/// launch, but it does not move this root: the explorer stays at the
-/// cwd the user launched from.
 #[must_use]
 pub fn initial_explorer_root(explicit: Option<&Path>) -> PathBuf {
     if let Some(dir) = explicit
@@ -1396,8 +1329,21 @@ pub fn draw_frame_with_body(
     view: &tide_app::AppView<'_>,
     theme: &Theme,
 ) -> ratatui::layout::Rect {
+    draw_frame_with_graphics(frame, view, theme, false).0
+}
+
+/// Draws a frame and returns its body and the native images to present.
+pub fn draw_frame_with_graphics<'a>(
+    frame: &mut ratatui::Frame,
+    view: &tide_app::AppView<'a>,
+    theme: &Theme,
+    native_images: bool,
+) -> (
+    ratatui::layout::Rect,
+    Vec<tide_terminal_crossterm::Graphic<'a>>,
+) {
     let area = frame.area();
-    tide_render_ratatui::draw(
+    let images = tide_render_ratatui::draw_with_images(
         frame,
         view.model,
         theme,
@@ -1407,12 +1353,26 @@ pub fn draw_frame_with_body(
             status: view.status,
             overlay: &view.overlay,
         },
+        native_images,
     );
-    tide_render_ratatui::body_rect_with_width(
+    let body = tide_render_ratatui::body_rect_with_width(
         area,
         !view.overlay.sidebar.is_empty(),
         view.overlay.explicit_sidebar_width,
-    )
+    );
+    let graphics = images
+        .into_iter()
+        .map(|image| tide_terminal_crossterm::Graphic {
+            x: image.x,
+            y: image.y,
+            cols: image.cols,
+            rows: image.rows,
+            width: image.pixels.width,
+            height: image.pixels.height,
+            rgba: &image.pixels.rgba,
+        })
+        .collect();
+    (body, graphics)
 }
 
 /// Visible hyperlink runs for `view` within `body`, mapped to the
@@ -1439,15 +1399,6 @@ pub fn osc8_links_for_view(
 mod tests {
     use super::*;
 
-    fn session_with_active(active: &Path, others: &[&Path]) -> Session {
-        let mut session = Session::new();
-        for other in others {
-            session.open(other.to_path_buf());
-        }
-        session.open(active.to_path_buf());
-        session
-    }
-
     #[test]
     fn panic_hook_install_is_idempotent() {
         install_panic_hook();
@@ -1455,38 +1406,44 @@ mod tests {
     }
 
     #[test]
-    fn explicit_path_always_wins_over_restored_session() {
-        let session = session_with_active(Path::new("/session.md"), &[Path::new("/other.md")]);
-        // Wins even when the session's active file exists...
-        assert_eq!(
-            choose_initial_path(Some(Path::new("/explicit.md")), Some(&session), |_| true),
-            Some(PathBuf::from("/explicit.md"))
-        );
-        // ...and even when nothing exists (missing explicit file opens
-        // as an empty buffer bound to that path, as before).
-        assert_eq!(
-            choose_initial_path(Some(Path::new("/explicit.md")), Some(&session), |_| false),
-            Some(PathBuf::from("/explicit.md"))
-        );
-    }
+    fn bare_launch_starts_empty_with_a_saved_session() {
+        const CHILD: &str = "TIDE_TEST_FRESH_SESSION";
+        if std::env::var_os(CHILD).is_some() {
+            let app = build_app(None, 80, 24).expect("launch in empty directory");
+            assert!(app.path().is_none(), "opened {:?}", app.path());
+            assert!(app.buffer_text().is_empty());
+            assert!(app.view().overlay.empty_state.is_some());
+            return;
+        }
 
-    #[test]
-    fn restored_active_wins_then_existing_mru_fallback() {
-        let session = session_with_active(Path::new("/active.md"), &[Path::new("/fallback.md")]);
-        assert_eq!(
-            choose_initial_path(None, Some(&session), |_| true),
-            Some(PathBuf::from("/active.md"))
+        let dir = std::env::temp_dir().join(format!("tide-fresh-session-{}", std::process::id()));
+        let empty_dir = dir.join("empty");
+        let config_dir = dir.join("config");
+        std::fs::create_dir_all(&empty_dir).expect("create empty directory");
+        let previous = dir.join("previous.md");
+        std::fs::write(&previous, "# Last document\n").expect("write previous document");
+        let mut session = Session::new();
+        session.open(previous);
+        tide_session::save_session(&config_dir.join("tide/session.toml"), &session.snapshot())
+            .expect("save previous session");
+
+        // Isolate the cwd and config from the other tests in the harness.
+        let result = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "tests::bare_launch_starts_empty_with_a_saved_session",
+            ])
+            .env(CHILD, "1")
+            .env("XDG_CONFIG_HOME", &config_dir)
+            .current_dir(empty_dir)
+            .output()
+            .expect("run isolated launch test");
+        std::fs::remove_dir_all(dir).expect("remove fixtures");
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            result.status.success() && stdout.contains("1 passed"),
+            "{stdout}"
         );
-        // Active deleted since the session was saved: skipped (not
-        // resurrected as an empty buffer); first existing MRU wins.
-        assert_eq!(
-            choose_initial_path(None, Some(&session), |p| p == Path::new("/fallback.md")),
-            Some(PathBuf::from("/fallback.md"))
-        );
-        // Everything deleted: no file to open.
-        assert_eq!(choose_initial_path(None, Some(&session), |_| false), None);
-        // No session at all: no file.
-        assert_eq!(choose_initial_path(None, None, |_| true), None);
     }
 
     #[test]

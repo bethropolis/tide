@@ -5,11 +5,11 @@ use ratatui::{
     layout::{Position, Rect},
     style::Color,
     text::{Line as UiLine, Span as UiSpan},
-    widgets::{Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState},
+    widgets::{Block, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState},
 };
 use tide_render_model::{
     DecodedPixels, EmptyStateData, ImageSlot, NewFilePromptData, OverlayData, RenderModel, Span,
-    sidebar_width_sized,
+    TabItem, body_rows, body_top, pane_top, sidebar_rows, sidebar_width_sized, status_rows,
 };
 use tide_text::GraphemeIndex;
 use tide_theme::{Attributes, Style, Theme, style_name};
@@ -28,15 +28,14 @@ pub struct FrameParams<'a> {
     pub scroll_line: usize,
     /// Optional model `(line, column)` cursor, in terminal cells.
     pub cursor: Option<(usize, usize)>,
-    /// Status text for the reserved last row.
+    /// Status text for the footer.
     pub status: &'a str,
     /// Sidebar/palette overlay state.
     pub overlay: &'a OverlayData,
 }
 
 /// The body rectangle [`draw`] renders the document into: the
-/// frame minus the reserved status row (all rows on a 1-row frame)
-/// and minus the sidebar when `sidebar_visible`. Shared with the
+/// frame minus the top gutter, footer, and visible sidebar. Shared with the
 /// composition root so post-draw presenters (OSC 8 link runs) use
 /// exactly the geometry the renderer drew with.
 #[must_use]
@@ -52,16 +51,14 @@ pub fn body_rect(area: Rect, sidebar_visible: bool) -> Rect {
 /// selects the automatic width.
 #[must_use]
 pub fn body_rect_with_width(area: Rect, sidebar_visible: bool, explicit: Option<usize>) -> Rect {
-    // Last row is the status line — except on a 1-row frame, where
-    // the body takes the only row and the status is skipped.
-    let body_height = area.height.saturating_sub(1).max(1);
+    let rows = usize::from(area.height);
     let sidebar_w = sidebar_width_sized(usize::from(area.width), sidebar_visible, explicit);
     let sidebar_w = u16::try_from(sidebar_w).unwrap_or(0);
     Rect {
         x: area.x.saturating_add(sidebar_w),
         width: area.width.saturating_sub(sidebar_w),
-        height: body_height,
-        ..area
+        y: area.y.saturating_add(body_top(rows) as u16),
+        height: body_rows(rows) as u16,
     }
 }
 
@@ -69,11 +66,30 @@ pub fn body_rect_with_width(area: Rect, sidebar_visible: bool, explicit: Option<
 /// (0 cells, 1 row/column, scroll past the end, cursor off-screen)
 /// draw what fits and never panic.
 pub fn draw(frame: &mut Frame, model: &RenderModel, theme: &Theme, params: &FrameParams<'_>) {
+    draw_with_images(frame, model, theme, params, false);
+}
+
+/// A fully visible image to present through the terminal's native protocol.
+pub struct NativeImage<'a> {
+    pub x: u16,
+    pub y: u16,
+    pub cols: u16,
+    pub rows: u16,
+    pub pixels: &'a DecodedPixels,
+}
+
+/// Draws the frame and returns images whose cells were kept clear for a presenter.
+pub fn draw_with_images<'a>(
+    frame: &mut Frame,
+    model: &'a RenderModel,
+    theme: &Theme,
+    params: &FrameParams<'_>,
+    native: bool,
+) -> Vec<NativeImage<'a>> {
     let area = frame.area();
     if area.width == 0 || area.height == 0 {
-        return;
+        return Vec::new();
     }
-    let body_height = area.height.saturating_sub(1).max(1);
     let overlay = params.overlay;
 
     let body = body_rect_with_width(
@@ -81,15 +97,26 @@ pub fn draw(frame: &mut Frame, model: &RenderModel, theme: &Theme, params: &Fram
         !overlay.sidebar.is_empty(),
         overlay.explicit_sidebar_width,
     );
+    let body_height = body.height;
+    let top = body.y - area.y;
     let sidebar_w = body.x.saturating_sub(area.x);
 
     if sidebar_w > 0 {
         let sidebar_area = Rect {
             width: sidebar_w,
-            height: body_height,
+            height: body.bottom() - area.y,
             ..area
         };
-        // Row 0 of the sidebar area is always the header row (blank
+        let sidebar_style = to_ratatui(theme.style(style_name::SIDEBAR_BG));
+        let inset = if top > 0 && sidebar_w >= 12 { 2 } else { 0 };
+        let sidebar_content = Rect {
+            x: area.x + inset,
+            y: area.y + pane_top(usize::from(area.height)) as u16,
+            width: sidebar_w.saturating_sub(1 + 2 * inset),
+            height: sidebar_rows(usize::from(area.height)) as u16,
+        };
+        frame.render_widget(Block::default().style(sidebar_style), sidebar_area);
+        // The first content row is the header row (blank
         // when `sidebar_header` is empty); entries occupy the
         // remaining `body_height - 1` rows. The window is driven
         // solely by the app-owned `sidebar_scroll` — the renderer
@@ -100,7 +127,7 @@ pub fn draw(frame: &mut Frame, model: &RenderModel, theme: &Theme, params: &Fram
         let selected = overlay
             .sidebar_selected
             .min(overlay.sidebar.len().saturating_sub(1));
-        let capacity = usize::from(body_height).saturating_sub(1);
+        let capacity = usize::from(sidebar_content.height).saturating_sub(1);
         let len = overlay.sidebar.len();
         let start = overlay.sidebar_scroll.min(len.saturating_sub(capacity));
         let end = start.saturating_add(capacity).min(len);
@@ -108,15 +135,19 @@ pub fn draw(frame: &mut Frame, model: &RenderModel, theme: &Theme, params: &Fram
             overlay.sidebar_header.clone(),
             to_ratatui(theme.style(style_name::EXPLORER_HEADER)),
         ))];
-        lines.extend(sidebar_lines(overlay, start, end, theme, selected));
+        lines.extend(sidebar_lines(
+            overlay,
+            start,
+            end,
+            theme,
+            selected,
+            usize::from(sidebar_content.width),
+        ));
         // Sidebar surface fill (mirrors the overlay `surface`
         // base in palette.rs): the Paragraph base style is
         // patched under every span, so empty interior cells get
         // the `sidebar_bg` fill while spans' own fg/bg win.
-        frame.render_widget(
-            Paragraph::new(lines).style(to_ratatui(theme.style(style_name::SIDEBAR_BG))),
-            sidebar_area,
-        );
+        frame.render_widget(Paragraph::new(lines).style(sidebar_style), sidebar_content);
     }
 
     let mut ui_lines: Vec<UiLine> = Vec::with_capacity(body_height as usize);
@@ -156,9 +187,15 @@ pub fn draw(frame: &mut Frame, model: &RenderModel, theme: &Theme, params: &Fram
             theme,
             area,
             body,
-            body_height,
+            body.bottom() - area.y,
             overlay.sidebar_focused,
         );
+    }
+
+    // Tab bar: the top gutter row above the editor pane (taller
+    // terminals). Drawn before overlays so modals still cover it.
+    if top > 0 && !overlay.tabs.is_empty() {
+        draw_tab_bar(frame, theme, area, body, &overlay.tabs);
     }
 
     // Scrollbars are drawn after both Paragraphs and the divider so
@@ -180,7 +217,9 @@ pub fn draw(frame: &mut Frame, model: &RenderModel, theme: &Theme, params: &Fram
     // Image slots overlay their (blank) placeholder lines after the
     // body text and before the palette, so the palette still draws
     // on top of a slot it covers.
-    draw_image_slots(frame, model, theme, params.scroll_line, body);
+    let native =
+        native && overlay.palette.is_none() && overlay.outline.is_none() && overlay.help.is_none();
+    let images = draw_image_slots(frame, model, theme, params.scroll_line, body, native);
 
     // The empty state draws in the (blank) body under any modal;
     // the application only builds it with no modal open, and the
@@ -207,22 +246,37 @@ pub fn draw(frame: &mut Frame, model: &RenderModel, theme: &Theme, params: &Fram
 
     if area.height > 1 {
         let status_area = Rect {
-            y: area.y + area.height - 1,
-            height: 1,
-            ..area
+            x: area.x,
+            y: body.bottom(),
+            width: area.width,
+            height: status_rows(usize::from(area.height)) as u16,
         };
-        // Base style is the `surface` fill (fg = text colour,
-        // bg = sidebar surface) so the whole row is painted;
+        // Base style fills the footer and its padding;
         // segments patch their own fg over it and unset bgs
         // inherit the surface fill.
-        let status_style = to_ratatui(theme.style(style_name::SURFACE));
+        let status_style = to_ratatui(theme.style(style_name::STATUS_BAR));
+        let inset = if top > 0 && status_area.width >= 20 {
+            2
+        } else {
+            0
+        };
+        let status_content = Rect {
+            x: status_area.x + inset,
+            y: status_area.y + pane_top(usize::from(area.height)) as u16,
+            width: status_area.width - 2 * inset,
+            height: 1,
+        };
+        let status_width = usize::from(status_content.width);
+        // `Clear` first: a styled block alone keeps the symbols beneath.
+        frame.render_widget(ratatui::widgets::Clear, status_area);
+        frame.render_widget(Block::default().style(status_style), status_area);
         // The find bar and the new-file prompt own the status row
         // while open (each overrides the document status text for
         // that frame; the prompt wins if both are somehow set — the
         // application keeps them exclusive). On a 1-row frame there
         // is no status row, so neither is drawn.
         let status_line = if let Some(prompt) = &overlay.newfile {
-            newfile_prompt_line(prompt, usize::from(area.width), theme)
+            newfile_prompt_line(prompt, status_width, theme)
         } else {
             match &overlay.find {
                 Some(find) => {
@@ -250,16 +304,7 @@ pub fn draw(frame: &mut Frame, model: &RenderModel, theme: &Theme, params: &Fram
                     UiLine::from(spans)
                 }
                 None => match default_status_segments(params.status) {
-                    // Default-format status: styled segments
-                    // concatenating byte-for-byte to the input.
-                    Some(segments) => UiLine::from(
-                        segments
-                            .into_iter()
-                            .map(|(text, name)| {
-                                UiSpan::styled(text.to_owned(), to_ratatui(theme.style(name)))
-                            })
-                            .collect::<Vec<_>>(),
-                    ),
+                    Some(segments) => document_status(&segments, status_width, theme),
                     // Anything else (transient messages, errors,
                     // watcher notices): whole-line single span
                     // over the surface base, as before.
@@ -267,7 +312,10 @@ pub fn draw(frame: &mut Frame, model: &RenderModel, theme: &Theme, params: &Fram
                 },
             }
         };
-        frame.render_widget(Paragraph::new(status_line).style(status_style), status_area);
+        frame.render_widget(
+            Paragraph::new(status_line).style(status_style),
+            status_content,
+        );
     }
 
     if let Some((line, column)) = params.cursor
@@ -280,30 +328,46 @@ pub fn draw(frame: &mut Frame, model: &RenderModel, theme: &Theme, params: &Fram
                 .unwrap_or(u16::MAX)
                 .min(body.width - 1),
         );
-        let y = area
+        let y = body
             .y
             .saturating_add(u16::try_from(row).unwrap_or(u16::MAX));
-        if y < area.y.saturating_add(body_height) && x < area.x.saturating_add(area.width) {
-            frame.set_cursor_position(Position { x, y });
-        }
+        frame.set_cursor_position(Position { x, y });
     }
+    images
 }
 
 /// Generic one-line fallback when the application supplied no
 /// mode-specific `one_line` (plan §5, Insert-safe chords).
 const EMPTY_STATE_ONE_LINE_FALLBACK: &str = "Tide — Ctrl+N new file · F1 help · Ctrl+C quit";
 
+// Block-letter wordmark (same shape as the installer banner): solid `█`
+// faces with box-drawing outline/shadow characters. Every glyph is one cell.
+const TIDE_WORDMARK: [&str; 6] = [
+    "████████╗██╗██████╗ ███████╗",
+    "╚══██╔══╝██║██╔══██╗██╔════╝",
+    "   ██║   ██║██║  ██║█████╗  ",
+    "   ██║   ██║██║  ██║██╔══╝  ",
+    "   ██║   ██║██████╔╝███████╗",
+    "   ╚═╝   ╚═╝╚═════╝ ╚══════╝",
+];
+const TIDE_WORDMARK_WIDTH: usize = 28;
+
+fn shortcut_icon(key: &str) -> &'static str {
+    match key {
+        "Ctrl+P" => "",
+        "Ctrl+E" => "",
+        "Ctrl+N" => "",
+        "Type" | "i" => "",
+        "F1" => "",
+        "Ctrl+C" => "󰗼",
+        _ => "",
+    }
+}
+
 /// Draws the empty-state landing block centred in `body` (plan
-/// §1.2/§5): title, tagline, blank, the `(key, desc)` hints as an
-/// aligned block (keys in `empty_key`, padded to the widest key),
-/// blank, dim footer. Below height 8 or width 36 the block collapses
-/// to its one-line fallback (`data.one_line`, or
-/// [`EMPTY_STATE_ONE_LINE_FALLBACK`] when empty), grapheme-truncated
-/// to the body width and centred in both axes. A block taller than
-/// the body is clipped by the Paragraph (top-anchored via the
-/// saturating centring); degenerate bodies (0 cells, 1×1) draw what
-/// fits and never panic. The terminal cursor (set later by [`draw`]
-/// at the line-1 position in Insert) is never moved by this draw.
+/// §1.2/§5): title, tagline, aligned shortcut hints, and dim footer.
+/// The block-letter wordmark needs room for all the hints and footer.
+/// Narrow or short bodies use the plain title or the one-line fallback.
 fn draw_empty_state(frame: &mut Frame, body: Rect, theme: &Theme, data: &EmptyStateData) {
     if body.width == 0 || body.height == 0 {
         return;
@@ -315,7 +379,7 @@ fn draw_empty_state(frame: &mut Frame, body: Rect, theme: &Theme, data: &EmptySt
     let key_style = to_ratatui(theme.style(style_name::EMPTY_KEY));
     let hint_style = to_ratatui(theme.style(style_name::EMPTY_HINT));
 
-    if body_h < 8 || body_w < 36 {
+    if body_h < data.hints.len() + 5 || body_w < 36 {
         let text = if data.one_line.is_empty() {
             EMPTY_STATE_ONE_LINE_FALLBACK.to_owned()
         } else {
@@ -342,19 +406,13 @@ fn draw_empty_state(frame: &mut Frame, body: Rect, theme: &Theme, data: &EmptySt
         return;
     }
 
-    // Hint block width: widest key + two cells + widest description.
     let key_width = data
         .hints
         .iter()
         .map(|(key, _)| tide_text::display_width(key))
         .max()
-        .unwrap_or(0);
-    let hint_block_width = data
-        .hints
-        .iter()
-        .map(|(key, desc)| tide_text::display_width(key) + 2 + tide_text::display_width(desc))
-        .max()
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .min(body_w / 3);
     // Title/tagline/footer are centred on the body width (the hint
     // block below is centred as a block; both share the body centre).
     let centre_line = |text: &str, style: ratatui::style::Style| -> UiLine<'static> {
@@ -368,17 +426,66 @@ fn draw_empty_state(frame: &mut Frame, body: Rect, theme: &Theme, data: &EmptySt
     };
 
     let mut lines: Vec<UiLine<'static>> = Vec::new();
-    lines.push(centre_line(&data.title, title_style));
+    if data.title == "Tide"
+        && body_h >= TIDE_WORDMARK.len() + data.hints.len() + 5
+        && body_w >= TIDE_WORDMARK_WIDTH
+    {
+        // Solid faces take the title accent; the outline/shadow glyphs
+        // take the quieter heading colour.
+        let outline = to_ratatui(theme.style(style_name::HEADING1));
+        let indent = " ".repeat((body_w - TIDE_WORDMARK_WIDTH) / 2);
+        for row in TIDE_WORDMARK {
+            let mut spans = vec![UiSpan::raw(indent.clone())];
+            let chars: Vec<char> = row.chars().collect();
+            for run in chars.chunk_by(|a, b| (*a == '█', *a == ' ') == (*b == '█', *b == ' ')) {
+                let text: String = run.iter().collect();
+                match run[0] {
+                    ' ' => spans.push(UiSpan::raw(text)),
+                    '█' => spans.push(UiSpan::styled(text, title_style)),
+                    _ => spans.push(UiSpan::styled(text, outline)),
+                }
+            }
+            lines.push(UiLine::from(spans));
+        }
+        lines.push(UiLine::from(""));
+    } else {
+        lines.push(centre_line(&data.title, title_style));
+    }
     lines.push(centre_line(&data.tagline, tagline_style));
     lines.push(UiLine::from(""));
-    let hint_pad = body_w.saturating_sub(hint_block_width.min(body_w)) / 2;
-    for (key, desc) in &data.hints {
-        let pad = key_width.saturating_sub(tide_text::display_width(key));
+    let menu_width = body_w.min(42);
+    let hint_pad = (body_w - menu_width) / 2;
+    let label_style = to_ratatui(theme.style(style_name::TEXT));
+    let icon_style = to_ratatui(theme.style(style_name::HEADING3));
+    let icon_width = if data.icons {
+        data.hints
+            .iter()
+            .map(|(key, _)| tide_text::display_width(shortcut_icon(key)))
+            .max()
+            .unwrap_or(0)
+            + 2
+    } else {
+        0
+    };
+    let room = menu_width.saturating_sub(icon_width + key_width + 3);
+    let loose = body_h >= lines.len() + 2 + data.hints.len().saturating_mul(2).saturating_sub(1);
+    for (index, (key, desc)) in data.hints.iter().enumerate() {
+        if loose && index > 0 {
+            lines.push(UiLine::from(""));
+        }
+        let icon = if data.icons { shortcut_icon(key) } else { "" };
+        let label = truncate_to_width(desc, room);
+        let key = truncate_to_width(key, key_width);
+        let gap = menu_width.saturating_sub(
+            icon_width + tide_text::display_width(&label) + tide_text::display_width(&key),
+        );
         lines.push(UiLine::from(vec![
-            UiSpan::raw(" ".repeat(hint_pad.min(body_w))),
-            UiSpan::styled(key.clone(), key_style),
-            UiSpan::styled(" ".repeat(pad + 2), hint_style),
-            UiSpan::styled(desc.clone(), hint_style),
+            UiSpan::raw(" ".repeat(hint_pad)),
+            UiSpan::styled(icon, icon_style),
+            UiSpan::raw(" ".repeat(icon_width.saturating_sub(tide_text::display_width(icon)))),
+            UiSpan::styled(label, label_style),
+            UiSpan::raw(" ".repeat(gap)),
+            UiSpan::styled(key, key_style),
         ]));
     }
     lines.push(UiLine::from(""));
@@ -491,6 +598,71 @@ fn truncate_to_width(text: &str, max_width: usize) -> String {
         out.push_str(grapheme);
     }
     out
+}
+
+/// Anchor the mode at the left and coordinates at the right. Give up
+/// shortcuts and directory prefixes before sacrificing the filename.
+fn document_status(segments: &[(&str, &str)], width: usize, theme: &Theme) -> UiLine<'static> {
+    let style = |name| to_ratatui(theme.style(name));
+    let mut parts = segments.iter().copied();
+    let (file, _) = parts.next().expect("parsed filename");
+    let modified = parts
+        .clone()
+        .next()
+        .is_some_and(|(_, name)| name == style_name::STATUS_MODIFIED);
+    let marker = if modified {
+        parts.next();
+        " [+]"
+    } else {
+        ""
+    };
+    let (position, _) = parts.next().expect("parsed coordinates");
+    let (mode, token) = parts.next().expect("parsed mode");
+    let hint = parts.next().map_or("", |(text, _)| text);
+    let badge = if width < 18 {
+        format!(" {} ", mode.trim().chars().next().unwrap_or_default())
+    } else {
+        format!(" {} ", mode.trim())
+    };
+    let mut badge_style = style(token);
+    if let (Some(accent), Some(ink)) = (badge_style.fg, style(style_name::STATUS_BAR).bg) {
+        badge_style = badge_style.fg(ink).bg(accent);
+    }
+    let available = width.saturating_sub(tide_text::display_width(&badge) + marker.len() + 1);
+    let mut spans = vec![UiSpan::styled(badge, badge_style), UiSpan::raw(" ")];
+    let muted = style(style_name::STATUS_POSITION);
+    let right = if available >= position.len() + 10 + tide_text::display_width(hint) {
+        format!("{position} ")
+    } else {
+        String::new()
+    };
+    let budget = available.saturating_sub(right.len());
+    let file_budget = budget
+        .saturating_sub(tide_text::display_width(hint))
+        .max(budget.min(9));
+    let name = truncate_query_tail(file, file_budget);
+    let room = budget.saturating_sub(tide_text::display_width(&name));
+    spans.push(UiSpan::styled(name, style(style_name::STATUS_FILE)));
+    spans.push(UiSpan::styled(marker, style(style_name::STATUS_MODIFIED)));
+    let extra = if !hint.is_empty() {
+        truncate_to_width(hint, room)
+    } else if room >= 30 {
+        "Ctrl+P Files   F1 Help".to_owned()
+    } else if room >= 14 {
+        "F1 Help".to_owned()
+    } else {
+        String::new()
+    };
+    let gap = room.saturating_sub(tide_text::display_width(&extra));
+    if !hint.is_empty() {
+        spans.push(UiSpan::styled(extra, muted));
+        spans.push(UiSpan::raw(" ".repeat(gap)));
+    } else {
+        spans.push(UiSpan::raw(" ".repeat(gap)));
+        spans.push(UiSpan::styled(extra, muted));
+    }
+    spans.push(UiSpan::styled(right, muted));
+    UiLine::from(spans)
 }
 
 /// Strict segmentation of the application default status string
@@ -692,15 +864,17 @@ fn truncate_query_tail(query: &str, max_width: usize) -> String {
 /// already-rendered body. Slots scrolled above the viewport or
 /// starting at/below the body's bottom edge draw nothing; all
 /// drawing is clipped to `body`.
-fn draw_image_slots(
+fn draw_image_slots<'a>(
     frame: &mut Frame,
-    model: &RenderModel,
+    model: &'a RenderModel,
     theme: &Theme,
     scroll_line: usize,
     body: Rect,
-) {
+    native: bool,
+) -> Vec<NativeImage<'a>> {
+    let mut images = Vec::new();
     if model.images.is_empty() || body.width == 0 || body.height == 0 {
-        return;
+        return images;
     }
     let body_right = body.x.saturating_add(body.width);
     let body_bottom = body.y.saturating_add(body.height);
@@ -721,10 +895,24 @@ fn draw_image_slots(
         }
         let top_y = body.y.saturating_add(row);
         match &slot.pixels {
+            Some(pixels)
+                if native
+                    && x0.saturating_add(slot.cols) <= body_right
+                    && top_y.saturating_add(slot.rows) <= body_bottom =>
+            {
+                images.push(NativeImage {
+                    x: x0,
+                    y: top_y,
+                    cols: slot.cols,
+                    rows: slot.rows,
+                    pixels,
+                });
+            }
             Some(pixels) => draw_pixel_slot(frame, theme, slot, pixels, x0, top_y, body),
             None => draw_card_slot(frame, theme, slot, x0, top_y, body_right, body_bottom),
         }
     }
+    images
 }
 
 /// Alpha at or below this is treated as fully transparent: the
@@ -824,17 +1012,24 @@ fn draw_pixel_slot(
             if x >= body_right {
                 break;
             }
-            let upper = effective_colour(
-                pixels.pixel_rgba(u32::from(c), u32::from(r).saturating_mul(2)),
-                backdrop,
-            );
-            let lower = effective_colour(
-                pixels.pixel_rgba(
-                    u32::from(c),
-                    u32::from(r).saturating_mul(2).saturating_add(1),
-                ),
-                backdrop,
-            );
+            // Native frames can retain a larger raster. Sample its full
+            // extent when a modal or viewport edge requires half-blocks.
+            let sample = |n| {
+                let cell_rows = u32::from(slot.rows) * 2;
+                let x = u32::from(c);
+                let y = u32::from(r) * 2 + n;
+                let (x, y) = if pixels.width > u32::from(slot.cols) || pixels.height > cell_rows {
+                    (
+                        (u64::from(x) * u64::from(pixels.width) / u64::from(slot.cols)) as u32,
+                        (u64::from(y) * u64::from(pixels.height) / u64::from(cell_rows)) as u32,
+                    )
+                } else {
+                    (x, y)
+                };
+                effective_colour(pixels.pixel_rgba(x, y), backdrop)
+            };
+            let upper = sample(0);
+            let lower = sample(1);
             let cell = &mut buffer[(x, y)];
             // Reset first so no style/attribute from the placeholder
             // body text (or an earlier slot) leaks into the block.
@@ -964,6 +1159,55 @@ fn span_style(theme: &Theme, span: &Span) -> Style {
     out
 }
 
+/// Draws the tab bar in the first row of `area`, starting at the editor
+/// pane's left edge (`body.x`). Geometry comes from
+/// `tide_render_model::tab_layout`, the same function the app's mouse
+/// hit-testing uses. The active tab sits on the `surface` fill; inactive
+/// tabs are muted; `●` marks unsaved changes, `×` is the close target.
+fn draw_tab_bar(frame: &mut Frame, theme: &Theme, area: Rect, body: Rect, tabs: &[TabItem]) {
+    let bar = Rect {
+        x: body.x,
+        y: area.y,
+        width: body.width,
+        height: 1,
+    };
+    if bar.width == 0 {
+        return;
+    }
+    let active_style = to_ratatui(
+        theme
+            .style(style_name::SURFACE)
+            .overlay(theme.style(style_name::STATUS_FILE)),
+    );
+    let inactive_style = to_ratatui(theme.style(style_name::STATUS_POSITION));
+    let dirty_style = to_ratatui(theme.style(style_name::STATUS_MODIFIED));
+    let mut spans: Vec<UiSpan> = Vec::new();
+    for slot in tide_render_model::tab_layout(tabs, usize::from(bar.width)) {
+        let Some(tab) = tabs.get(slot.index) else {
+            continue;
+        };
+        let base = if tab.active {
+            active_style
+        } else {
+            inactive_style
+        };
+        let marker_style = if tab.dirty { dirty_style } else { base };
+        let marker = if tab.dirty { "●" } else { "×" };
+        let full = format!(" {} {marker} ", tab.label);
+        let visible = truncate_to_width(&full, slot.width);
+        // Re-split so the marker keeps its own colour when visible.
+        let head = format!(" {} ", tab.label);
+        if slot.marker_x.is_some() {
+            spans.push(UiSpan::styled(head, base));
+            spans.push(UiSpan::styled(marker.to_owned(), marker_style));
+            spans.push(UiSpan::styled(" ".to_owned(), base));
+        } else {
+            spans.push(UiSpan::styled(visible.clone(), base));
+        }
+    }
+    frame.render_widget(Paragraph::new(UiLine::from(spans)), bar);
+}
+
 /// Draws the vertical divider in the sidebar's last column
 /// (`body.x - 1`) for every body row: `│` in `explorer_divider`
 /// normally, `┃` in `explorer_divider_focused` while the explorer
@@ -1036,9 +1280,8 @@ fn draw_body_scrollbar(
 }
 
 /// Draws the explorer scrollbar one column LEFT of the divider
-/// (`body.x - 2`), spanning the entry rows only: row 0 is the header
-/// and the row below `body_height` is the status line, so the track
-/// is `y = area.y + 1`, `height = body_height - 1`. The position is
+/// (`body.x - 2`), spanning the entry rows below the header.
+/// The position is
 /// the effective (clamped) `sidebar_scroll`, matching the window the
 /// sidebar Paragraph draws. No column exists when the sidebar is only
 /// the divider column wide.
@@ -1058,7 +1301,7 @@ fn draw_explorer_scrollbar(
     let start = overlay.sidebar_scroll.min(len.saturating_sub(capacity));
     let scrollbar_area = Rect {
         x: body.x.saturating_sub(2),
-        y: area.y.saturating_add(1),
+        y: body.y.saturating_add(1),
         width: 1,
         height: body_height.saturating_sub(1),
     };
@@ -1098,10 +1341,52 @@ fn draw_scrollbar(
         .track_symbol(Some("│"))
         .thumb_symbol("█")
         .style(to_ratatui(theme.style(style_name::EXPLORER_GUIDE)));
-    let mut state = ScrollbarState::new(content_length)
-        .position(position)
+    // Ratatui's maximum position is `content_length - 1`, so shrink the
+    // length to `max_scroll + 1`: the thumb then reaches the track end at
+    // the real maximum scroll (`content_length - viewport`).
+    let max_scroll = content_length - viewport;
+    let mut state = ScrollbarState::new(max_scroll + 1)
+        .position(position.min(max_scroll))
         .viewport_content_length(viewport);
     frame.render_stateful_widget(scrollbar, area, &mut state);
+}
+
+// Paragraph only paints line styles beneath actual glyphs.
+fn fill_row(mut line: UiLine<'static>, width: usize) -> UiLine<'static> {
+    let pad = width.saturating_sub(line.width());
+    line.spans.push(UiSpan::raw(" ".repeat(pad)));
+    line
+}
+
+pub(crate) fn draw_popup(
+    frame: &mut Frame,
+    area: Rect,
+    bordered: bool,
+    theme: &Theme,
+    mut lines: Vec<UiLine<'static>>,
+) {
+    use ratatui::widgets::{Block, BorderType, Borders, Clear};
+    frame.render_widget(Clear, area);
+    let mut block = Block::default().style(to_ratatui(theme.style(style_name::SURFACE)));
+    if bordered {
+        block = block
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(to_ratatui(theme.style(style_name::OVERLAY_BORDER)));
+        if area.width >= 20 {
+            block = block.title_bottom(UiSpan::styled(
+                " Esc Close ",
+                to_ratatui(theme.style(style_name::STATUS_POSITION)),
+            ));
+        }
+    }
+    let width = usize::from(block.inner(area).width);
+    for line in &mut lines {
+        if line.style.bg.is_some() {
+            *line = fill_row(std::mem::take(line), width);
+        }
+    }
+    frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
 fn sidebar_lines(
@@ -1110,36 +1395,37 @@ fn sidebar_lines(
     end: usize,
     theme: &Theme,
     selected: usize,
+    width: usize,
 ) -> Vec<UiLine<'static>> {
     (start..end)
         .filter_map(|i| overlay.sidebar.get(i).map(|row| (i, row)))
         .map(|(i, row)| {
-            // Mirror palette.rs: the row's own segment style
-            // overlaid with `selection_row` (its fg is the text
-            // colour in both built-ins, so the selected row
-            // keeps segment attributes but takes the text fg
-            // on the selection wash).
-            let selection = theme.style(style_name::SELECTION_ROW);
-            let hover = theme.style(style_name::EXPLORER_HOVER);
-            let spans: Vec<UiSpan<'static>> = row
+            let selected = if overlay.sidebar_focused {
+                i == selected
+            } else {
+                row.is_active
+            };
+            let wash = if selected {
+                theme.style(style_name::SELECTION_ROW).background
+            } else if overlay.sidebar_hovered == Some(i) {
+                theme.style(style_name::EXPLORER_HOVER).background
+            } else {
+                None
+            };
+            // Keep icon colours and the open file's accent on a full-width wash.
+            let spans = row
                 .segments
                 .iter()
-                .map(|(text, style_name)| {
-                    let mut style = theme.style(style_name);
-                    if i == selected {
-                        style = style.overlay(selection);
-                    } else if overlay.sidebar_hovered == Some(i) {
-                        // Hover overlays only non-selected rows; the
-                        // `i != selected` half of the spec condition
-                        // is the `else if` (selected is checked first
-                        // above, with `selected` already clamped by
-                        // the caller).
-                        style = style.overlay(hover);
-                    }
-                    UiSpan::styled(text.clone(), to_ratatui(style))
-                })
-                .collect();
-            UiLine::from(spans)
+                .map(|(text, token)| UiSpan::styled(text.clone(), to_ratatui(theme.style(token))))
+                .collect::<Vec<_>>();
+            let line = UiLine::from(spans);
+            match wash {
+                Some((r, g, b)) => fill_row(
+                    line.style(ratatui::style::Style::default().bg(Color::Rgb(r, g, b))),
+                    width,
+                ),
+                None => line,
+            }
         })
         .collect()
 }
@@ -1399,7 +1685,7 @@ mod tests {
             Color::Rgb(c.0, c.1, c.2)
         };
         let surface_bg = {
-            let c = theme.style(style_name::SURFACE).background.expect("bg");
+            let c = theme.style(style_name::STATUS_BAR).background.expect("bg");
             Color::Rgb(c.0, c.1, c.2)
         };
         let status = "notes.md [+]  Ln 3, Col 7  NORMAL";
@@ -1409,7 +1695,8 @@ mod tests {
         p.status = status;
         let buffer = draw_with(TestBackend::new(48, 4), &model, &theme, &p);
         let row = row_text(&buffer, 3, 48);
-        assert!(row.starts_with(status), "{row:?}");
+        assert!(row.starts_with(" NORMAL  notes.md [+]"), "{row:?}");
+        assert!(row.ends_with("Ln 3, Col 7 "), "{row:?}");
         let x = |needle: &str| u16::try_from(row.find(needle).expect(needle)).expect("x");
         assert_eq!(buffer[(x("notes.md"), 3)].fg, rgb(style_name::STATUS_FILE));
         assert_eq!(
@@ -1422,18 +1709,15 @@ mod tests {
             "modified marker is bold"
         );
         assert_eq!(buffer[(x("Ln 3"), 3)].fg, rgb(style_name::STATUS_POSITION));
-        assert_eq!(buffer[(x("NORMAL"), 3)].fg, rgb(style_name::MODE_NORMAL));
+        assert_eq!(buffer[(x("NORMAL"), 3)].bg, rgb(style_name::MODE_NORMAL));
         assert_eq!(buffer[(x("notes.md"), 3)].bg, surface_bg);
-        // Trailing empty cells carry the surface fill.
-        let trailing = u16::try_from(status.len() + 2).expect("x");
-        assert_eq!(buffer[(trailing, 3)].bg, surface_bg);
-        assert_eq!(buffer[(trailing, 3)].symbol(), " ");
+        assert_eq!(buffer[(47, 3)].bg, surface_bg);
     }
 
     #[test]
     fn status_row_transient_message_is_single_span_on_surface() {
         let theme = Theme::dark();
-        let surface = theme.style(style_name::SURFACE);
+        let surface = theme.style(style_name::STATUS_BAR);
         let model = model_with(vec![Line::new()], 20);
         let overlay = OverlayData::default();
         let mut p = params(&overlay);
@@ -1458,7 +1742,7 @@ mod tests {
         let (accent_fg, surface_bg) = (
             accent.foreground.expect("accent fg"),
             theme
-                .style(style_name::SURFACE)
+                .style(style_name::STATUS_BAR)
                 .background
                 .expect("surface bg"),
         );
@@ -1538,6 +1822,44 @@ mod tests {
     }
 
     #[test]
+    fn document_focus_highlights_open_file_through_end_of_row() {
+        let model = model_with(vec![Line::new()], 60);
+        let mut active = SidebarRow::plain("open.md");
+        active.is_active = true;
+        let overlay = OverlayData {
+            sidebar: vec![SidebarRow::plain("other.md"), active],
+            ..Default::default()
+        };
+        let buffer = draw_with(
+            TestBackend::new(60, 5),
+            &model,
+            &Theme::dark(),
+            &params(&overlay),
+        );
+        assert_ne!(buffer[(0, 1)].bg, buffer[(0, 2)].bg);
+        assert_eq!(buffer[(0, 2)].bg, buffer[(18, 2)].bg);
+    }
+
+    #[test]
+    fn compact_status_preserves_mode_modified_marker_and_filename_tail() {
+        let theme = Theme::dark();
+        let parts = default_status_segments("/very/long/路径/日本.md [+]  Ln 2, Col 4  INSERT")
+            .expect("status");
+        for width in 1..120 {
+            let line = document_status(&parts, width, &theme);
+            let text = line.to_string();
+            if width >= 18 {
+                assert!(text.starts_with(" INSERT "));
+                assert!(text.contains("[+]"));
+                assert!(tide_text::display_width(&text) <= width);
+            }
+            if width >= 22 {
+                assert!(text.contains("日本.md"));
+            }
+        }
+    }
+
+    #[test]
     fn sidebar_selected_row_uses_selection_row_and_sidebar_fill() {
         use ratatui::style::Color;
         // Distinctive colours per token so a resolution mix-up
@@ -1565,6 +1887,7 @@ mod tests {
         let overlay = OverlayData {
             sidebar: vec![SidebarRow::plain("a.md"), SidebarRow::plain("b.md")],
             sidebar_selected: 1,
+            sidebar_focused: true,
             sidebar_hovered: Some(0),
             ..Default::default()
         };
@@ -1581,8 +1904,8 @@ mod tests {
         );
         assert_eq!(
             buffer[(15, 1)].bg,
-            Color::Rgb(4, 5, 6),
-            "empty interior cells take the sidebar_bg fill"
+            Color::Rgb(10, 11, 12),
+            "explorer_hover fills the row beyond the filename"
         );
         assert_eq!(
             buffer[(5, 4)].bg,
@@ -1770,6 +2093,7 @@ mod tests {
                 ("F1".to_owned(), "Help".to_owned()),
                 ("Ctrl+C".to_owned(), "Quit".to_owned()),
             ],
+            icons: true,
             one_line: "Tide — type to write · Ctrl+N new · F1 help · Ctrl+C quit".to_owned(),
         }
     }
@@ -1779,6 +2103,43 @@ mod tests {
             .map(|y| row_text(buffer, y, width))
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn tall_frame_insets_the_panes_and_footer() {
+        let model = model_with(vec![Line::with_spans(vec![span("BODY", "text")])], 80);
+        let overlay = OverlayData {
+            sidebar_header: "Workspace".into(),
+            sidebar: vec![SidebarRow::plain("note.md")],
+            ..Default::default()
+        };
+        let theme = Theme::dark();
+        let frame = FrameParams {
+            status: "untitled",
+            ..params(&overlay)
+        };
+        let buffer = draw_with(TestBackend::new(80, 24), &model, &theme, &frame);
+        let body = body_rect(Rect::new(0, 0, 80, 24), true);
+        // Row 0 is the tab bar and row 1 a blank margin for the editor
+        // (content starts on row 2); the sidebar starts one row higher,
+        // right under the tab bar row, so it shows no extra gap.
+        assert_eq!(body.y, 2);
+        assert!(!row_text(&buffer, 0, 80).contains("BODY"));
+        assert!(!row_text(&buffer, 1, 80).contains("BODY"));
+        assert!(row_text(&buffer, 1, 80).starts_with("  Workspace"));
+        assert!(row_text(&buffer, 2, 80).starts_with("  note.md"));
+        assert!(row_text(&buffer, 2, 80).contains("BODY"));
+        assert_eq!(body.bottom(), 21);
+        // The footer spans the whole frame, under the sidebar, with a
+        // blank row above and below its text.
+        assert!(row_text(&buffer, 22, 80).starts_with("  untitled"));
+        for row in [21, 23] {
+            assert_eq!(row_text(&buffer, row, 80), " ".repeat(80));
+        }
+        for row in 21..24 {
+            assert_eq!(buffer[(0, row)].bg, buffer[(body.x, row)].bg);
+        }
+        assert_ne!(buffer[(0, 20)].bg, buffer[(0, 21)].bg);
     }
 
     #[test]
@@ -1795,21 +2156,64 @@ mod tests {
             &params(&overlay),
         );
         let all = joined_rows(&buffer, 80, 24);
-        assert!(all.contains("Tide"), "\n{all}");
         assert!(all.contains("Markdown-first terminal workspace"), "\n{all}");
         assert!(all.contains("Ctrl+N"), "\n{all}");
         assert!(all.contains("New file"), "\n{all}");
         assert!(all.contains("empty folder"), "\n{all}");
-        // Centred block: title is below row 0 and starts mid-row.
-        let row0 = row_text(&buffer, 0, 80);
-        assert!(!row0.contains("Tide"), "block below cursor row: {row0:?}");
+        let shortcut_row = |key: &str| {
+            (0..24_u16)
+                .map(|y| row_text(&buffer, y, 80))
+                .find(|row| row.trim_end().ends_with(key))
+                .expect("shortcut row")
+        };
+        let file = shortcut_row("Ctrl+N");
+        let help = shortcut_row("F1");
+        assert!(file.trim_start().starts_with("  New file"));
+        assert!(help.trim_start().starts_with("  Help"));
+        assert_eq!(
+            file.trim_end().chars().count(),
+            help.trim_end().chars().count()
+        );
+        let width = TIDE_WORDMARK_WIDTH;
+        let left = (80 - width as u16) / 2;
+        let indent = " ".repeat(usize::from(left));
         let title_row = (0..24_u16)
-            .find(|&y| row_text(&buffer, y, 80).contains("Tide"))
-            .expect("title row");
-        let start = row_text(&buffer, title_row, 80)
-            .find("Tide")
-            .expect("title col");
-        assert!((30..=50).contains(&start), "title roughly centred: {start}");
+            .find(|&y| row_text(&buffer, y, 80).contains('█'))
+            .expect("top of the wordmark");
+        assert!(title_row > 0);
+        // Solid faces and outline glyphs use different colours.
+        assert_ne!(
+            buffer[(left, title_row)].fg,
+            buffer[(left + 8, title_row)].fg
+        );
+        for (offset, row) in (0_u16..).zip(TIDE_WORDMARK) {
+            assert_eq!(row.chars().count(), width);
+            assert!(
+                row_text(&buffer, title_row + offset, 80).starts_with(&format!("{indent}{row}"))
+            );
+        }
+    }
+
+    #[test]
+    fn empty_state_uses_plain_title_when_wordmark_would_not_fit() {
+        let overlay = OverlayData {
+            empty_state: Some(empty_data()),
+            ..Default::default()
+        };
+        for (width, height) in [(80_u16, 10_u16), (60, 11)] {
+            let model = model_with(vec![Line::new()], usize::from(width));
+            let buffer = draw_with(
+                TestBackend::new(width, height),
+                &model,
+                &Theme::dark(),
+                &params(&overlay),
+            );
+            let all = joined_rows(&buffer, width, height);
+            assert!(all.contains("Tide"), "\n{all}");
+            assert!(all.contains("Ctrl+N"), "\n{all}");
+            assert!(all.contains("empty folder"), "\n{all}");
+            assert!(!all.contains('█'), "\n{all}");
+        }
     }
 
     #[test]
@@ -2065,6 +2469,7 @@ mod tests {
         let overlay = OverlayData {
             sidebar: vec![SidebarRow::plain("a.md"), SidebarRow::plain("b.md")],
             sidebar_selected: 1,
+            sidebar_focused: true,
             palette: None,
             ..Default::default()
         };
@@ -2101,6 +2506,7 @@ mod tests {
                 .map(|i| SidebarRow::plain(format!("row-{i:02}.md")))
                 .collect(),
             sidebar_selected: 15,
+            sidebar_focused: true,
             palette: None,
             ..Default::default()
         };
@@ -2180,8 +2586,8 @@ mod tests {
             palette: None,
             ..Default::default()
         };
-        // Auto width at 60 cells is 20, so the divider column is 19
-        // and body rows are 0..3 (height 4 minus the status row).
+        // Auto width at 60 cells is 20. The divider separates the
+        // panes in the three body rows and stops above the footer.
         let unfocused = draw_with(
             TestBackend::new(60, 4),
             &model,
@@ -2206,8 +2612,8 @@ mod tests {
             assert_eq!(unfocused[(19, y)].fg, divider_color, "row {y}");
             assert_ne!(unfocused[(19, y)].fg, focused_color, "row {y}");
         }
-        // The status row below the body carries no divider.
-        assert_ne!(unfocused[(19, 3)].symbol(), "│");
+
+        assert_ne!(unfocused[(19, 3)].symbol(), "│", "footer row");
 
         let focused_overlay = OverlayData {
             sidebar_focused: true,
@@ -2231,7 +2637,6 @@ mod tests {
                 focused[(19, y)].modifier
             );
         }
-        assert_ne!(focused[(19, 3)].symbol(), "┃");
     }
 
     #[test]
@@ -2278,6 +2683,65 @@ mod tests {
         // Never the status row.
         assert_ne!(buffer[(9, 3)].symbol(), "│");
         assert_ne!(buffer[(9, 3)].symbol(), "█");
+    }
+
+    #[test]
+    fn tab_bar_draws_in_the_gutter_row_right_of_the_sidebar() {
+        let model = model_with(vec![Line::with_spans(vec![span("BODY", "text")])], 80);
+        let tab = |label: &str, dirty: bool, active: bool| tide_render_model::TabItem {
+            label: label.to_owned(),
+            label_width: label.chars().count(),
+            dirty,
+            active,
+        };
+        let overlay = OverlayData {
+            sidebar_header: "Workspace".into(),
+            sidebar: vec![SidebarRow::plain("note.md")],
+            tabs: vec![tab("a.md", false, false), tab("b.rs", true, true)],
+            ..Default::default()
+        };
+        let theme = Theme::dark();
+        let buffer = draw_with(TestBackend::new(80, 24), &model, &theme, &params(&overlay));
+        let body = body_rect(Rect::new(0, 0, 80, 24), true);
+        let top = row_text(&buffer, 0, 80);
+        let left: String = top.chars().take(usize::from(body.x)).collect();
+        let bar: String = top.chars().skip(usize::from(body.x)).collect();
+        assert!(
+            left.replace('│', " ").trim().is_empty(),
+            "nothing above the sidebar: {left:?}"
+        );
+        assert!(bar.starts_with(" a.md × "), "{bar:?}");
+        assert!(bar.contains(" b.rs ● "), "{bar:?}");
+        // The active tab sits on the surface fill, the inactive one does not.
+        assert_ne!(buffer[(body.x + 1, 0)].bg, buffer[(body.x + 9, 0)].bg);
+        // Short terminals have no gutter row, so no tab bar.
+        let short = draw_with(TestBackend::new(80, 12), &model, &theme, &params(&overlay));
+        assert!(!row_text(&short, 0, 80).contains("a.md"));
+    }
+
+    #[test]
+    fn scrollbar_thumb_spans_the_track_at_both_ends() {
+        let overlay = OverlayData::default();
+        let total = 100;
+        let rows: Vec<Line> = (0..total).map(|_| Line::new()).collect();
+        let model = model_with(rows, 10);
+        let height = 11_u16; // below 20 rows: no gutter; 10 body rows + status
+        let theme = Theme::dark();
+        let thumb_rows = |scroll: usize| -> Vec<u16> {
+            let frame = FrameParams {
+                scroll_line: scroll,
+                ..params(&overlay)
+            };
+            let buffer = draw_with(TestBackend::new(10, height), &model, &theme, &frame);
+            (0..10_u16)
+                .filter(|&y| buffer[(9, y)].symbol() == "█")
+                .collect()
+        };
+        let top = thumb_rows(0);
+        assert_eq!(top.first(), Some(&0), "{top:?}");
+        let bottom = thumb_rows(total - 10);
+        assert_eq!(bottom.last(), Some(&9), "{bottom:?}");
+        assert_eq!(top.len(), bottom.len());
     }
 
     #[test]
@@ -2410,6 +2874,7 @@ mod tests {
                 SidebarRow::plain("c.md"),
             ],
             sidebar_selected: 1,
+            sidebar_focused: true,
             sidebar_hovered: hovered,
             palette: None,
             ..Default::default()
@@ -2620,12 +3085,12 @@ mod tests {
             &Theme::dark(),
             &params(&overlay),
         );
-        assert!(row_text(&buffer, 1, 40).contains('┌'));
+        assert!(row_text(&buffer, 1, 40).contains('╭'));
         assert!(row_text(&buffer, 2, 40).contains("> "));
         assert!(row_text(&buffer, 3, 40).contains("alpha.md"));
         assert!(row_text(&buffer, 4, 40).contains("beta.md"));
         assert!(row_text(&buffer, 5, 40).contains("gamma.md"));
-        assert!(row_text(&buffer, 6, 40).contains('└'));
+        assert!(row_text(&buffer, 6, 40).contains('╰'));
         assert_eq!(buffer[(8, 3)].symbol(), "│");
     }
 
@@ -2719,12 +3184,12 @@ mod tests {
         );
         // Same box as the palette at 40x10 with 3 items: 24x6 at
         // (8, 1), border row 1, title row 2, items rows 3..=5.
-        assert!(row_text(&buffer, 1, 40).contains('┌'));
+        assert!(row_text(&buffer, 1, 40).contains('╭'));
         assert!(row_text(&buffer, 2, 40).contains("Outline"));
         assert!(row_text(&buffer, 3, 40).contains("alpha"));
         assert!(row_text(&buffer, 4, 40).contains("beta"));
         assert!(row_text(&buffer, 5, 40).contains("gamma"));
-        assert!(row_text(&buffer, 6, 40).contains('└'));
+        assert!(row_text(&buffer, 6, 40).contains('╰'));
         assert_eq!(buffer[(8, 3)].symbol(), "│");
     }
 

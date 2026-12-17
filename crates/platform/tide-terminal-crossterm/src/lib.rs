@@ -8,14 +8,12 @@
 //! Capabilities reported by this adapter are deliberately
 //! conservative (see [`detect_capabilities`]): only environment hints
 //! and facts about what this adapter itself emits are claimed.
-//! Native Kitty graphics and Sixel presenters are **not** implemented
-//! here — there is no encoder, and their capability fields stay
-//! [`tide_terminal_api::Support::Unknown`] absent an explicit config
-//! override — until manual verification on real terminals passes the
-//! project verification gate (no protocol bytes are written from
-//! memory).
+//! Native graphics use the Kitty protocol on supported terminals.
 
+mod graphics;
 mod map;
+
+pub use graphics::Graphic;
 
 use std::io::{self, Stdout, Write};
 
@@ -38,6 +36,7 @@ pub struct CrosstermTerminal {
     terminal: RatatuiTerminal<CrosstermBackend<Stdout>>,
     started: bool,
     capabilities: TerminalCapabilities,
+    graphics: graphics::Graphics,
 }
 
 impl CrosstermTerminal {
@@ -50,6 +49,7 @@ impl CrosstermTerminal {
             terminal,
             started: false,
             capabilities: detect_capabilities_from_env(),
+            graphics: graphics::Graphics::default(),
         })
     }
 
@@ -71,6 +71,17 @@ impl CrosstermTerminal {
             return Err(TerminalError::NotStarted);
         }
         self.terminal.draw(render).map_err(err)?;
+        Ok(())
+    }
+
+    /// Updates native image placements after drawing a frame.
+    pub fn present_images(&mut self, images: &[Graphic<'_>]) -> Result<(), TerminalError> {
+        self.require_started()?;
+        if self.capabilities.kitty_graphics == Support::Yes {
+            self.graphics
+                .present(&mut io::stdout(), images)
+                .map_err(err)?;
+        }
         Ok(())
     }
 
@@ -205,11 +216,12 @@ impl Terminal for CrosstermTerminal {
             return Ok(());
         }
         let mut stdout = io::stdout();
+        let graphics_error = self.graphics.clear(&mut stdout).err().map(err);
         let (first_error, raw_ok) = restore(&mut stdout);
         // Only mark stopped when raw mode is really off; otherwise a
         // retry (or Drop's stop) can re-attempt the restore.
         self.started = !raw_ok;
-        match first_error {
+        match graphics_error.or(first_error) {
             Some(e) => Err(e),
             None => Ok(()),
         }
@@ -294,9 +306,11 @@ impl Drop for CrosstermTerminal {
 ///   `start` enables bracketed paste.
 /// - `focus_events`: [`Support::No`] — this adapter never enables
 ///   focus reporting (and drops focus events if they ever arrive).
+/// - `kitty_graphics`: Yes for direct Kitty, Rex and Warp sessions. Config
+///   can override detection for other hosts.
 /// - Everything else — `styled_underlines`, `synchronized_output`,
 ///   `kitty_keyboard`, `cursor_style`, `osc8_hyperlinks`,
-///   `osc52_clipboard`, `kitty_graphics`, `sixel`, and
+///   `osc52_clipboard`, `sixel`, and
 ///   `unicode_width_profile` — stays [`Support::Unknown`]: v1 runs
 ///   no protocol probe. In particular the Kitty keyboard probe is
 ///   **not** called (an interactive query risks hanging or
@@ -304,18 +318,25 @@ impl Drop for CrosstermTerminal {
 ///   though `set_cursor_shape` does emit DECSCUSR — harmless when
 ///   ignored, so `cursor_style` is honestly left `Unknown` rather
 ///   than claimed. Unknown means "fall back safely", never support.
-///
-/// Native graphics (Kitty graphics / Sixel) presenters are deferred
-/// pending manual verification on real terminals; no encoder exists
-/// in this crate yet, so those fields remain `Unknown` absent an
-/// explicit config override ([`apply_overrides`] — an override
-/// records the user's assertion, it does not make this adapter emit
-/// a graphics protocol).
 #[must_use]
 pub fn detect_capabilities(env: &dyn Fn(&str) -> Option<String>) -> TerminalCapabilities {
     let true_color = match env("COLORTERM").as_deref() {
         Some("truecolor") | Some("24bit") => Support::Yes,
         _ => Support::Unknown,
+    };
+    let term = env("TERM");
+    let direct = env("TMUX").is_none()
+        && env("STY").is_none()
+        && !term
+            .as_deref()
+            .is_some_and(|name| name.starts_with("screen") || name.starts_with("tmux"));
+    let kitty_graphics = if direct
+        && (matches!(term.as_deref(), Some("xterm-kitty" | "xterm-rex"))
+            || matches!(env("TERM_PROGRAM").as_deref(), Some("rex" | "WarpTerminal")))
+    {
+        Support::Yes
+    } else {
+        Support::Unknown
     };
     TerminalCapabilities {
         true_color,
@@ -325,7 +346,7 @@ pub fn detect_capabilities(env: &dyn Fn(&str) -> Option<String>) -> TerminalCapa
         cursor_style: Support::Unknown,
         osc8_hyperlinks: Support::Unknown,
         osc52_clipboard: Support::Unknown,
-        kitty_graphics: Support::Unknown,
+        kitty_graphics,
         sixel: Support::Unknown,
         mouse_sgr: Support::Yes,
         focus_events: Support::No,
@@ -432,6 +453,17 @@ mod tests {
                 None
             }
         }
+    }
+
+    #[test]
+    fn detects_rex_graphics_without_passing_through_tmux() {
+        let rex = |key: &str| (key == "TERM_PROGRAM").then(|| "rex".to_owned());
+        assert_eq!(detect_capabilities(&rex).kitty_graphics, Support::Yes);
+        let tmux = |key: &str| match key {
+            "TMUX" => Some("session".to_owned()),
+            _ => rex(key),
+        };
+        assert_eq!(detect_capabilities(&tmux).kitty_graphics, Support::Unknown);
     }
 
     #[test]

@@ -26,7 +26,9 @@
 //! `Esc` never quits in any mode or pane; `Ctrl+C` is the only quit
 //! key from the document (and copies instead when a selection
 //! exists — see the contextual Copy arm in
-//! `execute_document_action`).
+//! `execute_document_action`). In Normal mode with no selection,
+//! `Esc` closes the open document instead (auto-saving per
+//! `autosave_on_close`).
 
 use tide_buffer_api::{SourceRange, TextBuffer};
 use tide_hit_test::{CellPosition, position_of_source_snapped, source_at};
@@ -243,6 +245,9 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                 } else if self.focus == PaneFocus::Explorer {
                     self.status = "Explorer focused: paste ignored".to_owned();
                     Ok(Action::Redraw)
+                } else if self.needs_edit_path() {
+                    self.status = "Create or open a file before pasting (Ctrl+N)".to_owned();
+                    Ok(Action::Redraw)
                 } else {
                     self.insert_text(&text)?;
                     Ok(Action::Redraw)
@@ -299,6 +304,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         if let KeyCode::Char(c) = key.code {
             if ctrl && c.eq_ignore_ascii_case(&'e') {
                 self.show_explorer = !self.show_explorer;
+                self.reflow_sidebar();
                 // Toggling the sidebar always ends on document
                 // focus: opening keeps/becomes Document focus, and
                 // closing while explorer-focused returns focus to
@@ -343,6 +349,18 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             // chords close it).
             return Ok(self.open_help());
         }
+        // Tabs (both modes, either pane): Ctrl+W closes the active tab
+        // (the same close as Esc in Normal mode); Alt+Left/Right switch.
+        if ctrl && matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&'w')) {
+            return self.close_file();
+        }
+        if key.modifiers.alt() && !ctrl {
+            match key.code {
+                KeyCode::Left => return self.cycle_tab(false),
+                KeyCode::Right => return self.cycle_tab(true),
+                _ => {}
+            }
+        }
         // Invariant guard: focus cannot rest on a hidden sidebar.
         if self.focus == PaneFocus::Explorer && !self.show_explorer {
             self.focus_document();
@@ -386,14 +404,16 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
 
     /// Normal-mode document keys. Global Ctrl commands run first;
     /// then `Ctrl+Home`/`Ctrl+End` (document start/end); `Esc`
-    /// clears the selection; `Tab` switches focus to the explorer
-    /// when it is shown; Enter is contextual (details fold, then
-    /// link activation); arrows/Home/End/Page keys move (Shift
-    /// extends); `i`/`a`/`I`/`A`/`o`/`O` enter Insert at the
-    /// computed position; `n`/`N` repeat the last find query; `p`
-    /// toggles an opened image file between Preview and Source
-    /// (no-op otherwise). Every other printable key is ignored —
-    /// Normal mode never inserts — as are Backspace/Delete.
+    /// clears the selection, and with no selection closes the open
+    /// document (auto-saving per `autosave_on_close`); `Tab` switches
+    /// focus to the explorer when it is shown; Enter is contextual
+    /// (details fold, then link activation); arrows/Home/End/Page keys
+    /// move (Shift extends); `i`/`a`/`I`/`A`/`o`/`O` enter Insert at
+    /// the computed position; `n`/`N` repeat the last find query;
+    /// `p` toggles an opened image file between Preview and Source
+    /// (no-op otherwise); `s` toggles auto-save on close. Every other
+    /// printable key is ignored — Normal mode never inserts — as are
+    /// Backspace/Delete.
     fn handle_normal_key(&mut self, key: &KeyEvent) -> Result<Action, AppError> {
         let ctrl = key.modifiers.control();
         let alt = key.modifiers.alt();
@@ -424,9 +444,15 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             return Ok(Action::None);
         }
         if key.code == KeyCode::Esc {
-            // Clear the selection (focus is already the document).
-            self.selection_anchor = None;
-            return self.after_cursor_move();
+            if self.selection_anchor.is_some() {
+                // Clear the selection first (focus is already the
+                // document).
+                self.selection_anchor = None;
+                return self.after_cursor_move();
+            }
+            // No selection: close the open document (auto-saves per
+            // `autosave_on_close`, refuses when that is off).
+            return self.close_file();
         }
         if key.code == KeyCode::Tab {
             if self.show_explorer {
@@ -474,9 +500,13 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     }
 
     /// Normal-mode character commands (see `handle_normal_key`):
-    /// Insert-entry keys, find repeat, and the image preview
-    /// toggle. Any other printable character is ignored (no edit).
+    /// Insert-entry keys, find repeat, the image preview toggle and
+    /// the auto-save-on-close toggle. Any other printable character
+    /// is ignored (no edit).
     fn handle_normal_char(&mut self, c: char, _extend: bool) -> Result<Action, AppError> {
+        if self.needs_edit_path() && matches!(c, 'i' | 'a' | 'I' | 'A' | 'o' | 'O') {
+            return Ok(self.open_newfile_prompt(NewFilePromptKind::New));
+        }
         match c {
             'i' => self.enter_insert_mode_at(self.cursor),
             'a' => {
@@ -515,6 +545,17 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                 }
                 self.refresh()?;
                 self.ensure_cursor_visible();
+                Ok(Action::Redraw)
+            }
+            // `s` toggles auto-save on close: with it on, Esc saves
+            // unsaved changes before closing; with it off, Esc refuses
+            // to close a modified document. Session-volatile.
+            's' => {
+                self.autosave_on_close = !self.autosave_on_close;
+                self.status = format!(
+                    "Autosave on close: {}",
+                    if self.autosave_on_close { "on" } else { "off" }
+                );
                 Ok(Action::Redraw)
             }
             _ => Ok(Action::None),
@@ -579,7 +620,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// first; a second consecutive `Ctrl+C` (any other event
     /// disarms — see `handle_event`) quits without saving.
     fn attempt_quit(&mut self) -> Result<Action, AppError> {
-        if self.is_modified() && !self.pending_quit {
+        if self.any_tab_modified() && !self.pending_quit {
             self.pending_quit = true;
             self.status = "Unsaved changes — Ctrl+C again to quit without saving".to_owned();
             Ok(Action::Redraw)
@@ -652,6 +693,10 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                 }
             }
             EditorAction::Cut => self.copy_or_cut(true),
+            EditorAction::PasteFromClipboard if self.needs_edit_path() => {
+                self.status = "Create or open a file before pasting (Ctrl+N)".to_owned();
+                Ok(Action::Redraw)
+            }
             EditorAction::PasteFromClipboard => match self.paste_source() {
                 Some(text) => {
                     self.insert_text(&text)?;

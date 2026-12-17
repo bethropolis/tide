@@ -272,12 +272,13 @@ fn startup_root_listing_is_lazy_and_lister_fills_subdir() {
     );
     // Expand via the same drain/apply flow the CLI worker pump
     // drives, driven through a sidebar press on the `sub/` row
-    // (row 1; dirs sort before files).
+    // (row 0 is the tab bar; the header is row 1, so the first entry is
+    // row 2; dirs sort before files).
     use tide_terminal_api::{MouseButton, MouseEvent, MouseEventKind};
     app.handle_event(TerminalEvent::Mouse(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
-        column: 0,
-        row: 1,
+        column: 2,
+        row: 2,
         modifiers: tide_terminal_api::Modifiers::from_bits(0),
     }))
     .expect("sidebar press");

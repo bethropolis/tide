@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 
 use tide_buffer_api::TextBuffer;
 use tide_explorer::{
-    DirListing, ExpansionState, ExplorerEntryKind, ExplorerFlatEntry, ExplorerTree, NodeLoadState,
+    DirListing, DirTruncation, ExpansionState, ExplorerEntryKind, ExplorerFlatEntry, ExplorerTree,
+    NodeLoadState,
 };
 use tide_markdown_api::MarkdownParser;
 use tide_terminal_api::{KeyCode, KeyEvent};
@@ -64,6 +65,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         // results for the old tree cannot collide with new ones.
         self.dir_listing_outbox.clear();
         self.pending_reveal = None;
+        self.reflow_sidebar();
         self
     }
 
@@ -81,6 +83,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     #[must_use]
     pub fn with_explorer_open(mut self, open: bool) -> Self {
         self.show_explorer = open;
+        self.reflow_sidebar();
         // Opening (or closing) via the builder leaves focus on the
         // document pane; explorer focus is taken later by Tab (in
         // Normal mode), a sidebar click, or a sidebar wheel.
@@ -104,10 +107,14 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     }
 
     /// Number of explorer entries that fit in the sidebar body:
-    /// sidebar row 0 is the header, so entries occupy body rows
-    /// `1..body_rows()` — capacity `body_rows() - 1`, at least 1.
+    /// sidebar row 0 is the header, so entries occupy sidebar rows
+    /// `1..sidebar_rows()` — capacity `sidebar_rows() - 1`, at least 1.
+    /// The sidebar starts at `pane_top`, one row above the editor body
+    /// when the tab bar is present, so it is one row taller than the body.
     pub(crate) fn explorer_rows_visible(&self) -> usize {
-        self.body_rows().saturating_sub(1).max(1)
+        tide_render_model::sidebar_rows(usize::from(self.height))
+            .saturating_sub(1)
+            .max(1)
     }
 
     /// Effective explorer scroll for a list of `len` entries: the
@@ -182,12 +189,33 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// 1-cell terminal (body-only), where the former app-local copy
     /// returned 1.
     pub(crate) fn sidebar_width(&self) -> usize {
-        let visible = self.show_explorer && !self.visible_explorer_entries().is_empty();
+        // Match flatten_visible without allocating a tree on every layout.
+        let visible = self.show_explorer
+            && self.explorer.as_ref().is_some_and(|tree| {
+                !tree.roots().is_empty()
+                    || matches!(tree.root_truncation(), DirTruncation::Truncated { .. })
+            });
         tide_render_model::sidebar_width_sized(
             usize::from(self.width),
             visible,
             self.explorer_width,
         )
+    }
+
+    pub(crate) fn document_width(&self) -> usize {
+        usize::from(self.width)
+            .saturating_sub(self.sidebar_width())
+            .max(1)
+    }
+
+    /// Builders and directory listings can change whether a pane exists.
+    pub(crate) fn reflow_sidebar(&mut self) {
+        if self.model.width != self.document_width() {
+            match self.refresh_force_sync() {
+                Ok(()) => self.ensure_cursor_visible(),
+                Err(err) => self.status = err.to_string(),
+            }
+        }
     }
 
     /// Attaches the file list offered by the fuzzy palette (builder
@@ -396,6 +424,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         // synthetic `Loading…` row forever (REVIEW #1).
         self.queue_stranded_expanded_listings();
         self.step_reveal();
+        self.reflow_sidebar();
         true
     }
 

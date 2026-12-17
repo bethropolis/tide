@@ -31,4 +31,7 @@ mod outline;
 mod palette;
 mod style;
 
-pub use draw::{FrameParams, LinkRun, body_rect, body_rect_with_width, draw, link_runs};
+pub use draw::{
+    FrameParams, LinkRun, NativeImage, body_rect, body_rect_with_width, draw, draw_with_images,
+    link_runs,
+};

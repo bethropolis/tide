@@ -156,6 +156,8 @@ pub struct LayoutOptions {
     /// into slots; it never fetches or decodes anything itself.
     /// Empty (the default) slots every block image as a card.
     pub images: std::collections::HashMap<String, DecodedPixels>,
+    /// Keep full pixel data for a native terminal graphics presenter.
+    pub native_images: bool,
     /// How block images are slotted (see [`LayoutImageMode`]).
     /// [`LayoutImageMode::Auto`] by default.
     pub image_mode: LayoutImageMode,
@@ -225,6 +227,7 @@ impl PartialEq for LayoutOptions {
             && self.reveal_active_block == other.reveal_active_block
             && self.collapsed_details == other.collapsed_details
             && self.images == other.images
+            && self.native_images == other.native_images
             && self.image_mode == other.image_mode
             && self.search_matches == other.search_matches
             && self.search_current == other.search_current
@@ -251,6 +254,7 @@ impl LayoutOptions {
             reveal_active_block: false,
             collapsed_details: std::collections::HashSet::new(),
             images: std::collections::HashMap::new(),
+            native_images: false,
             image_mode: LayoutImageMode::Auto,
             search_matches: Vec::new(),
             search_current: None,
@@ -1178,11 +1182,15 @@ fn pending_image_slot(
             };
             let cols32 = u32::try_from(cols64).unwrap_or(u32::MAX);
             let rows32 = u32::try_from(rows64).unwrap_or(u32::MAX);
-            let downscaled = downscale_nearest(source, cols32, rows32 * 2);
+            let pixels = if opts.native_images {
+                source.clone()
+            } else {
+                downscale_nearest(source, cols32, rows32 * 2)
+            };
             (
                 cells_to_u16(cols64 as usize),
                 cells_to_u16(rows64 as usize),
-                Some(downscaled),
+                Some(pixels),
             )
         }
         None => {
@@ -1211,7 +1219,7 @@ fn pending_image_slot(
         source: span.source,
         destination,
         alt: span.text.clone(),
-        col_offset: cells_to_u16(col_offset + align_pad),
+        col_offset: cells_to_u16(opts.left_padding + col_offset + align_pad),
         cols,
         rows,
         pixels,

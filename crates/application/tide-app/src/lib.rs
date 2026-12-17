@@ -44,6 +44,7 @@ mod newfile;
 mod outline;
 mod palette;
 mod session;
+mod tabs;
 mod types;
 mod view;
 mod workspace;
@@ -80,6 +81,8 @@ mod tests_prompt_render;
 mod tests_render_offload;
 #[cfg(test)]
 mod tests_svg;
+#[cfg(test)]
+mod tests_tabs;
 #[cfg(test)]
 mod tests_theme_scheme;
 #[cfg(test)]

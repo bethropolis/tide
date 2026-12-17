@@ -22,14 +22,14 @@ struct Palette {
     // markers and active chrome; `accent2` is the stronger/deeper
     // violet reserved for H1. `border` is the dedicated hairline
     // colour, `secondary` the readable stepped-down text tier
-    // (headings H5/H6, checked tasks), and `sidebar_bg` the
-    // sidebar/status/overlay surface fill: the `sidebar_bg` and
-    // `surface` style names both resolve to it this wave.
+    // (headings H5/H6, checked tasks).
     accent: Rgb,
     accent2: Rgb,
     border: Rgb,
     secondary: Rgb,
     sidebar_bg: Rgb,
+    status_bg: Rgb,
+    overlay_bg: Rgb,
     // Explorer hover wash: the midpoint of `sidebar_bg` and
     // `selection_bg` per theme, so a hovered (non-selected) row
     // is visibly at rest between the sidebar surface and the
@@ -101,7 +101,7 @@ fn build(name: &str, p: &Palette) -> Theme {
         (n::TASK_CHECKED, fg(p.secondary)),
         (n::TASK_UNCHECKED, fg(p.accent)),
         (n::RULE, fg(p.muted)),
-        (n::STATUS_BAR, fg(p.text)),
+        (n::STATUS_BAR, fg(p.text).with_background(p.status_bg)),
         (
             n::SELECTION,
             Style::new(
@@ -134,13 +134,7 @@ fn build(name: &str, p: &Palette) -> Theme {
                 Attributes::empty(),
             ),
         ),
-        // Surface fills: `sidebar_bg` and `surface` share the
-        // palette's sidebar surface field this wave — sidebar,
-        // status and overlay surfaces use one fill until a
-        // dedicated surface field is justified. The text
-        // foreground rides along (mirroring CODE_BG) so a cell
-        // painted with the style stays readable.
-        (n::SURFACE, fg(p.text).with_background(p.sidebar_bg)),
+        (n::SURFACE, fg(p.text).with_background(p.overlay_bg)),
         (n::SIDEBAR_BG, fg(p.text).with_background(p.sidebar_bg)),
         (n::OVERLAY_BORDER, fg(p.border)),
         (n::KEYWORD, fga(p.purple, bold)),
@@ -290,10 +284,11 @@ impl Theme {
                 accent2: (157, 123, 235),
                 border: (118, 116, 143),
                 secondary: (166, 173, 200),
-                sidebar_bg: (24, 24, 37),
-                // #28243C: midpoint of sidebar_bg (24, 24, 37)
-                // and selection_bg (57, 48, 83).
-                hover_bg: (40, 36, 60),
+                sidebar_bg: (15, 16, 24),
+                status_bg: (29, 29, 43),
+                overlay_bg: (24, 24, 37),
+                // Midpoint of sidebar_bg and selection_bg (57, 48, 83).
+                hover_bg: (36, 32, 54),
                 // Blue survives only for syntax `function`, the
                 // info alert and the Markdown file icon; the hue
                 // is desaturated toward grey-blue (#96B6EB).

@@ -164,6 +164,7 @@ struct ImageResolverInner {
 /// cache both paths hit.
 pub struct ImageResolver {
     loader: ImageLoader,
+    native: bool,
     inner: Mutex<ImageResolverInner>,
 }
 
@@ -190,12 +191,26 @@ impl ImageResolver {
     pub fn new(loader: ImageLoader) -> Self {
         Self {
             loader,
+            native: false,
             inner: Mutex::new(ImageResolverInner {
                 cache: HashMap::new(),
                 failures: HashMap::new(),
                 clock: 0,
             }),
         }
+    }
+
+    /// Retain a higher-resolution raster for native terminal graphics.
+    #[must_use]
+    pub fn with_native_graphics(mut self, native: bool) -> Self {
+        self.native = native;
+        self
+    }
+
+    /// Whether layout should retain the original decoded pixels.
+    #[must_use]
+    pub fn native_graphics(&self) -> bool {
+        self.native
     }
 
     /// Number of entries currently retained in the shared cache
@@ -219,9 +234,10 @@ impl ImageResolver {
 
     /// Resolves the document's sole block images in `blocks` to
     /// decoded pixels, keyed by destination exactly as written in
-    /// the source (the key layout looks up) at pixel target
-    /// `(width, 40)` — 20 slot rows (layout's cap) at 2 half-block
-    /// pixel rows each. Destinations that cannot be resolved to a
+    /// the source (the key layout looks up). Half-block resolution
+    /// needs two pixels per terminal row. Native graphics retain a
+    /// higher-resolution raster with a bounded total pixel budget.
+    /// Destinations that cannot be resolved to a
     /// readable local file (or an accepted `data:` URI) simply
     /// get no entry, so layout slots them as cards. `bound_path`
     /// is the document path relative destinations resolve
@@ -235,8 +251,6 @@ impl ImageResolver {
         bound_path: Option<&Path>,
         width: u32,
     ) -> HashMap<String, DecodedPixels> {
-        let target = (width.max(1), 40);
-
         let mut destinations: Vec<String> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         // `blocks` bounds collection to a block range: the whole
@@ -270,6 +284,15 @@ impl ImageResolver {
             }
         }
 
+        let target = if self.native {
+            let side = (2_000_000 / destinations.len().max(1)).isqrt().max(40) as u32;
+            (
+                width.saturating_mul(12).clamp(1, side.min(640)),
+                side.min(480),
+            )
+        } else {
+            (width.max(1), 40)
+        };
         let mut images: HashMap<String, DecodedPixels> = HashMap::new();
         for destination in &destinations {
             let Some(source) = resolve_image_source(destination, bound_path) else {

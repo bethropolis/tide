@@ -315,6 +315,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             newfile,
             empty_state,
             help,
+            tabs: self.tab_items(),
         }
     }
 
@@ -370,7 +371,9 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             hints.push(("Ctrl+P".to_owned(), "Open file".to_owned()));
             hints.push(("Ctrl+E".to_owned(), "Toggle explorer".to_owned()));
         }
-        hints.push((write_hint.0.to_owned(), write_hint.1.to_owned()));
+        if !self.needs_edit_path() {
+            hints.push((write_hint.0.to_owned(), write_hint.1.to_owned()));
+        }
         hints.push(("Ctrl+N".to_owned(), "New file".to_owned()));
         hints.push((help_key.to_owned(), "Help".to_owned()));
         hints.push(("Ctrl+C".to_owned(), "Quit".to_owned()));
@@ -379,7 +382,9 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         } else {
             root_label.clone()
         };
-        let one_line = if normal {
+        let one_line = if self.needs_edit_path() {
+            "Tide — Ctrl+N new file · F1 help · Ctrl+C quit".to_owned()
+        } else if normal {
             "Tide — i to write · Ctrl+N new · F1 help · Ctrl+C quit".to_owned()
         } else {
             "Tide — type to write · Ctrl+N new · F1 help · Ctrl+C quit".to_owned()
@@ -391,12 +396,45 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             tagline: "Markdown-first terminal workspace".to_owned(),
             footer,
             hints,
+            icons: self.config.editor.file_icons,
             one_line,
         })
     }
 
     pub(crate) fn body_rows(&self) -> usize {
-        (self.height.saturating_sub(1).max(1)) as usize
+        tide_render_model::body_rows(usize::from(self.height)).max(1)
+    }
+
+    fn set_document_padding(&self, options: &mut LayoutOptions) {
+        if !options.plain_text && options.width > 96 {
+            // Wide panes: a small, capped margin rather than a narrow
+            // centred column.
+            let margin = ((options.width - 92) / 2).clamp(2, 8);
+            options.left_padding = margin;
+            options.right_padding = margin;
+            return;
+        }
+        let extra = tide_render_model::pane_top(usize::from(self.height))
+            * usize::from(self.document_width() >= 40);
+        options.left_padding = usize::from(!options.plain_text) + extra;
+        // Leave a cell between the text and scrollbar in the spacious layout.
+        options.right_padding = 1 + extra;
+    }
+
+    fn plain_syntax_hint(&self) -> Option<String> {
+        let path = self.path.as_deref()?;
+        let name = path.file_name()?.to_str()?;
+        let suffix = path.extension().and_then(|ext| ext.to_str());
+        let lower = name.to_ascii_lowercase();
+        match lower.as_str() {
+            "cargo.lock" | "poetry.lock" | "uv.lock" | "pipfile" => Some("toml".to_owned()),
+            "dockerfile" | "containerfile" => Some("dockerfile".to_owned()),
+            name if name.starts_with("dockerfile.") || name.ends_with(".dockerfile") => {
+                Some("dockerfile".to_owned())
+            }
+            name if name.starts_with(".env.") => Some("env".to_owned()),
+            _ => Some(suffix.map_or(lower, str::to_ascii_lowercase)),
+        }
     }
 
     /// First source-backed cell on model `line`: the column where its
@@ -499,7 +537,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                     .saturating_add(1)
                     .saturating_sub(rows);
             }
-            let max_scroll = self.virtual_line_count().saturating_sub(rows);
+            let max_scroll = self.max_scroll();
             self.scroll_line = self.scroll_line.min(max_scroll);
             if self.height_index.is_none() || self.visible_window_materialized() {
                 break;
@@ -539,6 +577,16 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             Some(index) => index.total_lines(),
             None => self.model.virtual_line_count(),
         }
+    }
+
+    /// Largest valid `scroll_line`: the document may scroll up to
+    /// `pane_top * 2` blank rows past its last line (taller terminals
+    /// only), so the final line does not sit flush against the footer.
+    /// The single helper every scroll clamp uses, like
+    /// `virtual_line_count`.
+    pub(crate) fn max_scroll(&self) -> usize {
+        let pad = 2 * tide_render_model::pane_top(usize::from(self.height));
+        (self.virtual_line_count() + pad).saturating_sub(self.body_rows())
     }
 
     /// Whether the cursor's unit is inside the materialized slice.
@@ -830,24 +878,19 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         if !force_sync
             && self.should_offload(revision, layout_source.len(), plain_text, image_preview)
         {
-            let mut options = LayoutOptions::new(usize::from(self.width.max(1)));
+            let mut options = LayoutOptions::new(self.document_width());
             options.tab_width = self.config.editor.tab_width;
             options.plain_text = plain_text;
             options.plain_language = if options.plain_text {
-                self.path
-                    .as_deref()
-                    .and_then(Path::extension)
-                    .map(|extension| extension.to_string_lossy().to_lowercase())
+                self.plain_syntax_hint()
             } else {
                 None
             };
-            if options.plain_text {
-                options.left_padding = 0;
-                options.right_padding = 1;
-            } else {
-                options.left_padding = 1;
-                options.right_padding = 1;
-            }
+            self.set_document_padding(&mut options);
+            options.native_images = self
+                .image_resolver
+                .as_ref()
+                .is_some_and(|resolver| resolver.native_graphics());
             options.reveal_active_block = self.mode == EditorMode::Insert && !image_preview;
             options.collapsed_details = self.collapsed_details.clone();
             options.selection = if image_preview {
@@ -955,7 +998,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                 None => self.parser.parse_cached(&layout_source, revision)?,
             }
         };
-        let mut options = LayoutOptions::new(usize::from(self.width.max(1)));
+        let mut options = LayoutOptions::new(self.document_width());
         options.tab_width = self.config.editor.tab_width;
         // File kind chooses the layout shape: code files render as
         // plain source lines (line-number gutter, hard wrap, no
@@ -966,25 +1009,15 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         // an extensionless path has no hint and gets the highlighter's
         // plain fallback. Markdown mode never uses the hint.
         options.plain_language = if options.plain_text {
-            self.path
-                .as_deref()
-                .and_then(Path::extension)
-                .map(|extension| extension.to_string_lossy().to_lowercase())
+            self.plain_syntax_hint()
         } else {
             None
         };
-        // Content padding: Markdown gets one cell on each side (a
-        // visual margin around rendered prose). Plain code keeps its
-        // left edge free because the line-number gutter already
-        // separates it from the sidebar, and reserves one trailing
-        // cell so the last column never touches the edge.
-        if options.plain_text {
-            options.left_padding = 0;
-            options.right_padding = 1;
-        } else {
-            options.left_padding = 1;
-            options.right_padding = 1;
-        }
+        self.set_document_padding(&mut options);
+        options.native_images = self
+            .image_resolver
+            .as_ref()
+            .is_some_and(|resolver| resolver.native_graphics());
         // Hybrid reveal follows the mode: Insert reveals the active
         // block's source, Normal renders every block. Preview never
         // reveals (its synthetic source must stay an image slot).
@@ -1142,7 +1175,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                     &parsed,
                     blocks,
                     self.path.as_deref(),
-                    u32::from(self.width.max(1)),
+                    u32::try_from(options.width).unwrap_or(u32::MAX),
                 ),
                 None => HashMap::new(),
             }
@@ -1432,7 +1465,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             self.render_stats.dropped_stale = self.render_stats.dropped_stale.saturating_add(1);
             return Ok(false);
         };
-        let current_width = usize::from(self.width.max(1));
+        let current_width = self.document_width();
         if result.request_id != pending.request_id
             || result.revision != pending.revision
             || result.revision != self.buffer.revision()

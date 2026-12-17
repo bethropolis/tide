@@ -296,9 +296,8 @@ fn single_click_on_unselected_dir_toggles_and_keeps_explorer_focus() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Plan §4: a refused open (dirty-buffer guard) keeps explorer
-/// focus, leaves buffer/path/mode untouched, and surfaces the
-/// refusal status.
+/// Opening another file while the bound one is dirty parks the dirty
+/// document in its own tab (no refusal, no lost edits).
 #[test]
 fn single_click_refused_open_keeps_explorer_focus_and_status() {
     let dir = unique_temp_dir("refused-click");
@@ -315,19 +314,16 @@ fn single_click_refused_open_keeps_explorer_focus_and_status() {
     app.handle_event(ctrl_key('e')).expect("open explorer");
     app.handle_event(mouse_down(0, 2)).expect("single click b");
 
-    assert_eq!(app.focus(), PaneFocus::Explorer, "refusal keeps focus");
-    assert_eq!(app.path(), Some(&a), "refusal does not rebind");
-    assert_eq!(app.buffer_text(), "xaaa", "refusal does not reload");
-    assert_eq!(
-        app.mode(),
-        EditorMode::Insert,
-        "failed opens change nothing, mode included"
-    );
-    assert!(
-        app.status().contains("Unsaved changes"),
-        "refusal status shown: {:?}",
-        app.status()
-    );
+    // The dirty document is parked in its own tab; b.md opens in a
+    // second tab and takes document focus.
+    assert_eq!(app.tab_count(), 2);
+    assert_eq!(app.path(), Some(&b));
+    assert_eq!(app.buffer_text(), "bbb");
+    assert_eq!(app.focus(), PaneFocus::Document);
+    app.activate_tab(0).expect("back to a.md");
+    assert_eq!(app.path(), Some(&a));
+    assert_eq!(app.buffer_text(), "xaaa", "edits survive in the tab");
+    assert!(app.is_modified());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -194,6 +194,11 @@ fn fitted_dimensions(width: u32, height: u32, max_w: u32, max_h: u32) -> (u32, u
     if width == 0 || height == 0 || (width <= max_w && height <= max_h) {
         return (width.max(1), height.max(1));
     }
+    scaled_dimensions(width, height, max_w, max_h)
+}
+
+// Fit a positive rectangle to the bounds in either direction.
+fn scaled_dimensions(width: u32, height: u32, max_w: u32, max_h: u32) -> (u32, u32) {
     // Whichever maximum is relatively tighter limits the scale; use
     // u64 cross-multiplication to compare without floats.
     if u64::from(max_w) * u64::from(height) <= u64::from(max_h) * u64::from(width) {
@@ -301,6 +306,19 @@ pub fn load_scaled_with_background(
     max_h: u32,
     background: SvgBackground,
 ) -> Result<DecodedImage, ImageError> {
+    load_with_svg_viewport(path, max_w, max_h, background, false)
+}
+
+/// Decode a file. With `fill_svg_viewport`, rasterize vector graphics directly
+/// at the fitted display size, even when their declared dimensions are smaller.
+/// Bitmap formats still only scale down.
+pub fn load_with_svg_viewport(
+    path: &Path,
+    max_w: u32,
+    max_h: u32,
+    background: SvgBackground,
+    fill_svg_viewport: bool,
+) -> Result<DecodedImage, ImageError> {
     let max_w = max_w.max(1);
     let max_h = max_h.max(1);
     let file_len = check_file_size(path)?;
@@ -313,7 +331,7 @@ pub fn load_scaled_with_background(
             )));
         }
         let bytes = std::fs::read(path).map_err(|err| ImageError::Io(err.to_string()))?;
-        return svg::load_scaled_svg(&bytes, max_w, max_h, background);
+        return svg::load_scaled_svg(&bytes, max_w, max_h, background, fill_svg_viewport);
     }
 
     // Pre-decode pixel-cap check from the header alone.
@@ -379,10 +397,22 @@ pub fn load_scaled_bytes_with_background(
     max_h: u32,
     background: SvgBackground,
 ) -> Result<DecodedImage, ImageError> {
+    load_bytes_with_svg_viewport(bytes, hint, max_w, max_h, background, false)
+}
+
+/// In-memory counterpart to [`load_with_svg_viewport`].
+pub fn load_bytes_with_svg_viewport(
+    bytes: &[u8],
+    hint: Option<&str>,
+    max_w: u32,
+    max_h: u32,
+    background: SvgBackground,
+    fill_svg_viewport: bool,
+) -> Result<DecodedImage, ImageError> {
     let max_w = max_w.max(1);
     let max_h = max_h.max(1);
     if svg::detect(bytes, hint).is_some() {
-        return svg::load_scaled_svg(bytes, max_w, max_h, background);
+        return svg::load_scaled_svg(bytes, max_w, max_h, background, fill_svg_viewport);
     }
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err(ImageError::TooLarge(format!(
@@ -887,6 +917,18 @@ mod tests {
         let small = load_scaled_bytes(RED_SVG, Some("svg"), 2, 2).expect("downscale");
         assert_eq!((small.width, small.height), (2, 2));
         assert_eq!(px(&small, 1, 1), [255, 0, 0, 255]);
+    }
+
+    #[cfg(feature = "svg")]
+    #[test]
+    fn native_viewport_rasterizes_small_svg_at_display_resolution() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="12"><circle cx="12" cy="6" r="5" fill="red"/></svg>"#;
+        let image =
+            load_bytes_with_svg_viewport(svg, Some("svg"), 480, 480, SvgBackground::Theme, true)
+                .expect("rasterize vector paths at the display size");
+        assert_eq!((image.width, image.height), (480, 240));
+        assert_eq!(px(&image, 240, 120), [255, 0, 0, 255]);
+        assert_eq!(px(&image, 0, 0), [0; 4]);
     }
 
     #[cfg(feature = "svg")]

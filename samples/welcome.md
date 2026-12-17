@@ -8,9 +8,9 @@ tide samples/welcome.md
 
 ## What to try
 
-- Move the cursor with `hjkl` or the arrow keys.
+- Move the cursor with the arrow keys.
 - Press `i` to insert, `Esc` to return to Normal.
-- Press `Ctrl+O` for the outline picker, `/` to search.
+- Press `Ctrl+O` for the outline picker, `Ctrl+F` to search.
 - Press `Enter` on the link below to follow it, or `Alt+Enter` to copy it.
 
 Visit the [project page](https://example.com/tide) or the image below:
