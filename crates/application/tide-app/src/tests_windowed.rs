@@ -271,7 +271,8 @@ fn windowed_resize_clamps_scroll_both_ways() {
         },
     );
     assert_cursor_visible(&app);
-    assert_eq!(app.view().scroll_line, total - 25);
+    // 25 body rows, minus the 2-row bottom pad past the last line.
+    assert_eq!(app.view().scroll_line, total - 23);
     assert_eq!(cursor_line(&app), 1198);
 
     // Shorter: cursor stays visible, scroll re-clamps.

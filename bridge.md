@@ -31,4 +31,7 @@ cargo run -p tide-cli -- samples/welcome.md   # open two files, switch tabs, scr
 ```
 
 ## 6. Git & Remote State
-Branch `dev`, tracking `origin/dev`; latest commit `909a263`. Uncommitted WIP present (see `git status --short`). Do not commit or push unless told.
+- Branch: `dev`, tracking `origin/dev` (https://github.com/bethropolis/tide.git).
+- Pushed commits (oldest first): `deeaa1c` feat: multi-file tabs, expanded syntax coverage, terminal graphics, scrollbar fix (includes sidebar-top alignment via `sidebar_rows()` and 2-row bottom scroll pad via `App::max_scroll()`); then `fix(app): align sidebar under tab bar and pad document bottom` (test expectation updates + this file).
+- Uncommitted/staged files after push: none.
+- Next steps: `git fetch origin && git status -sb` to confirm `dev` is level with `origin/dev`; continue work on `dev`. Run the Section 5 verification commands before any further push.
