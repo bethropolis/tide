@@ -10,3 +10,9 @@ codebase.md
 *.log
 config.toml
 tide-scaffold.zip
+
+# Agent/handoff notes and internal docs (kept locally, not in the repo)
+/AGENT.md
+/CLAUDE.md
+/bridge.md
+/docs/
