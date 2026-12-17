@@ -1,0 +1,17 @@
+[package]
+name = "tide-vcs-github"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "tide_vcs_github"
+path = "src/lib.rs"
+
+[dependencies]
+tide_vcs_api = { workspace = true }
+tide_image = { workspace = true }
+
+[lints]
+workspace = true

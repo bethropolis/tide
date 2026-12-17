@@ -179,6 +179,27 @@ pub const STATUS_MSG_ERR: &str = "status_msg_err";
 /// Selected row background in overlays/sidebar lists.
 pub const SELECTION_ROW: &str = "selection_row";
 
+/// Diff view: per-file header bar (name, directory, `+a −r`).
+pub const DIFF_FILE: &str = "diff_file";
+/// Diff view: hunk separator row.
+pub const DIFF_HUNK: &str = "diff_hunk";
+/// Diff view: line-number gutter of context rows.
+pub const DIFF_GUTTER: &str = "diff_gutter";
+/// Diff view: added line (green wash).
+pub const DIFF_ADDED: &str = "diff_added";
+/// Diff view: removed line (red wash).
+pub const DIFF_REMOVED: &str = "diff_removed";
+/// Diff view: changed words inside an added line (stronger green).
+pub const DIFF_ADDED_WORD: &str = "diff_added_word";
+/// Diff view: changed words inside a removed line (stronger red).
+pub const DIFF_REMOVED_WORD: &str = "diff_removed_word";
+/// Diff view: gutter of an added line.
+pub const DIFF_ADDED_GUTTER: &str = "diff_added_gutter";
+/// Diff view: gutter of a removed line.
+pub const DIFF_REMOVED_GUTTER: &str = "diff_removed_gutter";
+/// Diff view: the empty counterpart of an unpaired row (side-by-side).
+pub const DIFF_EMPTY: &str = "diff_empty";
+
 /// Syntax token: keywords. (`tide_syntax_api::style::KEYWORD`.)
 pub const KEYWORD: &str = "keyword";
 /// Syntax token: string literals.

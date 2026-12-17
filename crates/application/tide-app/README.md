@@ -189,6 +189,7 @@ palette/outline/find bar still wins).
 
 | Key | Action |
 |---|---|
+| `Ctrl+Q` | Quit (same two-step confirmation as `Ctrl+C` when there are unsaved changes) |
 | `Ctrl+C` | Copy the selection if one exists; otherwise quit (the only quit key from the document) — with unsaved changes, the first press warns and a second consecutive press quits |
 | `Ctrl+S` | Save (atomically); if the file changed on disk since it was opened, the first press warns and a second consecutive press overwrites. On an unnamed buffer it opens the Save-As prompt instead |
 | `Ctrl+W` | Close the active tab (same as `Esc` in Normal mode with no selection: auto-saves per `autosave_on_close`; the last tab becomes an empty buffer) |
@@ -198,7 +199,7 @@ palette/outline/find bar still wins).
 | `Ctrl+E` / `Ctrl+B` / `Cmd+B` | Toggle explorer sidebar (ends on document focus). `Cmd+B` needs a terminal speaking the kitty keyboard protocol (kitty, Ghostty, WezTerm, recent iTerm2) that passes the Cmd key through; `Ctrl+B` works everywhere |
 | `Ctrl+P` | Open fuzzy palette |
 | `Ctrl+O` | Open document outline picker (Esc closes it) |
-| `Ctrl+G` | Switch the sidebar between the file tree and the commit list (git). First use loads the log on a background worker; nothing runs at launch |
+| `Ctrl+G` | Switch the sidebar between the file tree and Source Control (Changes / History tabs, `Tab` switches). Git runs lazily on a background worker; nothing runs at launch |
 | `Ctrl+F` | Open the inline find bar (focuses the document) |
 | `Ctrl+T` | Toggle task marker under the cursor |
 | `Alt+Enter` | Copy link/image destination under the cursor |
@@ -490,27 +491,57 @@ Wave-2 notes (typed coordinates & shared geometry):
   behaviour. Key releases never reach the app (the terminal backend
   drops them).
 
-### Source control (`Ctrl+G`)
+### Source control (`Ctrl+G`) and the button strip
 
-The sidebar ends in a **pinned bottom bar** (terminals with at least 10
-sidebar rows). In the file tree it is the **Source Control** button;
-`Ctrl+G` or a click on it swaps the tree for the Source Control view: a
-**Changes** list (working-tree files with the directory dimmed and
-`+added −removed` right-aligned, `U` = untracked) with the **Graph** bar
-pinned beneath it. Opening the Graph (`g` or a click) grows a **bottom
-sheet upward** from that bar: commits newest first, two lines each (subject
-with branch labels and `✦` for agent/bot commits, then `hash · author ·
-date`), joined by a rail. The Changes list and the Graph sheet **scroll
-independently** (wheel over either; `Tab` switches keyboard focus). The
-sidebar is resizable by dragging its divider (grab zone: the line plus the two blank columns left of it, on any sidebar row; terminals that report drags as plain motion work too), or from the keyboard with `<` / `>` (or `Ctrl+Left`/`Ctrl+Right`) while it is focused.
+**Diff tabs** (Enter on a file or commit) use a dedicated Zed-style view:
+a header bar per file (name, directory, `+added −removed`), line-number
+gutters, red/green row washes with word-level highlights, and syntax
+colouring. It is **side-by-side** when the pane is at least 120 columns wide
+and **unified** below that (resize the window or sidebar to switch). The tab
+is scroll-only: `↑/↓` `j/k`, `PageUp/PageDown`, `Home/End`, and `]` / `[` to
+jump to the next/previous file.
+
+**Avatars.** On terminals with native graphics, History shows each author's
+GitHub avatar (initials until it arrives or when the commit is not linked to
+a GitHub account). Nothing is fetched at launch; after the first History
+page loads, one `gh api` call maps commits to accounts (using your existing
+`gh` login) and `curl` downloads the small avatar images from
+`avatars.githubusercontent.com`. Failures are silent. Requires `git`, `gh`
+and `curl` on `PATH`; only `github.com` remotes qualify.
+
+**Pointer.** Hovering the sidebar divider's drag zone lights the divider and
+asks the terminal for a resize pointer (OSC 22; terminals that ignore it
+still show the highlight).
+
+Like Zed's git panel, Source Control has two **tabs** on the sidebar's
+header row: **Changes** (the working tree, grouped *Tracked* /
+*Untracked*, with the directory dimmed and `+added −removed` right-aligned,
+`U` = untracked) and **History** (commits newest first, two lines each:
+the subject, then dimmed `author • time • hash`, e.g. `2 hours ago` /
+`Yesterday`; `✦` marks agent/bot commits). Each tab keeps its own
+selection and scroll. `Ctrl+G` (or the git button) swaps the file tree for
+it and back, reopening on the tab it was left on; `Tab` or a click on a tab
+header switches tabs.
+
+The last sidebar row (terminals with at least 10 sidebar rows) is a
+**button strip** in every sidebar view: files (tree), source control,
+outline, find files and help — each mirrors its shortcut (`Ctrl+E`/`Ctrl+B`
+tree, `Ctrl+G`, `Ctrl+O`, `Ctrl+P`, `F1`). The active view's button is
+highlighted; glyphs are Nerd Font icons under `editor.file_icons`, plain
+characters otherwise; buttons that do not fit a narrow sidebar are dropped
+from the right.
+
+The sidebar is resizable by dragging its divider (grab zone: the line plus
+the two blank columns left of it, on any sidebar row; terminals that
+report drags as plain motion work too), or from the keyboard with `<` /
+`>` (or `Ctrl+Left`/`Ctrl+Right`) while it is focused.
 
 While it is focused: `Up`/`Down`/`PageUp`/`PageDown`/`Home`/`End` move in
-the active list; `Enter` (or a click) expands/collapses a commit inline to
-its changed files, or opens a file's unified diff in a **read-only,
-unbound tab** (highlighted with the `diff` syntax); `Left` collapses a
-commit; `Load more…` pages further back; `r` refreshes; `Esc` focuses the
-document; clicking the `Source Control` header or `Ctrl+G` returns to the
-file tree. Git runs only on a lazily spawned worker thread after the first
-open (working status every time, the log once); failures (not a repo, no
-`git`) show in the status line. Staging and committing are not part of the
-viewer.
+the active list; `Enter` (or a click) opens a changed file's unified diff,
+or a commit's **whole diff** ("View Commit Diff": header, stat and every
+file), in a **read-only, unbound tab** (highlighted with the `diff`
+syntax); `Load more…` pages further back; `r` refreshes; `Esc` focuses the
+document. Git runs only on a lazily spawned worker thread: opening
+Changes queues the working status, History the log (once); nothing runs
+at launch, and failures (not a repo, no `git`) show in the status line.
+Staging and committing are not part of the viewer.

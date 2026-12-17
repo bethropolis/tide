@@ -1092,7 +1092,53 @@ pub fn badge_worker_loop<F: tide_badge_api::BadgeFetcher>(
 /// this composition root).
 #[must_use]
 pub fn vcs_provider(start: PathBuf) -> Arc<dyn tide_vcs_api::VcsProvider> {
-    Arc::new(tide_vcs_git::GitProvider::new(start))
+    Arc::new(GitWithGithub {
+        git: tide_vcs_git::GitProvider::new(start.clone()),
+        github: tide_vcs_github::GithubSource::new(start),
+    })
+}
+
+/// Git for history/diffs plus GitHub for the cosmetic author/avatar
+/// lookups (each lazily, on the first request that needs it).
+struct GitWithGithub {
+    git: tide_vcs_git::GitProvider,
+    github: tide_vcs_github::GithubSource,
+}
+
+impl tide_vcs_api::VcsProvider for GitWithGithub {
+    fn files(
+        &self,
+        target: &tide_vcs_api::DiffTarget,
+    ) -> Result<Vec<tide_vcs_api::ChangedFile>, tide_vcs_api::VcsError> {
+        self.git.files(target)
+    }
+    fn log(
+        &self,
+        skip: usize,
+        limit: usize,
+    ) -> Result<Vec<tide_vcs_api::Commit>, tide_vcs_api::VcsError> {
+        self.git.log(skip, limit)
+    }
+    fn diff(
+        &self,
+        target: &tide_vcs_api::DiffTarget,
+        path: &str,
+    ) -> Result<String, tide_vcs_api::VcsError> {
+        self.git.diff(target, path)
+    }
+    fn commit_diff(&self, rev: &str) -> Result<String, tide_vcs_api::VcsError> {
+        self.git.commit_diff(rev)
+    }
+    fn authors(
+        &self,
+        skip: usize,
+        limit: usize,
+    ) -> Result<Vec<tide_vcs_api::CommitAuthor>, tide_vcs_api::VcsError> {
+        self.github.authors(skip, limit)
+    }
+    fn avatar(&self, url: &str) -> Result<tide_vcs_api::AvatarImage, tide_vcs_api::VcsError> {
+        self.github.avatar(url)
+    }
 }
 
 /// Worker loop for the commit/diff viewer: answers each
@@ -1373,7 +1419,7 @@ pub fn draw_frame_with_body(
 /// Draws a frame and returns its body and the native images to present.
 pub fn draw_frame_with_graphics<'a>(
     frame: &mut ratatui::Frame,
-    view: &tide_app::AppView<'a>,
+    view: &'a tide_app::AppView<'a>,
     theme: &Theme,
     native_images: bool,
 ) -> (
@@ -1398,8 +1444,11 @@ pub fn draw_frame_with_graphics<'a>(
         !view.overlay.sidebar.is_empty(),
         view.overlay.explicit_sidebar_width,
     );
+    let sidebar_w = body.x.saturating_sub(area.x);
+    let avatars = tide_render_ratatui::sidebar_avatar_images(&view.overlay, area, sidebar_w);
     let graphics = images
         .into_iter()
+        .chain(avatars)
         .map(|image| tide_terminal_crossterm::Graphic {
             x: image.x,
             y: image.y,

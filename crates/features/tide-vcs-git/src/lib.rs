@@ -159,10 +159,9 @@ impl VcsProvider for GitProvider {
         let out = self.git(&[
             "log",
             "-z",
-            "--date=short",
             &max,
             &skip,
-            "--format=%H%x1f%an%x1f%ad%x1f%s%x1f%(trailers:key=Co-Authored-By,valueonly,separator=%x2C )%x1f%D",
+            "--format=%H%x1f%an%x1f%at%x1f%s%x1f%(trailers:key=Co-Authored-By,valueonly,separator=%x2C )%x1f%D",
         ])?;
         if out.code != Some(0) && !out.truncated {
             return Err(VcsError("git log failed".to_owned()));
@@ -295,6 +294,33 @@ impl VcsProvider for GitProvider {
         }
         Ok(text)
     }
+
+    fn commit_diff(&self, rev: &str) -> Result<String, VcsError> {
+        if !is_safe_rev(rev) {
+            return Err(VcsError("invalid revision".to_owned()));
+        }
+        let out = self.git(&[
+            "show",
+            "--pretty=medium",
+            "--stat",
+            "-p",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "-M",
+            "--unified=3",
+            "--end-of-options",
+            rev,
+        ])?;
+        if out.code != Some(0) && !out.truncated {
+            return Err(VcsError("git show failed".to_owned()));
+        }
+        let mut text = out.stdout;
+        if out.truncated {
+            text.push_str("\n… diff truncated (output cap reached)\n");
+        }
+        Ok(text)
+    }
 }
 
 #[cfg(test)]
@@ -366,6 +392,13 @@ mod tests {
             .diff(&DiffTarget::Working, "new.txt")
             .expect("diff");
         assert!(untracked.contains("+n"));
+        let whole = provider.commit_diff(&log[0].hash).expect("commit diff");
+        assert!(
+            whole.contains("second") && whole.contains("+two"),
+            "{whole}"
+        );
+        assert!(whole.contains("a.txt"), "stat lists the file");
+        assert!(provider.commit_diff("--output=x").is_err());
         assert!(provider.diff(&target, "../etc/passwd").is_err());
         assert!(
             provider

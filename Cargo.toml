@@ -33,6 +33,7 @@ members = [
     "crates/features/tide-syntax-syntect",
     "crates/features/tide-vcs-api",
     "crates/features/tide-vcs-git",
+    "crates/features/tide-vcs-github",
     "crates/platform/tide-terminal-api",
     "crates/platform/tide-terminal-crossterm",
     "crates/platform/tide-watch-api",
@@ -118,6 +119,7 @@ tide_syntax_api = { package = "tide-syntax-api", path = "crates/features/tide-sy
 tide_syntax_syntect = { package = "tide-syntax-syntect", path = "crates/features/tide-syntax-syntect" }
 tide_vcs_api = { package = "tide-vcs-api", path = "crates/features/tide-vcs-api" }
 tide_vcs_git = { package = "tide-vcs-git", path = "crates/features/tide-vcs-git" }
+tide_vcs_github = { package = "tide-vcs-github", path = "crates/features/tide-vcs-github" }
 tide_terminal_api = { package = "tide-terminal-api", path = "crates/platform/tide-terminal-api" }
 tide_terminal_crossterm = { package = "tide-terminal-crossterm", path = "crates/platform/tide-terminal-crossterm" }
 tide_watch_api = { package = "tide-watch-api", path = "crates/platform/tide-watch-api" }

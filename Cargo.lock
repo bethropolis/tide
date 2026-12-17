@@ -1975,6 +1975,7 @@ dependencies = [
  "tide-types",
  "tide-vcs-api",
  "tide-vcs-git",
+ "tide-vcs-github",
  "tide-vfs-api",
  "tide-vfs-std",
  "tide-walker-api",
@@ -2262,6 +2263,14 @@ dependencies = [
 name = "tide-vcs-git"
 version = "0.1.0"
 dependencies = [
+ "tide-vcs-api",
+]
+
+[[package]]
+name = "tide-vcs-github"
+version = "0.1.0"
+dependencies = [
+ "tide-image",
  "tide-vcs-api",
 ]
 

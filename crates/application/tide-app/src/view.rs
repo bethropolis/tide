@@ -277,11 +277,12 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         let mut sidebar_selected = sidebar_selected;
         let mut sidebar_header = sidebar_header;
         if !sidebar.is_empty()
-            && let Some((rows, selected, header, scroll)) = self.vcs_sidebar()
+            && let Some((rows, selected, scroll)) = self.vcs_sidebar()
         {
             sidebar = rows;
             sidebar_selected = selected;
-            sidebar_header = header;
+            // The header row is the Changes / History tab bar.
+            sidebar_header = String::new();
             sidebar_scroll = scroll;
         }
         let outline = self.outline.as_ref().map(|state| OutlineData {
@@ -331,10 +332,21 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             empty_state,
             help,
             tabs: self.tab_items(),
-            sidebar_sheet: if sidebar_visible {
-                self.vcs_sheet()
+            divider_hover: self.divider_hover || self.divider_dragging,
+            sidebar_tabs: if sidebar_visible {
+                self.sidebar_tab_cells()
             } else {
-                None
+                Vec::new()
+            },
+            sidebar_strip: if sidebar_visible {
+                self.sidebar_strip_cells()
+            } else {
+                Vec::new()
+            },
+            sidebar_avatars: if sidebar_visible {
+                self.vcs_avatars()
+            } else {
+                Vec::new()
             },
         }
     }
@@ -857,6 +869,11 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             (true, Some(path)) => Arc::from(synthetic_image_source(path)),
             _ => source.clone(),
         };
+        // Diff tabs bypass layout entirely (windowing, offload, hit
+        // testing): a dedicated, sourceless model is built instead.
+        if self.is_diff_tab() {
+            return self.refresh_diff_view(&source);
+        }
         // Keep the freshly parsed document in a local until its block
         // images are resolved, so the shared image resolver can
         // borrow it while mutating its cache.

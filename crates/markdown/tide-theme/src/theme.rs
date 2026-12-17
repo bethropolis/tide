@@ -58,6 +58,18 @@ fn fg(color: Rgb) -> Style {
     Style::fg(color)
 }
 
+/// `color` mixed toward `base` by `percent` (0 = base, 100 = color).
+fn mix(color: Rgb, base: Rgb, percent: u16) -> Rgb {
+    let channel = |c: u8, b: u8| -> u8 {
+        ((u16::from(c) * percent + u16::from(b) * (100 - percent)) / 100) as u8
+    };
+    (
+        channel(color.0, base.0),
+        channel(color.1, base.1),
+        channel(color.2, base.2),
+    )
+}
+
 fn fga(color: Rgb, attributes: Attributes) -> Style {
     Style::fg(color).with_attributes(attributes)
 }
@@ -66,7 +78,7 @@ fn build(name: &str, p: &Palette) -> Theme {
     let bold = Attributes::BOLD;
     let italic = Attributes::ITALIC;
     let dim = Attributes::DIM;
-    let entries: [(&str, Style); 87] = [
+    let entries: [(&str, Style); 97] = [
         (n::TEXT, fg(p.text)),
         // Heading ladder (plan §B): H1 strong violet bold, H2 accent
         // bold, H3 the lighter/desaturated purple tier at regular
@@ -135,6 +147,47 @@ fn build(name: &str, p: &Palette) -> Theme {
             ),
         ),
         (n::SURFACE, fg(p.text).with_background(p.overlay_bg)),
+        // Diff view (Zed-style): washes are the semantic green/red
+        // mixed into the editor base (`status_bg` approximates it);
+        // changed words get a stronger mix, gutters a slightly deeper
+        // one with the hue as the number colour.
+        (
+            n::DIFF_FILE,
+            fga(p.text, bold).with_background(p.overlay_bg),
+        ),
+        (
+            n::DIFF_HUNK,
+            fg(p.secondary).with_background(mix(p.accent, p.status_bg, 10)),
+        ),
+        (n::DIFF_GUTTER, fg(p.secondary)),
+        (
+            n::DIFF_ADDED,
+            fg(p.text).with_background(mix(p.green, p.status_bg, 16)),
+        ),
+        (
+            n::DIFF_REMOVED,
+            fg(p.text).with_background(mix(p.red, p.status_bg, 16)),
+        ),
+        (
+            n::DIFF_ADDED_WORD,
+            fg(p.text).with_background(mix(p.green, p.status_bg, 30)),
+        ),
+        (
+            n::DIFF_REMOVED_WORD,
+            fg(p.text).with_background(mix(p.red, p.status_bg, 30)),
+        ),
+        (
+            n::DIFF_ADDED_GUTTER,
+            fg(p.green).with_background(mix(p.green, p.status_bg, 24)),
+        ),
+        (
+            n::DIFF_REMOVED_GUTTER,
+            fg(p.red).with_background(mix(p.red, p.status_bg, 24)),
+        ),
+        (
+            n::DIFF_EMPTY,
+            fg(p.secondary).with_background(mix(p.muted, p.status_bg, 8)),
+        ),
         (n::SIDEBAR_BG, fg(p.text).with_background(p.sidebar_bg)),
         (n::OVERLAY_BORDER, fg(p.border)),
         (n::KEYWORD, fga(p.purple, bold)),
@@ -597,6 +650,16 @@ mod tests {
             sn::EMPTY_KEY,
             sn::EMPTY_HINT,
             sn::SURFACE,
+            sn::DIFF_FILE,
+            sn::DIFF_HUNK,
+            sn::DIFF_GUTTER,
+            sn::DIFF_ADDED,
+            sn::DIFF_REMOVED,
+            sn::DIFF_ADDED_WORD,
+            sn::DIFF_REMOVED_WORD,
+            sn::DIFF_ADDED_GUTTER,
+            sn::DIFF_REMOVED_GUTTER,
+            sn::DIFF_EMPTY,
             sn::SIDEBAR_BG,
             sn::OVERLAY_BORDER,
             sn::STATUS_FILE,
@@ -612,9 +675,9 @@ mod tests {
         ];
         expected.extend(sn::SYNTAX.iter().copied());
         expected.sort_unstable();
-        assert_eq!(expected.len(), 91);
+        assert_eq!(expected.len(), 101);
         assert_eq!(dark.style_names(), expected);
-        assert_eq!(dark.style_names().len(), 91);
+        assert_eq!(dark.style_names().len(), 101);
         assert!(
             dark.style(sn::LINK)
                 .attributes
@@ -662,7 +725,7 @@ mod tests {
         let theme = Theme::dark().with_style(sn::TEXT, custom);
         assert_eq!(theme.style(sn::TEXT), custom);
         let added = Theme::dark().with_style("brand_new", custom);
-        assert_eq!(added.style_names().len(), 92);
+        assert_eq!(added.style_names().len(), 102);
         assert!(added.style_names().windows(2).all(|w| w[0] < w[1]));
     }
 

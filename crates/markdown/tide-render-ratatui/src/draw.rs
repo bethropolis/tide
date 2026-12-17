@@ -8,8 +8,9 @@ use ratatui::{
     widgets::{Block, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState},
 };
 use tide_render_model::{
-    DecodedPixels, EmptyStateData, ImageSlot, NewFilePromptData, OverlayData, RenderModel,
-    SidebarRow, Span, TabItem, body_rows, body_top, pane_top, sidebar_rows, sidebar_split,
+    AVATAR_COL, AVATAR_COLS, AVATAR_ROWS, DecodedPixels, EmptyStateData, ImageSlot,
+    NewFilePromptData, OverlayData, RenderModel, SidebarCell, SidebarRow, Span, TabItem, body_rows,
+    body_top, pane_top, sidebar_cells, sidebar_inset, sidebar_rows, sidebar_split,
     sidebar_width_sized, status_rows,
 };
 use tide_text::GraphemeIndex;
@@ -79,6 +80,42 @@ pub struct NativeImage<'a> {
     pub pixels: &'a DecodedPixels,
 }
 
+/// Placements of the sidebar avatars that are fully inside the entry
+/// window (`area` is the whole frame). Borrowed from `overlay`.
+#[must_use]
+pub fn sidebar_avatar_images<'a>(
+    overlay: &'a OverlayData,
+    area: Rect,
+    sidebar_w: u16,
+) -> Vec<NativeImage<'a>> {
+    if sidebar_w == 0 || overlay.sidebar_avatars.is_empty() {
+        return Vec::new();
+    }
+    let terminal_rows = usize::from(area.height);
+    let inset = sidebar_inset(usize::from(sidebar_w), terminal_rows) as u16;
+    let content_y = area.y + pane_top(terminal_rows) as u16;
+    let (main_rows, _) = sidebar_split(
+        sidebar_rows(terminal_rows),
+        !overlay.sidebar_strip.is_empty(),
+    );
+    let capacity = main_rows.saturating_sub(1);
+    let len = overlay.sidebar.len();
+    let start = overlay.sidebar_scroll.min(len.saturating_sub(capacity));
+    let end = start.saturating_add(capacity).min(len);
+    overlay
+        .sidebar_avatars
+        .iter()
+        .filter(|avatar| avatar.row >= start && avatar.row + usize::from(AVATAR_ROWS) <= end)
+        .map(|avatar| NativeImage {
+            x: area.x + inset + AVATAR_COL,
+            y: content_y + 1 + (avatar.row - start) as u16,
+            cols: AVATAR_COLS,
+            rows: AVATAR_ROWS,
+            pixels: &avatar.pixels,
+        })
+        .collect()
+}
+
 /// Draws the frame and returns images whose cells were kept clear for a presenter.
 pub fn draw_with_images<'a>(
     frame: &mut Frame,
@@ -144,7 +181,9 @@ pub fn draw_with_images<'a>(
             area,
             body,
             body.bottom() - area.y,
-            overlay.sidebar_focused,
+            // Hovering the grab zone lights the divider like focus does:
+            // a cue that works in terminals without pointer shapes.
+            overlay.sidebar_focused || overlay.divider_hover,
         );
     }
 
@@ -1354,7 +1393,6 @@ enum RowHighlight {
     /// Rows flagged `is_active` (the open file) — shown while the
     /// sidebar is unfocused.
     Active,
-    None,
 }
 
 /// One sidebar row as a line `width` cells wide: left segments (elided
@@ -1385,7 +1423,10 @@ fn sidebar_row_line(
             .sum()
     };
     let mut dropped = 0;
-    while dropped < row.droppable_tail && segments.len() > 1 && width_of(segments) > left_budget {
+    // Rows without right-aligned segments are normally left to the
+    // paragraph's own clipping, but optional tails still yield to width.
+    let drop_budget = if right_w > 0 { left_budget } else { width };
+    while dropped < row.droppable_tail && segments.len() > 1 && width_of(segments) > drop_budget {
         segments = &segments[..segments.len() - 1];
         dropped += 1;
     }
@@ -1451,7 +1492,6 @@ fn sidebar_row_lines(
                     i == sel || (i > sel && rows[sel + 1..=i].iter().all(|r| r.continuation))
                 }
                 RowHighlight::Active => row.is_active,
-                RowHighlight::None => false,
             };
             let wash = if selected {
                 theme.style(style_name::SELECTION_ROW).background
@@ -1465,9 +1505,58 @@ fn sidebar_row_lines(
         .collect()
 }
 
-/// Draws the sidebar: the main list (file tree / changes) with its
-/// header row, and the bottom-anchored sheet (pinned button or open
-/// panel) with its own list and scroll.
+/// One row of equal-width, centred cells (the Source Control tab bar and
+/// the bottom button strip). The active cell is accent-coloured on a
+/// selection wash; the others are dim. Geometry comes from
+/// `sidebar_cells`, which the mouse handler hits against.
+fn cell_row_line(
+    cells: &[SidebarCell],
+    theme: &Theme,
+    sidebar_w: usize,
+    terminal_rows: usize,
+) -> UiLine<'static> {
+    let active_style = to_ratatui(theme.style(style_name::EXPLORER_DIR));
+    let idle_style = to_ratatui(theme.style(style_name::STATUS_POSITION));
+    let wash = theme
+        .style(style_name::SELECTION_ROW)
+        .background
+        .map(|(r, g, b)| Color::Rgb(r, g, b));
+    let mut spans: Vec<UiSpan<'static>> = Vec::new();
+    let mut at = 0_usize;
+    for (cell, (start, width)) in
+        cells
+            .iter()
+            .zip(sidebar_cells(sidebar_w, terminal_rows, cells.len()))
+    {
+        if start > at {
+            spans.push(UiSpan::raw(" ".repeat(start - at)));
+        }
+        let text = truncate_to_width(&cell.text, width);
+        let used = tide_text::display_width(&text);
+        let left = width.saturating_sub(used) / 2;
+        let right = width.saturating_sub(used + left);
+        let mut style = if cell.active {
+            active_style
+        } else {
+            idle_style
+        };
+        if cell.active
+            && let Some(bg) = wash
+        {
+            style = style.bg(bg);
+        }
+        spans.push(UiSpan::styled(
+            format!("{}{text}{}", " ".repeat(left), " ".repeat(right)),
+            style,
+        ));
+        at = start + width;
+    }
+    UiLine::from(spans)
+}
+
+/// Draws the sidebar: the main list (file tree / changes / history)
+/// under its header row (plain text, or a tab bar), with an optional
+/// button strip pinned to the bottom row.
 fn draw_sidebar(
     frame: &mut Frame,
     theme: &Theme,
@@ -1483,13 +1572,12 @@ fn draw_sidebar(
         ..area
     };
     let sidebar_style = to_ratatui(theme.style(style_name::SIDEBAR_BG));
-    let inset = if top > 0 && sidebar_w >= 12 { 2 } else { 0 };
-    let total_rows = sidebar_rows(usize::from(area.height));
-    let content_y = area.y + pane_top(usize::from(area.height)) as u16;
-    let (main_rows, sheet_rows) = sidebar_split(
-        total_rows,
-        overlay.sidebar_sheet.as_ref().map(|sheet| sheet.open),
-    );
+    let terminal_rows = usize::from(area.height);
+    let inset = sidebar_inset(usize::from(sidebar_w), terminal_rows) as u16;
+    debug_assert_eq!(inset > 0, top > 0 && sidebar_w >= 12);
+    let total_rows = sidebar_rows(terminal_rows);
+    let content_y = area.y + pane_top(terminal_rows) as u16;
+    let (main_rows, strip_rows) = sidebar_split(total_rows, !overlay.sidebar_strip.is_empty());
     let content_width = sidebar_w.saturating_sub(1 + 2 * inset);
     let main_content = Rect {
         x: area.x + inset,
@@ -1499,9 +1587,10 @@ fn draw_sidebar(
     };
     frame.render_widget(Block::default().style(sidebar_style), sidebar_area);
     // The first content row is the header row (blank when
-    // `sidebar_header` is empty); entries occupy the remaining rows.
-    // The window is driven solely by the app-owned `sidebar_scroll`
-    // — the renderer does NOT snap to the selection.
+    // `sidebar_header` is empty, a tab bar when `sidebar_tabs` is set);
+    // entries occupy the remaining rows. The window is driven solely by
+    // the app-owned `sidebar_scroll` — the renderer does NOT snap to
+    // the selection.
     let selected = overlay
         .sidebar_selected
         .min(overlay.sidebar.len().saturating_sub(1));
@@ -1509,22 +1598,37 @@ fn draw_sidebar(
     let len = overlay.sidebar.len();
     let start = overlay.sidebar_scroll.min(len.saturating_sub(capacity));
     let end = start.saturating_add(capacity).min(len);
-    let main_focused = overlay.sidebar_focused
-        && !overlay
-            .sidebar_sheet
-            .as_ref()
-            .is_some_and(|sheet| sheet.focused);
-    let highlight = if main_focused {
+    let highlight = if overlay.sidebar_focused {
         RowHighlight::Selected(selected)
-    } else if overlay.sidebar_focused {
-        RowHighlight::None
     } else {
         RowHighlight::Active
     };
-    let mut lines = vec![UiLine::from(UiSpan::styled(
-        overlay.sidebar_header.clone(),
-        to_ratatui(theme.style(style_name::EXPLORER_HEADER)),
-    ))];
+    let header = if overlay.sidebar_tabs.is_empty() {
+        UiLine::from(UiSpan::styled(
+            overlay.sidebar_header.clone(),
+            to_ratatui(theme.style(style_name::EXPLORER_HEADER)),
+        ))
+    } else {
+        // Tab cells are positioned in absolute sidebar columns, so they
+        // are drawn over the full sidebar width, not the inset content.
+        frame.render_widget(
+            Paragraph::new(vec![cell_row_line(
+                &overlay.sidebar_tabs,
+                theme,
+                usize::from(sidebar_w),
+                terminal_rows,
+            )])
+            .style(sidebar_style),
+            Rect {
+                x: area.x,
+                y: content_y,
+                width: sidebar_w.saturating_sub(1),
+                height: 1,
+            },
+        );
+        UiLine::default()
+    };
+    let mut lines = vec![header];
     lines.extend(sidebar_row_lines(
         &overlay.sidebar,
         start,
@@ -1535,65 +1639,43 @@ fn draw_sidebar(
         usize::from(main_content.width),
     ));
     // Sidebar surface fill: empty interior cells get the `sidebar_bg`
-    // fill while spans' own fg/bg win.
-    frame.render_widget(Paragraph::new(lines).style(sidebar_style), main_content);
-
-    let (Some(sheet), true) = (&overlay.sidebar_sheet, sheet_rows > 0) else {
-        return;
-    };
-    let sheet_area = Rect {
-        x: area.x,
-        y: content_y + main_rows as u16,
-        width: sidebar_w.saturating_sub(1),
-        height: sheet_rows as u16,
-    };
-    let surface = to_ratatui(theme.style(style_name::SURFACE));
-    frame.render_widget(Block::default().style(surface), sheet_area);
-    let inner = Rect {
-        x: sheet_area.x + inset,
-        width: sheet_area.width.saturating_sub(2 * inset),
-        ..sheet_area
-    };
-    let inner_w = usize::from(inner.width);
-    let title_wash = (sheet.focused && sheet.rows.is_empty() || sheet.focused && !sheet.open)
-        .then(|| theme.style(style_name::SELECTION_ROW).background)
-        .flatten();
-    let title = SidebarRow {
-        segments: sheet.title.clone(),
-        right: sheet.title_right.clone(),
-        ..SidebarRow::default()
-    };
-    frame.render_widget(
-        Paragraph::new(vec![sidebar_row_line(&title, theme, inner_w, title_wash)]).style(surface),
-        Rect { height: 1, ..inner },
-    );
-    if sheet.open && sheet_rows > 1 {
-        let cap = sheet_rows - 1;
-        let len = sheet.rows.len();
-        let start = sheet.scroll.min(len.saturating_sub(cap));
-        let highlight = if sheet.focused {
-            RowHighlight::Selected(sheet.selected.min(len.saturating_sub(1)))
-        } else {
-            RowHighlight::None
-        };
-        let lines = sidebar_row_lines(
-            &sheet.rows,
-            start,
-            start + cap,
-            theme,
-            highlight,
-            None,
-            inner_w,
-        );
+    // fill while spans' own fg/bg win. With a tab bar, the header row
+    // belongs to it: only the entries below are drawn here.
+    if overlay.sidebar_tabs.is_empty() {
+        frame.render_widget(Paragraph::new(lines).style(sidebar_style), main_content);
+    } else {
+        lines.remove(0);
         frame.render_widget(
-            Paragraph::new(lines).style(surface),
+            Paragraph::new(lines).style(sidebar_style),
             Rect {
-                y: inner.y + 1,
-                height: cap as u16,
-                ..inner
+                y: main_content.y + 1,
+                height: main_content.height.saturating_sub(1),
+                ..main_content
             },
         );
     }
+
+    if strip_rows == 0 {
+        return;
+    }
+    let strip_area = Rect {
+        x: area.x,
+        y: content_y + main_rows as u16,
+        width: sidebar_w.saturating_sub(1),
+        height: 1,
+    };
+    let surface = to_ratatui(theme.style(style_name::SURFACE));
+    frame.render_widget(Block::default().style(surface), strip_area);
+    frame.render_widget(
+        Paragraph::new(vec![cell_row_line(
+            &overlay.sidebar_strip,
+            theme,
+            usize::from(sidebar_w),
+            terminal_rows,
+        )])
+        .style(surface),
+        strip_area,
+    );
 }
 
 #[cfg(test)]
@@ -2309,8 +2391,7 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_sheet_anchors_to_the_bottom_with_right_aligned_counts() {
-        use tide_render_model::SidebarSheet;
+    fn sidebar_tabs_and_strip_draw_centred_cells_and_right_aligned_counts() {
         let seg = |t: &str, s: &str| (t.to_owned(), s.to_owned());
         let model = model_with(vec![Line::with_spans(vec![span("BODY", "text")])], 80);
         let file_row = SidebarRow {
@@ -2319,46 +2400,50 @@ mod tests {
                 seg("  crates/very/long/directory/name", "text"),
             ],
             right: vec![seg("+17", "status_msg_ok"), seg(" -0 ", "status_msg_err")],
+            droppable_tail: 1,
             ..SidebarRow::default()
         };
-        let sheet = SidebarSheet {
-            title: vec![seg("▾ Graph", "explorer_dir")],
-            title_right: vec![seg("3 ", "status_position")],
-            open: true,
-            rows: vec![
-                SidebarRow {
-                    segments: vec![seg(" ●  first commit", "text")],
-                    ..SidebarRow::default()
-                },
-                SidebarRow {
-                    segments: vec![seg("  │  abc1234 · me", "text")],
-                    continuation: true,
-                    ..SidebarRow::default()
-                },
-            ],
-            ..SidebarSheet::default()
+        let cell = |text: &str, active: bool| SidebarCell {
+            text: text.to_owned(),
+            active,
         };
         let overlay = OverlayData {
-            sidebar_header: "Source Control".into(),
             sidebar: vec![file_row],
-            sidebar_sheet: Some(sheet),
+            sidebar_tabs: vec![cell("Changes 1", true), cell("History", false)],
+            sidebar_strip: vec![cell("F", false), cell("G", true), cell("O", false)],
             ..Default::default()
         };
         let theme = Theme::dark();
         let buffer = draw_with(TestBackend::new(80, 30), &model, &theme, &params(&overlay));
-        let (main_rows, sheet_rows) = sidebar_split(sidebar_rows(30), Some(true));
-        let top = 1 + main_rows; // sidebar starts at pane_top = 1
         let w = sidebar_width_sized(80, true, None);
-        let title = row_text(&buffer, top as u16, 80);
-        assert!(title.contains("▾ Graph"), "{title:?}");
-        assert!(row_text(&buffer, top as u16 + 1, 80).contains("first commit"));
-        assert!(row_text(&buffer, top as u16 + 2, 80).contains("abc1234"));
-        // Counts hug the right edge of the sidebar content; the long
-        // directory is elided with an ellipsis, never the counts.
+        // Tabs sit on the header row (sidebar starts at pane_top = 1).
+        let tabs = row_text(&buffer, 1, 80);
+        assert!(
+            tabs.contains("Changes 1") && tabs.contains("History"),
+            "{tabs:?}"
+        );
+        let cells = sidebar_cells(w, 30, 2);
+        let history_at = tabs.find("History").expect("history");
+        assert!(history_at >= cells[1].0, "{history_at} vs {cells:?}");
+        // The strip is the last sidebar row; its active cell is washed.
+        let (main_rows, strip_rows) = sidebar_split(sidebar_rows(30), true);
+        assert_eq!(strip_rows, 1);
+        let strip_y = (1 + main_rows) as u16;
+        let strip = row_text(&buffer, strip_y, 80);
+        let strip_cells = sidebar_cells(w, 30, 3);
+        for (glyph, (start, width)) in ["F", "G", "O"].iter().zip(&strip_cells) {
+            let col = strip.find(glyph).expect("glyph");
+            assert!(col >= *start && col < start + width, "{glyph} at {col}");
+        }
+        let g_col = strip.find('G').expect("G") as u16;
+        assert_ne!(
+            buffer[(g_col, strip_y)].bg,
+            buffer[(strip_cells[0].0 as u16, strip_y)].bg
+        );
+        // Counts hug the right edge; the directory is dropped first.
         let file_line: String = row_text(&buffer, 2, 80).chars().take(w).collect();
+        assert!(file_line.contains("app.rs"), "{file_line:?}");
         assert!(file_line.contains("+17 -0"), "{file_line:?}");
-        assert!(file_line.contains('…'), "{file_line:?}");
-        assert!(sheet_rows >= 4);
     }
 
     #[test]
@@ -4106,5 +4191,38 @@ mod tests {
                 destination: "https://12.test".to_owned(),
             }]
         );
+    }
+
+    #[test]
+    fn sidebar_avatars_sit_in_the_gutter_of_fully_visible_entries() {
+        use std::sync::Arc;
+        use tide_render_model::SidebarAvatar;
+        let pixels = Arc::new(DecodedPixels {
+            width: 1,
+            height: 1,
+            rgba: vec![255, 0, 0, 255],
+        });
+        let overlay = OverlayData {
+            sidebar: (0..40)
+                .map(|n| SidebarRow::plain(format!("r{n}")))
+                .collect(),
+            sidebar_avatars: [0, 3, 6, 38]
+                .into_iter()
+                .map(|row| SidebarAvatar {
+                    row,
+                    pixels: pixels.clone(),
+                })
+                .collect(),
+            sidebar_scroll: 3,
+            ..OverlayData::default()
+        };
+        let area = Rect::new(0, 0, 100, 30);
+        let images = sidebar_avatar_images(&overlay, area, 30);
+        // Row 0 is scrolled off; 3 and 6 are in the window; 38 is below it.
+        assert_eq!(images.len(), 2, "{}", images.len());
+        assert_eq!((images[0].cols, images[0].rows), (AVATAR_COLS, AVATAR_ROWS));
+        assert_eq!(images[1].y, images[0].y + 3);
+        assert!(images[0].x >= AVATAR_COL);
+        assert!(sidebar_avatar_images(&overlay, area, 0).is_empty());
     }
 }

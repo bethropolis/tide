@@ -19,9 +19,11 @@ pub use model::{
     DecodedPixels, GraphemeSources, GraphemeSourcesIter, ImageSlot, Line, RenderModel, Rgb, Span,
 };
 pub use overlay::{
-    EmptyStateData, EmptyStateVariant, FindBarData, HelpData, NewFilePromptData, OutlineData,
-    OutlineItem, OverlayData, PaletteBox, PaletteData, SIDEBAR_MIN_WIDTH, SidebarRow, SidebarSheet,
-    help_box, palette_box, sidebar_split, sidebar_width, sidebar_width_sized, visible_window,
+    AVATAR_COL, AVATAR_COLS, AVATAR_ROWS, EmptyStateData, EmptyStateVariant, FindBarData, HelpData,
+    NewFilePromptData, OutlineData, OutlineItem, OverlayData, PaletteBox, PaletteData,
+    SIDEBAR_MIN_WIDTH, SidebarAvatar, SidebarCell, SidebarRow, help_box, palette_box,
+    sidebar_cell_at, sidebar_cells, sidebar_inset, sidebar_split, sidebar_width,
+    sidebar_width_sized, visible_window,
 };
 
 pub use tabs::{TabHit, TabItem, TabSlot, tab_hit, tab_layout};

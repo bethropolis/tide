@@ -33,6 +33,7 @@
 
 mod app;
 mod badges;
+mod diffview;
 mod edit;
 mod explorer;
 mod find;

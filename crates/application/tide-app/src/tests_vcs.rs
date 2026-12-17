@@ -1,7 +1,9 @@
-//! Commit/diff viewer tests: nothing is requested at launch, `Ctrl+G`
-//! queues exactly one log request, replies drive the sidebar views,
-//! opening a file opens a read-only unbound diff tab, stale replies are
-//! ignored and failures set a status instead of erroring.
+//! Source Control tests: nothing is requested at launch, `Ctrl+G` queues
+//! only the working status (the log waits for the History tab), replies
+//! drive the Changes / History lists, the bottom strip's buttons mirror
+//! their shortcuts, opening a file or a commit opens a read-only unbound
+//! diff tab, stale replies are ignored and failures set a status
+//! instead of erroring.
 
 use std::path::PathBuf;
 
@@ -64,7 +66,7 @@ fn commit(n: u8, subject: &str, agent: bool) -> Commit {
         short: hash.chars().take(7).collect(),
         hash,
         author: "A".into(),
-        date: "2026-12-17".into(),
+        timestamp: crate::vcs::unix_now_for_tests() - 2 * 3600,
         subject: subject.into(),
         refs: if n == 1 {
             vec!["main".into()]
@@ -105,14 +107,23 @@ fn file(path: &str, added: usize, removed: usize) -> ChangedFile {
     }
 }
 
-/// `Ctrl+G` on a fresh app: returns the (working status, log) requests.
-fn open_source_control(app: &mut TestApp) -> (VcsRequest, VcsRequest) {
+/// `Ctrl+G` on a fresh app: the Changes tab queues only the working
+/// status (the log waits for the History tab).
+fn open_source_control(app: &mut TestApp) -> VcsRequest {
     app.handle_event(ctrl_key('g')).expect("ctrl+g");
     let mut requests = app.drain_vcs_requests();
-    assert_eq!(requests.len(), 2, "first open: working status + log");
-    let log = requests.remove(1);
+    assert_eq!(requests.len(), 1, "first open: working status only");
     let work = requests.remove(0);
     assert_eq!(work.query, VcsQuery::Files(DiffTarget::Working));
+    work
+}
+
+/// `Tab` to the History tab: queues the first log page.
+fn open_history(app: &mut TestApp) -> VcsRequest {
+    app.handle_event(key(KC::Tab)).expect("tab");
+    let mut requests = app.drain_vcs_requests();
+    assert_eq!(requests.len(), 1, "history queues exactly the log");
+    let log = requests.remove(0);
     assert_eq!(
         log.query,
         VcsQuery::Log {
@@ -120,7 +131,24 @@ fn open_source_control(app: &mut TestApp) -> (VcsRequest, VcsRequest) {
             limit: 100
         }
     );
-    (work, log)
+    log
+}
+
+/// Terminal cell `(column, row)` at the centre of strip button `index`.
+fn strip_cell(app: &TestApp, index: usize) -> (u16, u16) {
+    let count = app.view().overlay.sidebar_strip.len();
+    let (start, width) = tide_render_model::sidebar_cells(app.sidebar_width(), 30, count)[index];
+    let row = 1 + app.sidebar_split_now().0; // + pane_top
+    (
+        u16::try_from(start + width / 2).unwrap(),
+        u16::try_from(row).unwrap(),
+    )
+}
+
+/// Terminal cell at the centre of tab `index` (header row).
+fn tab_cell(app: &TestApp, index: usize) -> (u16, u16) {
+    let (start, width) = tide_render_model::sidebar_cells(app.sidebar_width(), 30, 2)[index];
+    (u16::try_from(start + width / 2).unwrap(), 1)
 }
 
 #[test]
@@ -135,56 +163,48 @@ fn launch_and_ordinary_use_queue_no_vcs_requests() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-fn sheet_rows(app: &TestApp) -> Vec<String> {
-    app.view()
-        .overlay
-        .sidebar_sheet
-        .expect("sheet")
-        .rows
-        .iter()
-        .map(full)
-        .collect()
-}
-
 #[test]
-fn pinned_bar_opens_source_control_and_graph_sheet_grows_upward() {
+fn strip_buttons_switch_views_and_tabs_load_lazily() {
     let (mut app, dir) = app();
-    // File tree view: the pinned bottom bar is the Source Control button.
-    let bar = app.view().overlay.sidebar_sheet.expect("pinned bar");
-    assert!(!bar.open);
-    assert_eq!(bar.title[1].0, "Source Control");
-    assert!(
-        app.drain_vcs_requests().is_empty(),
-        "bar alone queues nothing"
+    // File tree view: a strip of five buttons, files active, no tab bar.
+    let overlay = app.view().overlay;
+    assert_eq!(overlay.sidebar_strip.len(), 5);
+    assert!(overlay.sidebar_strip[0].active && !overlay.sidebar_strip[1].active);
+    assert!(overlay.sidebar_tabs.is_empty());
+    assert!(app.drain_vcs_requests().is_empty(), "strip alone is free");
+    // The git button opens Source Control on Changes: one request.
+    let (col, row) = strip_cell(&app, 1);
+    app.handle_event(mouse_down(col, row)).expect("git button");
+    let overlay = app.view().overlay;
+    assert!(overlay.sidebar_strip[1].active && !overlay.sidebar_strip[0].active);
+    assert_eq!(
+        overlay
+            .sidebar_tabs
+            .iter()
+            .map(|c| (c.text.as_str(), c.active))
+            .collect::<Vec<_>>(),
+        vec![("Changes", true), ("History", false)]
     );
-    // Clicking the bar (last sidebar row) opens Source Control.
-    let (main_rows, _) = app.sidebar_split_now();
-    let click_row = u16::try_from(main_rows).unwrap() + 1; // + pane_top
-    app.handle_event(mouse_down(2, click_row))
-        .expect("click bar");
-    assert_eq!(app.view().overlay.sidebar_header, "Source Control");
     let requests = app.drain_vcs_requests();
-    assert_eq!(requests.len(), 2);
-    let work = requests
-        .iter()
-        .find(|r| matches!(r.query, VcsQuery::Files(_)))
-        .unwrap()
-        .clone();
-    let log = requests
-        .iter()
-        .find(|r| matches!(r.query, VcsQuery::Log { .. }))
-        .unwrap()
-        .clone();
-    // Closed Graph bar is pinned below the Changes list.
-    let sheet = app.view().overlay.sidebar_sheet.expect("graph bar");
-    assert!(!sheet.open);
-    assert_eq!(sheet.title[1].0, "Graph");
-    let main_closed = app.sidebar_split_now().0;
+    assert_eq!(requests.len(), 1, "Changes tab alone queues no log");
+    assert_eq!(requests[0].query, VcsQuery::Files(DiffTarget::Working));
     respond(
         &mut app,
-        &work,
+        &requests[0],
         VcsReply::Files(DiffTarget::Working, vec![file("src/a.rs", 2, 1)]),
     );
+    assert_eq!(app.view().overlay.sidebar_tabs[0].text, "Changes 1");
+    let lines = rows(&app);
+    assert!(lines[0].starts_with("  Tracked|"), "{lines:?}");
+    assert!(
+        lines[1].contains("a.rs") && lines[1].ends_with("|+2 −1 "),
+        "{lines:?}"
+    );
+    // Clicking the History tab loads the log once.
+    let (col, row) = tab_cell(&app, 1);
+    app.handle_event(mouse_down(col, row)).expect("history tab");
+    let log = app.drain_vcs_requests().remove(0);
+    assert!(matches!(log.query, VcsQuery::Log { skip: 0, .. }));
     respond(
         &mut app,
         &log,
@@ -193,40 +213,36 @@ fn pinned_bar_opens_source_control_and_graph_sheet_grows_upward() {
             commits: vec![commit(1, "human", false), commit(2, "agent", true)],
         },
     );
-    assert!(rows(&app)[0].starts_with("  Changes|"), "{:?}", rows(&app));
-    assert!(rows(&app)[1].contains("a.rs"), "{:?}", rows(&app));
-    // `g` opens the sheet upward: the main list shrinks, the sheet gets rows.
-    app.handle_event(key(KC::Char('g'))).expect("g");
-    let (main_open, sheet_open_rows) = app.sidebar_split_now();
-    assert!(main_open < main_closed && sheet_open_rows > 1);
-    let sheet = app.view().overlay.sidebar_sheet.expect("sheet");
-    assert!(sheet.open && sheet.focused);
-    let lines = sheet_rows(&app);
+    let lines = rows(&app);
     assert!(
-        lines[0].contains("human") && lines[0].contains("main"),
-        "{lines:?}"
+        lines[0].contains("human") && !lines[0].contains("main"),
+        "subject only, no branch labels: {lines:?}"
     );
     assert!(
-        lines[1].contains("0000001") && lines[1].contains("2026-12-17"),
-        "{lines:?}"
+        lines[1].contains("A • 2 hours ago • 0000001"),
+        "subject over author • time • hash: {lines:?}"
     );
     assert!(
-        lines[2].contains("agent") && lines[2].contains('✦'),
+        lines[2].trim().is_empty(),
+        "blank spacer row between commits: {lines:?}"
+    );
+    assert!(
+        lines[3].contains("agent") && lines[3].contains('✦'),
         "{lines:?}"
     );
-    // The two lists scroll independently: Down in the sheet moves the
-    // graph selection (a commit = 2 lines), not the Changes list.
-    app.handle_event(key(KC::Down)).expect("down in graph");
-    assert_eq!(app.view().overlay.sidebar_sheet.unwrap().selected, 2);
-    assert_eq!(app.view().overlay.sidebar_selected, 0);
-    // Tab hands focus to the Changes list; Down moves there instead.
-    app.handle_event(key(KC::Tab)).expect("tab");
-    app.handle_event(key(KC::Down)).expect("down in changes");
-    assert_eq!(app.view().overlay.sidebar_selected, 1);
-    assert_eq!(app.view().overlay.sidebar_sheet.unwrap().selected, 2);
-    // Ctrl+G returns to the file tree and closes the sheet.
-    app.handle_event(ctrl_key('g')).expect("back");
-    assert!(!app.view().overlay.sidebar_sheet.expect("bar").open);
+    // Back and forth: the log is not requested again, the status is.
+    let (col, row) = tab_cell(&app, 0);
+    app.handle_event(mouse_down(col, row)).expect("changes tab");
+    let (col, row) = tab_cell(&app, 1);
+    app.handle_event(mouse_down(col, row)).expect("history tab");
+    let again = app.drain_vcs_requests();
+    assert_eq!(again.len(), 1, "{again:?}");
+    assert_eq!(again[0].query, VcsQuery::Files(DiffTarget::Working));
+    // The files button returns to the tree.
+    let (col, row) = strip_cell(&app, 0);
+    app.handle_event(mouse_down(col, row))
+        .expect("files button");
+    assert!(app.view().overlay.sidebar_tabs.is_empty());
     assert_eq!(
         app.view().overlay.sidebar_header,
         dir.file_name().unwrap().to_string_lossy()
@@ -235,14 +251,132 @@ fn pinned_bar_opens_source_control_and_graph_sheet_grows_upward() {
 }
 
 #[test]
-fn commits_expand_inline_and_files_open_readonly_diff_tabs() {
+fn strip_find_and_help_buttons_open_their_overlays() {
     let (mut app, dir) = app();
-    let (work, log) = open_source_control(&mut app);
+    let (col, row) = strip_cell(&app, 3);
+    app.handle_event(mouse_down(col, row)).expect("find button");
+    assert!(
+        app.view().overlay.palette.is_some(),
+        "find files opens the palette"
+    );
+    app.handle_event(key(KC::Esc)).expect("esc");
+    let (col, row) = strip_cell(&app, 4);
+    app.handle_event(mouse_down(col, row)).expect("help button");
+    assert!(app.view().overlay.help.is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tabs_keep_independent_selection_and_tab_key_switches() {
+    let (mut app, dir) = app();
+    let work = open_source_control(&mut app);
     respond(
         &mut app,
         &work,
-        VcsReply::Files(DiffTarget::Working, vec![]),
+        VcsReply::Files(
+            DiffTarget::Working,
+            vec![file("a.rs", 1, 0), file("b.rs", 1, 0)],
+        ),
     );
+    let log = open_history(&mut app);
+    respond(
+        &mut app,
+        &log,
+        VcsReply::Log {
+            skip: 0,
+            commits: vec![commit(1, "one", false), commit(2, "two", false)],
+        },
+    );
+    // Down in History moves by one commit (three display lines).
+    app.handle_event(key(KC::Down)).expect("down");
+    assert_eq!(app.view().overlay.sidebar_selected, 3);
+    // Back on Changes the selection is its own (reset on show).
+    app.handle_event(key(KC::Tab)).expect("tab");
+    assert!(app.view().overlay.sidebar_tabs[0].active);
+    assert_eq!(app.view().overlay.sidebar_selected, 0);
+    app.handle_event(key(KC::Down)).expect("down");
+    app.handle_event(key(KC::Tab)).expect("tab");
+    assert_eq!(
+        app.view().overlay.sidebar_selected,
+        3,
+        "history kept its place"
+    );
+    // Ctrl+G leaves Source Control and reopens on the same tab.
+    app.handle_event(ctrl_key('g')).expect("back");
+    assert!(app.view().overlay.sidebar_tabs.is_empty());
+    app.handle_event(ctrl_key('g')).expect("reopen");
+    assert!(app.view().overlay.sidebar_tabs[1].active);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn files_and_commits_open_readonly_diff_tabs() {
+    let (mut app, dir) = app();
+    let work = open_source_control(&mut app);
+    respond(
+        &mut app,
+        &work,
+        VcsReply::Files(DiffTarget::Working, vec![file("src/a.rs", 2, 1)]),
+    );
+    // Enter on the file (row 0 is the group label).
+    app.handle_event(key(KC::Down)).expect("down to file");
+    app.handle_event(key(KC::Enter)).expect("open diff");
+    let diff_req = app.drain_vcs_requests().remove(0);
+    assert_eq!(
+        diff_req.query,
+        VcsQuery::Diff(DiffTarget::Working, "src/a.rs".into())
+    );
+    let tabs_before = app.tab_count();
+    respond(
+        &mut app,
+        &diff_req,
+        VcsReply::Diff {
+            target: DiffTarget::Working,
+            path: "src/a.rs".into(),
+            text: "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,2 +1,2 @@\n keep\n-old\n+new\n".into(),
+        },
+    );
+    // The live document was the blank landing buffer, so the diff
+    // replaces it instead of stacking a second tab.
+    assert_eq!(app.tab_count(), tabs_before);
+    assert!(app.buffer_text().contains("+new"));
+    // It is drawn by the diff view: a file header bar plus washed rows.
+    let view = app.view();
+    let rows: Vec<String> = view
+        .model
+        .lines
+        .iter()
+        .map(|l| l.spans.iter().map(|s| s.text.as_str()).collect())
+        .collect();
+    assert!(rows[0].contains("a.rs"), "{rows:?}");
+    assert!(
+        view.model
+            .lines
+            .iter()
+            .any(|l| l.spans.iter().any(|s| s.style == "diff_added")),
+        "added rows carry the diff_added wash"
+    );
+    assert!(app.path().is_none(), "diff tab is unbound");
+    assert_eq!(app.focus(), PaneFocus::Document);
+    assert!(
+        app.view()
+            .overlay
+            .tabs
+            .last()
+            .unwrap()
+            .label
+            .starts_with("working")
+    );
+    // Read-only: typing changes nothing.
+    app.handle_event(key(KC::Char('i'))).ok();
+    app.handle_event(key(KC::Char('z'))).ok();
+    assert!(!app.is_modified());
+    assert!(!app.buffer_text().starts_with('z'));
+    // Editing a diff tab offers "New file"; dismiss that prompt.
+    app.handle_event(key(KC::Esc)).expect("close prompt");
+    // A commit opens as one whole-commit diff ("View Commit Diff").
+    app.focus_explorer();
+    let log = open_history(&mut app);
     let c = commit(7, "feat: x", false);
     respond(
         &mut app,
@@ -252,59 +386,45 @@ fn commits_expand_inline_and_files_open_readonly_diff_tabs() {
             commits: vec![c.clone()],
         },
     );
-    assert_eq!(rows(&app)[1], "    Working tree clean");
-    app.handle_event(key(KC::Char('g'))).expect("open graph");
-    app.handle_event(key(KC::Enter)).expect("expand commit");
-    let files_req = app.drain_vcs_requests().remove(0);
-    assert_eq!(
-        files_req.query,
-        VcsQuery::Files(DiffTarget::Commit(c.hash.clone()))
-    );
-    assert!(sheet_rows(&app).last().unwrap().contains("Loading"));
-    respond(
-        &mut app,
-        &files_req,
-        VcsReply::Files(
-            DiffTarget::Commit(c.hash.clone()),
-            vec![file("src/a.rs", 2, 1)],
-        ),
-    );
-    let last = sheet_rows(&app).last().unwrap().clone();
-    assert!(
-        last.contains("a.rs") && last.contains("src") && last.contains("+2"),
-        "{last}"
-    );
-    app.handle_event(key(KC::Down)).expect("down to file");
-    app.handle_event(key(KC::Enter)).expect("open diff");
-    let diff_req = app.drain_vcs_requests().remove(0);
-    assert_eq!(
-        diff_req.query,
-        VcsQuery::Diff(DiffTarget::Commit(c.hash.clone()), "src/a.rs".into())
-    );
+    app.handle_event(key(KC::Enter)).expect("open commit");
+    let req = app.drain_vcs_requests().remove(0);
+    assert_eq!(req.query, VcsQuery::CommitDiff(c.hash.clone()));
     let tabs_before = app.tab_count();
     respond(
         &mut app,
-        &diff_req,
-        VcsReply::Diff {
-            target: DiffTarget::Commit(c.hash.clone()),
-            path: "src/a.rs".into(),
-            text: "diff --git a/src/a.rs b/src/a.rs\n+new\n-old\n".into(),
+        &req,
+        VcsReply::CommitDiff {
+            hash: c.hash.clone(),
+            text: "commit abc\n\n a.rs | 3 ++-\n".into(),
         },
     );
-    // The live document was the blank landing buffer, so the diff
-    // replaces it instead of stacking a second tab.
-    assert_eq!(app.tab_count(), tabs_before);
-    assert!(app.buffer_text().contains("+new"));
-    assert!(app.path().is_none(), "diff tab is unbound");
-    assert_eq!(app.focus(), PaneFocus::Document);
-    let view = app.view();
-    let label = &view.overlay.tabs.last().expect("tab").label;
-    assert!(label.starts_with("0000007"), "label {label}");
-    app.handle_event(key(KC::Char('i'))).ok();
-    app.handle_event(key(KC::Char('z'))).ok();
-    assert!(!app.is_modified());
-    assert!(!app.buffer_text().starts_with('z'));
+    assert_eq!(
+        app.tab_count(),
+        tabs_before + 1,
+        "own tab beside the file diff"
+    );
+    assert!(app.buffer_text().contains("a.rs | 3"));
+    let label = app.view().overlay.tabs.last().unwrap().label.clone();
+    assert!(label.starts_with("0000007 feat"), "label {label}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn relative_times_read_like_zed() {
+    use crate::vcs::relative_time;
+    let now = 1_000_000_000;
+    let ago = |secs: i64| relative_time(now - secs, now);
+    assert_eq!(ago(5), "just now");
+    assert_eq!(ago(61), "1 min ago");
+    assert_eq!(ago(3 * 60), "3 min ago");
+    assert_eq!(ago(3600), "1 hour ago");
+    assert_eq!(ago(2 * 3600 + 5), "2 hours ago");
+    assert_eq!(ago(30 * 3600), "Yesterday");
+    assert_eq!(ago(3 * 86_400), "3 days ago");
+    assert_eq!(ago(15 * 86_400), "2 weeks ago");
+    assert_eq!(ago(90 * 86_400), "3 months ago");
+    assert_eq!(ago(800 * 86_400), "2 years ago");
+    assert_eq!(relative_time(now + 500, now), "just now", "clock skew");
 }
 
 #[test]
@@ -374,31 +494,6 @@ fn divider_drag_also_follows_plain_motion_events() {
 }
 
 #[test]
-fn graph_node_and_rail_share_a_column() {
-    let (mut app, dir) = app();
-    let (_, log) = open_source_control(&mut app);
-    respond(
-        &mut app,
-        &log,
-        VcsReply::Log {
-            skip: 0,
-            commits: vec![commit(1, "a", false), commit(2, "b", false)],
-        },
-    );
-    app.handle_event(key(KC::Char('g'))).expect("open graph");
-    let sheet = app.view().overlay.sidebar_sheet.expect("sheet");
-    let col = |row: &tide_render_model::SidebarRow, glyph: char| {
-        let text = row.text();
-        text.chars().take_while(|c| *c != glyph).count()
-    };
-    assert_eq!(col(&sheet.rows[0], '◉'), col(&sheet.rows[1], '│'));
-    // The last commit ends the rail (nothing below it).
-    assert_eq!(col(&sheet.rows[2], '●'), 2);
-    assert!(!sheet.rows[3].text().contains('│'));
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn sidebar_stays_resizable_in_source_control_view() {
     let (mut app, dir) = app();
     open_source_control(&mut app);
@@ -424,7 +519,8 @@ fn sidebar_stays_resizable_in_source_control_view() {
 #[test]
 fn stale_and_failed_replies_are_ignored_or_reported() {
     let (mut app, dir) = app();
-    let (work, log) = open_source_control(&mut app);
+    let work = open_source_control(&mut app);
+    let log = open_history(&mut app);
     assert!(!app.apply_vcs_response(VcsResponse {
         id: log.id + 99,
         reply: Ok(VcsReply::Log {
@@ -444,5 +540,339 @@ fn stale_and_failed_replies_are_ignored_or_reported() {
     }));
     assert!(!rows(&app).iter().any(|r| r.contains("Loading")));
     let _ = work;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pointer_turns_into_resize_arrows_over_the_divider_only() {
+    use tide_terminal_api::PointerShape;
+    let (mut app, dir) = app();
+    let divider = u16::try_from(app.sidebar_width()).unwrap() - 1;
+    let motion = |column: u16, row: u16| {
+        TerminalEvent::Mouse(tide_terminal_api::MouseEvent {
+            kind: tide_terminal_api::MouseEventKind::Move,
+            column,
+            row,
+            modifiers: Modifiers::from_bits(0),
+        })
+    };
+    assert_eq!(app.pointer_shape(), PointerShape::Default);
+    app.handle_event(motion(divider, 5)).expect("hover divider");
+    assert_eq!(app.pointer_shape(), PointerShape::ResizeHorizontal);
+    assert!(
+        app.view().overlay.divider_hover,
+        "divider lights up on hover"
+    );
+    app.handle_event(motion(divider - 2, 5))
+        .expect("hover grab zone");
+    assert_eq!(app.pointer_shape(), PointerShape::ResizeHorizontal);
+    app.handle_event(motion(4, 5)).expect("hover list");
+    assert_eq!(app.pointer_shape(), PointerShape::Default);
+    app.handle_event(motion(divider + 8, 5))
+        .expect("hover document");
+    assert_eq!(app.pointer_shape(), PointerShape::Default);
+    // Stays a resize pointer for the whole drag, even past the zone.
+    app.handle_event(mouse_down(divider, 5)).expect("press");
+    app.handle_event(motion(divider + 12, 5))
+        .expect("drag as motion");
+    assert_eq!(app.pointer_shape(), PointerShape::ResizeHorizontal);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn diff_tabs_scroll_with_keys_and_jump_between_files() {
+    let (mut app, dir) = app();
+    let mut text = String::new();
+    for file in ["one", "two"] {
+        text.push_str(&format!(
+            "diff --git a/{file}.txt b/{file}.txt\n--- a/{file}.txt\n+++ b/{file}.txt\n@@ -1,60 +1,60 @@\n"
+        ));
+        for n in 0..60 {
+            text.push_str(&format!(" line {n}\n"));
+        }
+    }
+    app.open_diff_tab("two files".into(), &text).expect("open");
+    assert_eq!(app.view().scroll_line, 0);
+    app.handle_event(key(KC::Down)).expect("down");
+    assert_eq!(
+        app.view().scroll_line,
+        1,
+        "arrows scroll, not move a cursor"
+    );
+    app.handle_event(key(KC::Char(']'))).expect("next file");
+    let second = app
+        .view()
+        .model
+        .lines
+        .iter()
+        .position(|l| l.spans.iter().any(|s| s.text.contains("two.txt")))
+        .expect("second header");
+    assert_eq!(app.view().scroll_line, second);
+    app.handle_event(key(KC::Char('['))).expect("previous file");
+    assert_eq!(app.view().scroll_line, 0);
+    app.handle_event(key(KC::End)).expect("end");
+    assert!(app.view().scroll_line > 60);
+    app.handle_event(key(KC::Home)).expect("home");
+    assert_eq!(app.view().scroll_line, 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn graphics_app() -> (TestApp, PathBuf) {
+    let (app, dir) = app();
+    let loader: crate::types::ImageLoader = std::sync::Arc::new(|_, _, _| Err("none".to_owned()));
+    let resolver = crate::images::ImageResolver::new(loader).with_native_graphics(true);
+    (app.with_image_resolver(std::sync::Arc::new(resolver)), dir)
+}
+
+#[test]
+fn avatars_are_requested_only_with_graphics_and_failures_stay_silent() {
+    // Without native graphics the log reply queues nothing further.
+    let (mut plain, dir_a) = app();
+    open_source_control(&mut plain);
+    let log = open_history(&mut plain);
+    respond(
+        &mut plain,
+        &log,
+        VcsReply::Log {
+            skip: 0,
+            commits: vec![commit(1, "one", false)],
+        },
+    );
+    assert!(plain.drain_vcs_requests().is_empty());
+    assert!(plain.view().overlay.sidebar_avatars.is_empty());
+    let _ = std::fs::remove_dir_all(&dir_a);
+
+    // With graphics: authors → one avatar request per unique URL.
+    let (mut app, dir) = graphics_app();
+    open_source_control(&mut app);
+    let log = open_history(&mut app);
+    let one = commit(1, "one", false);
+    let two = commit(2, "two", false);
+    respond(
+        &mut app,
+        &log,
+        VcsReply::Log {
+            skip: 0,
+            commits: vec![one.clone(), two.clone()],
+        },
+    );
+    let mut requests = app.drain_vcs_requests();
+    assert_eq!(requests.len(), 1);
+    let authors = requests.remove(0);
+    assert_eq!(
+        authors.query,
+        VcsQuery::Authors {
+            skip: 0,
+            limit: 100
+        }
+    );
+    // Before any avatar arrives the initials hold the gutter.
+    assert!(rows(&app)[0].contains('A'), "{:?}", rows(&app));
+    let url = "https://avatars.githubusercontent.com/u/1?v=4".to_owned();
+    let author = |c: &Commit| tide_vcs_api::CommitAuthor {
+        sha: c.hash.clone(),
+        login: "a".into(),
+        avatar_url: url.clone(),
+    };
+    respond(
+        &mut app,
+        &authors,
+        VcsReply::Authors {
+            skip: 0,
+            authors: vec![author(&one), author(&two)],
+        },
+    );
+    let mut requests = app.drain_vcs_requests();
+    assert_eq!(requests.len(), 1, "shared URL is fetched once");
+    let avatar = requests.remove(0);
+    assert_eq!(avatar.query, VcsQuery::Avatar(url.clone()));
+    assert!(app.view().overlay.sidebar_avatars.is_empty());
+
+    // A failed fetch is silent: no status, no change.
+    let before = app.view().status.to_owned();
+    assert!(!app.apply_vcs_response(VcsResponse {
+        id: avatar.id,
+        reply: Err("curl not found".into()),
+    }));
+    assert_eq!(app.view().status, before);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn arrived_avatars_become_sidebar_placements() {
+    let (mut app, dir) = graphics_app();
+    open_source_control(&mut app);
+    let log = open_history(&mut app);
+    let one = commit(1, "one", false);
+    let two = commit(2, "two", false);
+    respond(
+        &mut app,
+        &log,
+        VcsReply::Log {
+            skip: 0,
+            commits: vec![one.clone(), two.clone()],
+        },
+    );
+    let authors = app.drain_vcs_requests().remove(0);
+    let url = "https://avatars.githubusercontent.com/u/1?v=4".to_owned();
+    let entries = [&one, &two]
+        .iter()
+        .map(|c| tide_vcs_api::CommitAuthor {
+            sha: c.hash.clone(),
+            login: "a".into(),
+            avatar_url: url.clone(),
+        })
+        .collect();
+    respond(
+        &mut app,
+        &authors,
+        VcsReply::Authors {
+            skip: 0,
+            authors: entries,
+        },
+    );
+    let avatar = app.drain_vcs_requests().remove(0);
+    respond(
+        &mut app,
+        &avatar,
+        VcsReply::Avatar {
+            url,
+            image: tide_vcs_api::AvatarImage {
+                width: 1,
+                height: 1,
+                rgba: vec![255, 0, 0, 255],
+            },
+        },
+    );
+    let view = app.view();
+    let placed: Vec<usize> = view.overlay.sidebar_avatars.iter().map(|a| a.row).collect();
+    assert_eq!(placed, vec![0, 3], "entries are 3 display lines apart");
+    // The gutter is blank where an avatar will be drawn.
+    assert!(
+        rows(&app)[0].trim_start().starts_with("one"),
+        "{:?}",
+        rows(&app)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ctrl_q_quits_like_ctrl_c() {
+    let (mut app, dir) = app();
+    let action = app.handle_event(ctrl_key('q')).expect("ctrl+q");
+    assert!(matches!(action, crate::Action::Quit));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn strip_buttons_work_under_an_open_search() {
+    let (mut app, dir) = app();
+    // Find button (index 3 with the file tree showing) opens the palette.
+    let find = (0..app.view().overlay.sidebar_strip.len())
+        .find(|i| {
+            app.view().overlay.sidebar_strip[*i].text.contains('/')
+                || app.view().overlay.sidebar_strip[*i]
+                    .text
+                    .contains('\u{f002}')
+        })
+        .expect("find button");
+    let (c, r) = strip_cell(&app, find);
+    app.handle_event(mouse_down(c, r)).expect("click find");
+    assert!(app.palette.is_some());
+    let help = app.view().overlay.sidebar_strip.len() - 1;
+    let (c, r) = strip_cell(&app, help);
+    app.handle_event(mouse_down(c, r)).expect("click help");
+    assert!(app.palette.is_none(), "search closed");
+    assert!(app.help.is_some(), "help opened");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn prefetch_loads_avatars_before_history_opens_and_load_more_reuses_them() {
+    let (mut app, dir) = graphics_app();
+    app.prefetch_avatars();
+    app.prefetch_avatars();
+    let mut requests = app.drain_vcs_requests();
+    assert_eq!(requests.len(), 1, "one author lookup, not two");
+    let authors = requests.remove(0);
+    assert!(matches!(authors.query, VcsQuery::Authors { skip: 0, .. }));
+    let one = commit(1, "one", false);
+    let url = "https://avatars.githubusercontent.com/u/1?v=4".to_owned();
+    respond(
+        &mut app,
+        &authors,
+        VcsReply::Authors {
+            skip: 0,
+            authors: vec![tide_vcs_api::CommitAuthor {
+                sha: one.hash.clone(),
+                login: "a".into(),
+                avatar_url: url.clone(),
+            }],
+        },
+    );
+    let avatar = app.drain_vcs_requests().remove(0);
+    respond(
+        &mut app,
+        &avatar,
+        VcsReply::Avatar {
+            url,
+            image: tide_vcs_api::AvatarImage {
+                width: 1,
+                height: 1,
+                rgba: vec![0, 0, 0, 255],
+            },
+        },
+    );
+    // History opens later: the known commit needs no further lookups.
+    open_source_control(&mut app);
+    let log = open_history(&mut app);
+    respond(
+        &mut app,
+        &log,
+        VcsReply::Log {
+            skip: 0,
+            commits: vec![one],
+        },
+    );
+    assert!(app.drain_vcs_requests().is_empty(), "everything cached");
+    assert_eq!(app.view().overlay.sidebar_avatars.len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn history_loads_the_next_page_when_scrolled_to_the_bottom() {
+    let (mut app, dir) = app();
+    open_source_control(&mut app);
+    let log = open_history(&mut app);
+    let commits: Vec<Commit> = (1..=100).map(|n| commit(n, "c", false)).collect();
+    respond(&mut app, &log, VcsReply::Log { skip: 0, commits });
+    assert!(app.drain_vcs_requests().is_empty());
+    // Wheel down a lot: exactly one further page is requested.
+    for _ in 0..200 {
+        app.vcs_wheel(true, 3);
+    }
+    let requests = app.drain_vcs_requests();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert_eq!(
+        requests[0].query,
+        VcsQuery::Log {
+            skip: 100,
+            limit: 100
+        }
+    );
+    // A short page ends the list; further scrolling asks for nothing.
+    respond(
+        &mut app,
+        &requests[0],
+        VcsReply::Log {
+            skip: 100,
+            commits: vec![commit(101, "last", false)],
+        },
+    );
+    for _ in 0..200 {
+        app.vcs_wheel(true, 3);
+    }
+    assert!(app.drain_vcs_requests().is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }

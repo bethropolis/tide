@@ -33,6 +33,10 @@ fi
 if grep -R -n --include='*.rs' -E '(^|[^A-Za-z0-9_])tide_vcs_git::' crates/ --exclude-dir=tide-vcs-git --exclude-dir=tide-bootstrap --exclude-dir=tests; then
   echo "Boundary violation: tide_vcs_git:: outside tide-vcs-git/tide-bootstrap (composition root)"; exit 1
 fi
+# tide-vcs-github is the sole GitHub provider, selected only in tide-bootstrap.
+if grep -R -n --include='*.rs' -E '(^|[^A-Za-z0-9_])tide_vcs_github::' crates/ --exclude-dir=tide-vcs-github --exclude-dir=tide-bootstrap --exclude-dir=tests; then
+  echo "Boundary violation: tide_vcs_github:: outside tide-vcs-github/tide-bootstrap (composition root)"; exit 1
+fi
 check_absent 'resvg::' 'tide-image'
 check_absent 'serde_json::' 'tide-badge-curl'
 check_absent 'flate2::' 'tide-image'

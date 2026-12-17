@@ -42,7 +42,7 @@ pub(crate) const HELP_ROWS: &[(&str, &str)] = &[
     ("Ctrl+O", "Document outline"),
     (
         "Ctrl+G",
-        "Source control sidebar (changes, commit graph, diffs)",
+        "Source control sidebar (Changes / History tabs, diffs)",
     ),
     ("Ctrl+B / Cmd+B", "Toggle sidebar (same as Ctrl+E)"),
     (
@@ -52,6 +52,7 @@ pub(crate) const HELP_ROWS: &[(&str, &str)] = &[
     ("Ctrl+F", "Find"),
     ("n / N", "Repeat last find, next / previous (Normal)"),
     ("Ctrl+C", "Copy; quit if no selection (2× if unsaved)"),
+    ("Ctrl+Q", "Quit (2× if unsaved)"),
     ("Ctrl+X / Ctrl+V", "Cut / paste"),
     ("Ctrl+Z / Ctrl+Shift+Z", "Undo / redo"),
     ("Ctrl+A", "Select all"),

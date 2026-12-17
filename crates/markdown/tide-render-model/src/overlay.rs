@@ -241,45 +241,85 @@ impl SidebarRow {
     }
 }
 
-/// A bottom-anchored sidebar panel: just its title bar while closed
-/// (a pinned button), or the title bar with `rows` listed beneath while
-/// open (a sheet growing upward from the bottom edge). It scrolls
-/// independently of the main sidebar list.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct SidebarSheet {
-    /// `(text, style_name)` segments of the title bar.
-    pub title: Vec<(String, String)>,
-    /// Segments drawn flush right on the title bar.
-    pub title_right: Vec<(String, String)>,
-    /// Whether the rows are shown.
-    pub open: bool,
-    /// Rows listed under the title while open (display lines).
-    pub rows: Vec<SidebarRow>,
-    /// Display-line index of the selected entry.
-    pub selected: usize,
-    /// First display line drawn.
-    pub scroll: usize,
-    /// Whether the sheet (not the main list) owns keyboard focus.
-    pub focused: bool,
+/// An avatar image painted over a blank gutter beside a sidebar entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidebarAvatar {
+    /// Index into `OverlayData::sidebar` of the entry's first line.
+    pub row: usize,
+    pub pixels: std::sync::Arc<crate::DecodedPixels>,
 }
 
-/// Rows `(main, sheet)` a sidebar of `total` rows (at least 10; shorter
-/// sidebars keep every row for the main list) splits into when it
-/// has a bottom sheet (`Some(open)`) or not (`None`). `main` includes
-/// the header row; `sheet` includes the title bar. Shared by the
-/// renderer and the application's hit-testing so they cannot drift.
+/// Column offset (inside the sidebar content area) of the avatar gutter.
+pub const AVATAR_COL: u16 = 2;
+/// Gutter size in cells (a cell is ~1:2, so this is about square).
+pub const AVATAR_COLS: u16 = 4;
+/// Gutter height in cells.
+pub const AVATAR_ROWS: u16 = 2;
+
+/// One cell of a sidebar tab bar or bottom button strip: `text` is
+/// centred in its (equal-width) cell; the active one is highlighted.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SidebarCell {
+    pub text: String,
+    pub active: bool,
+}
+
+/// Rows `(main, strip)` a sidebar of `total` rows (at least 10; shorter
+/// sidebars keep every row for the main list) splits into when it has
+/// a pinned bottom button strip (`true`, one row) or not. `main`
+/// includes the header row. Shared by the renderer and the
+/// application's hit-testing so they cannot drift.
 #[must_use]
-pub fn sidebar_split(total: usize, sheet: Option<bool>) -> (usize, usize) {
-    match sheet {
-        // Too short to spare a row for the pinned bar.
-        _ if total < 10 => (total, 0),
-        None => (total, 0),
-        Some(false) => (total - 1, 1),
-        Some(true) => {
-            let sheet_rows = (total * 11 / 20).clamp(4, total - 4);
-            (total - sheet_rows, sheet_rows)
-        }
+pub fn sidebar_split(total: usize, has_strip: bool) -> (usize, usize) {
+    if has_strip && total >= 10 {
+        (total - 1, 1)
+    } else {
+        (total, 0)
     }
+}
+
+/// Blank columns between the sidebar edge and its content (spacious
+/// layouts only: taller terminals with a sidebar of at least 12 cells).
+#[must_use]
+pub const fn sidebar_inset(sidebar_width: usize, terminal_rows: usize) -> usize {
+    if crate::pane_top(terminal_rows) > 0 && sidebar_width >= 12 {
+        2
+    } else {
+        0
+    }
+}
+
+/// Columns `(start, width)` of each of `count` equal cells laid across
+/// the sidebar content (absolute sidebar columns, the divider excluded).
+/// The renderer draws from this and the mouse handler hits against it.
+#[must_use]
+pub fn sidebar_cells(
+    sidebar_width: usize,
+    terminal_rows: usize,
+    count: usize,
+) -> Vec<(usize, usize)> {
+    let inset = sidebar_inset(sidebar_width, terminal_rows);
+    let content = sidebar_width.saturating_sub(1 + 2 * inset);
+    (0..count)
+        .map(|i| {
+            let start = inset + i * content / count.max(1);
+            let end = inset + (i + 1) * content / count.max(1);
+            (start, end - start)
+        })
+        .collect()
+}
+
+/// Which of `count` cells column `column` falls in, if any.
+#[must_use]
+pub fn sidebar_cell_at(
+    sidebar_width: usize,
+    terminal_rows: usize,
+    count: usize,
+    column: usize,
+) -> Option<usize> {
+    sidebar_cells(sidebar_width, terminal_rows, count)
+        .iter()
+        .position(|&(start, width)| column >= start && column < start + width)
 }
 
 /// Transient UI overlays drawn on top of (or beside) the document body.
@@ -329,9 +369,16 @@ pub struct OverlayData {
     /// Open documents, drawn as a tab bar in the top gutter row of the
     /// editor pane (taller terminals only; empty draws nothing).
     pub tabs: Vec<crate::TabItem>,
-    /// Bottom-anchored sidebar panel (the pinned Source Control button,
-    /// or the Graph sheet), when the sidebar is shown.
-    pub sidebar_sheet: Option<SidebarSheet>,
+    /// The pointer rests on (or drags) the sidebar divider's grab zone.
+    pub divider_hover: bool,
+    /// Tab bar drawn on the sidebar header row (empty: the plain
+    /// `sidebar_header` text).
+    pub sidebar_tabs: Vec<SidebarCell>,
+    /// Button strip pinned to the bottom sidebar row (empty: none).
+    pub sidebar_strip: Vec<SidebarCell>,
+    /// Avatars to paint over blank gutters of sidebar rows (native
+    /// graphics only).
+    pub sidebar_avatars: Vec<SidebarAvatar>,
 }
 
 /// Computes the visible `(start, end)` slice of a list of
@@ -607,14 +654,33 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_split_reserves_a_pinned_bar_and_a_bottom_sheet() {
-        assert_eq!(sidebar_split(30, None), (30, 0));
-        assert_eq!(sidebar_split(30, Some(false)), (29, 1));
-        let (main, sheet) = sidebar_split(30, Some(true));
-        assert_eq!(main + sheet, 30);
-        assert!(sheet >= 4 && main >= 4, "{main}/{sheet}");
-        // Too short for a bar: everything stays with the main list.
-        assert_eq!(sidebar_split(9, Some(true)), (9, 0));
+    fn sidebar_split_reserves_a_pinned_strip() {
+        assert_eq!(sidebar_split(30, false), (30, 0));
+        assert_eq!(sidebar_split(30, true), (29, 1));
+        // Too short for a strip: everything stays with the main list.
+        assert_eq!(sidebar_split(9, true), (9, 0));
+    }
+
+    #[test]
+    fn sidebar_cells_tile_the_content_and_agree_with_hit_testing() {
+        let cells = sidebar_cells(30, 40, 5);
+        assert_eq!(cells.len(), 5);
+        // Inset 2, divider column excluded: content is columns 2..27.
+        assert_eq!(cells[0].0, 2);
+        assert_eq!(cells.iter().map(|c| c.1).sum::<usize>(), 30 - 1 - 4);
+        for (i, &(start, width)) in cells.iter().enumerate() {
+            for col in start..start + width {
+                assert_eq!(sidebar_cell_at(30, 40, 5, col), Some(i), "col {col}");
+            }
+        }
+        assert_eq!(sidebar_cell_at(30, 40, 5, 0), None, "inset is not a cell");
+        assert_eq!(
+            sidebar_cell_at(30, 40, 5, 29),
+            None,
+            "divider is not a cell"
+        );
+        // Short terminals have no inset.
+        assert_eq!(sidebar_cells(30, 10, 2)[0].0, 0);
     }
 
     #[test]

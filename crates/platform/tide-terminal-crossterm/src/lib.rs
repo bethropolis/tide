@@ -154,7 +154,11 @@ fn restore(stdout: &mut Stdout) -> (Option<TerminalError>, bool) {
             first = Some(err(e));
         }
     };
-    // Best effort, like the push in `start`.
+    // Best effort, like the push in `start`: also hand the pointer back.
+    {
+        use std::io::Write;
+        let _ = write!(stdout, "\x1b]22;default\x1b\\");
+    }
     let _ = stdout.execute(crossterm::event::PopKeyboardEnhancementFlags);
     step(
         stdout
@@ -255,6 +259,23 @@ impl Terminal for CrosstermTerminal {
         }
         .map(|_| ())
         .map_err(err)
+    }
+
+    fn set_pointer_shape(
+        &mut self,
+        shape: tide_terminal_api::PointerShape,
+    ) -> Result<(), TerminalError> {
+        use std::io::Write;
+        self.require_started()?;
+        // OSC 22 (kitty, foot, WezTerm, Ghostty, …): CSS cursor names.
+        // Terminals without it ignore the sequence.
+        let name = match shape {
+            tide_terminal_api::PointerShape::Default => "default",
+            tide_terminal_api::PointerShape::ResizeHorizontal => "ew-resize",
+        };
+        let mut stdout = io::stdout();
+        write!(stdout, "\x1b]22;{name}\x1b\\").map_err(err)?;
+        stdout.flush().map_err(err)
     }
 
     fn next_event(&mut self) -> Result<TerminalEvent, TerminalError> {

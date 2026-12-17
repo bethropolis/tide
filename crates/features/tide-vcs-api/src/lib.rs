@@ -7,6 +7,13 @@
 
 #![forbid(unsafe_code)]
 
+mod diff;
+
+pub use diff::{
+    CommitHeader, DiffFile, DiffHunk, DiffLine, FileStatus, LineKind, ParsedDiff,
+    parse_unified_diff,
+};
+
 use thiserror::Error;
 
 /// A failed VCS query (message is user-presentable, single line).
@@ -20,8 +27,9 @@ pub struct Commit {
     pub hash: String,
     pub short: String,
     pub author: String,
-    /// `YYYY-MM-DD`.
-    pub date: String,
+    /// Author time, seconds since the Unix epoch (the app formats it
+    /// relative to now, so labels stay fresh while the panel is open).
+    pub timestamp: i64,
     pub subject: String,
     /// Branch/tag decorations (`main`, `origin/main`, …), `HEAD ->` stripped.
     pub refs: Vec<String>,
@@ -42,6 +50,32 @@ pub struct ChangedFile {
     pub untracked: bool,
 }
 
+/// Who wrote a commit on the hosting service (GitHub): the login and the
+/// avatar to show beside it. Absent when the commit's email is not
+/// linked to an account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitAuthor {
+    pub sha: String,
+    pub login: String,
+    /// `https://avatars.githubusercontent.com/…` (validated by the
+    /// provider before it is ever fetched).
+    pub avatar_url: String,
+}
+
+/// A decoded avatar: straight-alpha RGBA, already circle-masked.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AvatarImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl std::fmt::Debug for AvatarImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "AvatarImage({}x{})", self.width, self.height)
+    }
+}
+
 /// What a diff is taken against.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiffTarget {
@@ -59,6 +93,17 @@ pub trait VcsProvider: Send + Sync {
     fn files(&self, target: &DiffTarget) -> Result<Vec<ChangedFile>, VcsError>;
     /// Unified diff text of one file of `target`.
     fn diff(&self, target: &DiffTarget, path: &str) -> Result<String, VcsError>;
+    /// The whole commit `rev`: header, stat and the diff of every file.
+    fn commit_diff(&self, rev: &str) -> Result<String, VcsError>;
+    /// Hosting-service authors of the log page `skip..skip + limit`
+    /// (avatars). Providers without a hosting service return nothing.
+    fn authors(&self, _skip: usize, _limit: usize) -> Result<Vec<CommitAuthor>, VcsError> {
+        Ok(Vec::new())
+    }
+    /// Downloads and decodes one avatar.
+    fn avatar(&self, _url: &str) -> Result<AvatarImage, VcsError> {
+        Err(VcsError("avatars are not available".to_owned()))
+    }
 }
 
 /// A request for the VCS worker.
@@ -71,9 +116,22 @@ pub struct VcsRequest {
 /// What to ask the provider.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VcsQuery {
-    Log { skip: usize, limit: usize },
+    Log {
+        skip: usize,
+        limit: usize,
+    },
     Files(DiffTarget),
     Diff(DiffTarget, String),
+    /// Everything one commit changed (hash).
+    CommitDiff(String),
+    /// Hosting-service authors for a log page (cosmetic: failures are
+    /// silent).
+    Authors {
+        skip: usize,
+        limit: usize,
+    },
+    /// One avatar image by URL (cosmetic: failures are silent).
+    Avatar(String),
 }
 
 /// The worker's answer to one [`VcsRequest`].
@@ -95,6 +153,18 @@ pub enum VcsReply {
         target: DiffTarget,
         path: String,
         text: String,
+    },
+    CommitDiff {
+        hash: String,
+        text: String,
+    },
+    Authors {
+        skip: usize,
+        authors: Vec<CommitAuthor>,
+    },
+    Avatar {
+        url: String,
+        image: AvatarImage,
     },
 }
 
@@ -118,6 +188,27 @@ pub fn run_query(provider: &dyn VcsProvider, query: &VcsQuery) -> Result<VcsRepl
             .map(|text| VcsReply::Diff {
                 target: target.clone(),
                 path: path.clone(),
+                text,
+            })
+            .map_err(map),
+        VcsQuery::Authors { skip, limit } => provider
+            .authors(*skip, *limit)
+            .map(|authors| VcsReply::Authors {
+                skip: *skip,
+                authors,
+            })
+            .map_err(map),
+        VcsQuery::Avatar(url) => provider
+            .avatar(url)
+            .map(|image| VcsReply::Avatar {
+                url: url.clone(),
+                image,
+            })
+            .map_err(map),
+        VcsQuery::CommitDiff(hash) => provider
+            .commit_diff(hash)
+            .map(|text| VcsReply::CommitDiff {
+                hash: hash.clone(),
                 text,
             })
             .map_err(map),
@@ -175,8 +266,8 @@ fn parse_refs(raw: &str) -> Vec<String> {
         .collect()
 }
 
-/// Parses `git log -z --format=%H%x1f%an%x1f%ad%x1f%s%x1f<trailers>%x1f%D`
-/// output (`--date=short`): one NUL-terminated record per commit, fields
+/// Parses `git log -z --format=%H%x1f%an%x1f%at%x1f%s%x1f<trailers>%x1f%D`
+/// output (`%at` = epoch seconds): one NUL-terminated record per commit, fields
 /// separated by `0x1f`. Malformed records are skipped.
 #[must_use]
 pub fn parse_log_z(output: &str) -> Vec<Commit> {
@@ -187,7 +278,7 @@ pub fn parse_log_z(output: &str) -> Vec<Commit> {
             let mut fields = record.split('\u{1f}');
             let hash = fields.next()?.trim();
             let author = fields.next()?;
-            let date = fields.next()?;
+            let timestamp = fields.next()?;
             let subject = fields.next()?;
             let trailers = fields.next().unwrap_or("");
             let refs = fields.next().unwrap_or("");
@@ -199,7 +290,7 @@ pub fn parse_log_z(output: &str) -> Vec<Commit> {
                 hash: hash.to_owned(),
                 is_agent: looks_like_agent(author, trailers),
                 author: sanitize_line(author),
-                date: sanitize_line(date),
+                timestamp: timestamp.trim().parse().unwrap_or(0),
                 subject: sanitize_line(subject),
                 refs: parse_refs(refs),
             })
@@ -250,11 +341,12 @@ mod tests {
 
     #[test]
     fn log_records_parse_and_flag_agents() {
-        let out = "aaaaaaa1111\u{1f}Fauzan\u{1f}2026-12-17\u{1f}fix: thing\u{1f}\u{1f}HEAD -> main, origin/main\0\
-                   bbbbbbb2222\u{1f}Fauzan\u{1f}2026-12-16\u{1f}feat: x\u{1f}Claude <noreply@anthropic.com>\n\0";
+        let out = "aaaaaaa1111\u{1f}Fauzan\u{1f}1781700000\u{1f}fix: thing\u{1f}\u{1f}HEAD -> main, origin/main\0\
+                   bbbbbbb2222\u{1f}Fauzan\u{1f}1781600000\u{1f}feat: x\u{1f}Claude <noreply@anthropic.com>\n\0";
         let commits = parse_log_z(out);
         assert_eq!(commits.len(), 2);
         assert_eq!(commits[0].short, "aaaaaaa");
+        assert_eq!(commits[0].timestamp, 1_781_700_000);
         assert!(!commits[0].is_agent);
         assert_eq!(commits[0].refs, vec!["main", "origin/main"]);
         assert!(commits[1].is_agent);

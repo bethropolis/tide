@@ -126,8 +126,37 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         }
     }
 
+    /// Whether `mouse` is over the sidebar's pinned button strip.
+    fn mouse_on_strip(&self, mouse: &MouseEvent) -> bool {
+        let rows = usize::from(self.height);
+        let Some(row) = usize::from(mouse.row).checked_sub(tide_render_model::body_top(rows))
+        else {
+            return false;
+        };
+        let row = row + tide_render_model::pane_top(rows);
+        let (main_rows, strip_rows) = self.sidebar_split_now();
+        strip_rows > 0
+            && usize::from(mouse.column) + 1 < self.sidebar_width()
+            && row >= main_rows
+            && row < tide_render_model::sidebar_rows(rows)
+    }
+
     pub(crate) fn handle_mouse_press(&mut self, mouse: &MouseEvent) -> Result<Action, AppError> {
         let column = usize::from(mouse.column);
+        // The sidebar's bottom button strip stays live under a modal:
+        // clicking a button (Help while searching, say) closes the modal
+        // first, then acts as usual.
+        if (self.palette.is_some()
+            || self.outline.is_some()
+            || self.find.is_some()
+            || self.help.is_some())
+            && self.mouse_on_strip(mouse)
+        {
+            self.palette = None;
+            self.outline = None;
+            self.find = None;
+            self.help = None;
+        }
         if self.palette.is_some() {
             // Modal palette: a click on a drawn item opens it; every
             // other click (box chrome, outside the box, empty list)
@@ -183,7 +212,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             {
                 self.focus_explorer();
                 if self.vcs.view != crate::vcs::SidebarView::Files {
-                    return Ok(self.vcs_click(0).unwrap_or(Action::Redraw));
+                    return Ok(self.vcs_click(0, column).unwrap_or(Action::Redraw));
                 }
                 return Ok(Action::Redraw);
             }
@@ -211,17 +240,15 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             if row >= tide_render_model::sidebar_rows(usize::from(self.height)) {
                 return Ok(Action::None);
             }
-            // The Source Control view owns every sidebar row (header
-            // back-button, Changes list, Graph bar and sheet).
+            // The Source Control view owns every sidebar row (tab bar,
+            // list, button strip).
             if self.vcs.view != crate::vcs::SidebarView::Files {
-                return Ok(self.vcs_click(row).unwrap_or(Action::Redraw));
+                return Ok(self.vcs_click(row, column).unwrap_or(Action::Redraw));
             }
-            // The pinned bar at the bottom of the file tree opens
-            // Source Control.
-            let (main_rows, sheet_rows) = self.sidebar_split_now();
-            if sheet_rows > 0 && row >= main_rows {
-                self.focus_explorer();
-                return Ok(self.toggle_commits_view());
+            // The pinned button strip at the bottom of the file tree.
+            let (main_rows, strip_rows) = self.sidebar_split_now();
+            if strip_rows > 0 && row >= main_rows {
+                return Ok(self.strip_click(column));
             }
             // 2) Header row (row 0 draws the tree-root label):
             // focus the explorer, change nothing else.
@@ -425,10 +452,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             // brings it back via `ensure_explorer_visible`).
             self.focus_explorer();
             if self.vcs.view != crate::vcs::SidebarView::Files {
-                let row = usize::from(mouse.row)
-                    .saturating_sub(tide_render_model::pane_top(usize::from(self.height)));
-                let pane = self.vcs_pane_at(row);
-                self.vcs_wheel(pane, down, WHEEL_LINES);
+                self.vcs_wheel(down, WHEEL_LINES);
                 return Action::Redraw;
             }
             let len = self.visible_explorer_entries().len();
@@ -477,6 +501,17 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// Moves never affect focus, selection or the document cursor,
     /// and are ignored entirely while a modal overlay (palette,
     /// outline, find bar, new-file prompt or help) is open.
+    /// The pointer shape to show: resize arrows over (or while dragging)
+    /// the sidebar divider.
+    #[must_use]
+    pub fn pointer_shape(&self) -> tide_terminal_api::PointerShape {
+        if self.divider_dragging || (self.divider_hover && self.sidebar_width() > 0) {
+            tide_terminal_api::PointerShape::ResizeHorizontal
+        } else {
+            tide_terminal_api::PointerShape::Default
+        }
+    }
+
     pub(crate) fn handle_mouse_move(&mut self, mouse: &MouseEvent) -> Result<Action, AppError> {
         if self.palette.is_some()
             || self.outline.is_some()
@@ -484,6 +519,8 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             || self.newfile.is_some()
             || self.help.is_some()
         {
+            // Under a modal the pointer is not over the divider.
+            self.divider_hover = false;
             return Ok(Action::None);
         }
         // Some terminals report a held-button drag as plain motion:
@@ -493,6 +530,10 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         }
         let column = usize::from(mouse.column);
         let rows = usize::from(self.height);
+        // The resize pointer shows exactly where a press would grab.
+        self.divider_hover = tide_render_model::pane_top(rows) > 0
+            && usize::from(mouse.row) < tide_render_model::sidebar_rows(rows) + 1
+            && self.on_divider_grab_zone(column);
         let row = usize::from(mouse.row).saturating_sub(tide_render_model::pane_top(rows));
         let sidebar = self.sidebar_width();
         let hovered = if sidebar == 0

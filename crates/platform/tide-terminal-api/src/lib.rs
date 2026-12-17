@@ -84,6 +84,17 @@ pub struct TerminalCapabilities {
     pub unicode_width_profile: UnicodeWidthProfile,
 }
 
+/// The mouse-pointer shape to request, backend-neutral (OSC 22 on
+/// terminals that support it; ignored elsewhere).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PointerShape {
+    /// The terminal's normal pointer.
+    #[default]
+    Default,
+    /// Horizontal resize arrows (over a draggable divider).
+    ResizeHorizontal,
+}
+
 /// The shape the terminal cursor should take, backend-neutral.
 ///
 /// Requested via [`Terminal::set_cursor_shape`]; backends degrade to
@@ -160,6 +171,12 @@ pub trait Terminal: Send {
     /// writes to the terminal, so backends may require `start`ed
     /// and return [`TerminalError::NotStarted`] otherwise.
     fn set_cursor_shape(&mut self, _shape: TerminalCursorShape) -> Result<(), TerminalError> {
+        Ok(())
+    }
+
+    /// Requests a mouse-pointer shape (default: no-op). Terminals that
+    /// do not implement the pointer-shape escape ignore it.
+    fn set_pointer_shape(&mut self, _shape: PointerShape) -> Result<(), TerminalError> {
         Ok(())
     }
 

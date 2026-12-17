@@ -251,6 +251,8 @@ pub struct App<B: TextBuffer, P: MarkdownParser> {
     pub(crate) cached_source: Arc<str>,
     /// Buffer revision `cached_source` was taken at, if any.
     pub(crate) cached_source_revision: Option<Revision>,
+    /// Laid-out diff of the active diff tab (see `diffview`).
+    pub(crate) diff_cache: Option<crate::diffview::DiffCache>,
     /// `refresh` consultations served from `cached_source`.
     pub(crate) source_cache_hits: u64,
     /// `refresh` consultations that re-snapshotted the buffer.
@@ -305,6 +307,9 @@ pub struct App<B: TextBuffer, P: MarkdownParser> {
     /// entries and on `apply_dir_listing` (the index may
     /// point at a different entry after a refresh).
     pub(crate) explorer_hover: Option<usize>,
+    /// The pointer rests on the sidebar divider's grab zone (drives the
+    /// resize pointer shape).
+    pub(crate) divider_hover: bool,
     /// Whether the sidebar divider is being dragged with the left
     /// button held. Dragging the divider does not take keyboard
     /// focus for the explorer pane.
@@ -538,6 +543,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             prev_cursor_unit: None,
             cached_source: Arc::from(""),
             cached_source_revision: None,
+            diff_cache: None,
             source_cache_hits: 0,
             source_cache_misses: 0,
             collapsed_details: HashSet::new(),
@@ -550,6 +556,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             explorer_scroll: 0,
             explorer_width: None,
             explorer_hover: None,
+            divider_hover: false,
             divider_dragging: false,
             explorer_expansion: ExpansionState::new(),
             mouse_dragging: false,

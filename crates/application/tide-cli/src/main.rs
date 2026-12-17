@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use tide_app::Action;
 use tide_bootstrap::{build_app_with_graphics, build_terminal_with_config, theme_for_config};
-use tide_terminal_api::{Support, Terminal, TerminalCursorShape};
+use tide_terminal_api::{PointerShape, Support, Terminal, TerminalCursorShape};
 use tide_watch_api::Watcher as _;
 use usage_rs::Cli;
 
@@ -1205,6 +1205,7 @@ fn run(
     // batches against the seed and any watcher patches.
     let mut phases = tide_bootstrap::StartupPhases::new();
     let mut first_draw_done = false;
+    let mut last_pointer = PointerShape::Default;
     let mut palette_index = PaletteIndexState::new();
     // Directory-listing worker channel state (doc §2.2): both ends
     // `None` until the first request is forwarded; requests that
@@ -1234,6 +1235,7 @@ fn run(
     let mut badge_sent: VecDeque<tide_bootstrap::BadgeRequest> = VecDeque::new();
     // Commit/diff viewer worker (lazy: inert until the first `Ctrl+G`).
     let mut vcs_pump = VcsPump::default();
+    let mut avatars_prefetched = false;
     // First-seen time of the pending (debounced) watcher batch.
     let mut watcher_pending_since: Option<Instant> = None;
 
@@ -1358,6 +1360,16 @@ fn run(
             }
         }
 
+        // Resize pointer over the sidebar divider (every iteration:
+        // hover motion does not redraw).
+        let pointer = app.pointer_shape();
+        if pointer != last_pointer {
+            last_pointer = pointer;
+            if let Err(err) = terminal.set_pointer_shape(pointer) {
+                tracing::warn!(error = %err, "failed to set pointer shape");
+            }
+        }
+
         // Background palette index (doc §3.2/S4): spawned after
         // the first frame (generation 1 over the startup seed);
         // batches stream in via the pumps above and below, never
@@ -1372,6 +1384,11 @@ fn run(
                 watcher_ready = Some(spawn_watcher_setup(watch_root.clone(), target));
             }
             palette_index.ensure_started(&mut app, &watch_root);
+            // Avatars load in the background so History opens warm.
+            if !avatars_prefetched {
+                avatars_prefetched = true;
+                app.prefetch_avatars();
+            }
         }
 
         // Poll with a timeout so worker and watcher events are drained promptly

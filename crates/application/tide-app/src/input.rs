@@ -69,6 +69,8 @@ enum EditorAction {
     PageDown(bool),
     SelectAll,
     Copy,
+    /// `Ctrl+Q`: the quit key without Copy's selection meaning.
+    Quit,
     Cut,
     PasteFromClipboard,
     Save,
@@ -115,6 +117,7 @@ fn action_for(key: &KeyEvent) -> EditorAction {
         KeyCode::Char('z') if ctrl && extend => EditorAction::Redo,
         KeyCode::Char('a' | 'A') if ctrl => EditorAction::SelectAll,
         KeyCode::Char('c' | 'C') if ctrl => EditorAction::Copy,
+        KeyCode::Char('q' | 'Q') if ctrl => EditorAction::Quit,
         KeyCode::Char('x' | 'X') if ctrl => EditorAction::Cut,
         KeyCode::Char('v' | 'V') if ctrl => EditorAction::PasteFromClipboard,
         KeyCode::Char('t' | 'T') if ctrl => EditorAction::ToggleTask,
@@ -156,6 +159,7 @@ fn global_ctrl_action(key: &KeyEvent) -> Option<EditorAction> {
         KeyCode::Char('s' | 'S') => Some(EditorAction::Save),
         KeyCode::Char('t' | 'T') => Some(EditorAction::ToggleTask),
         KeyCode::Char('c' | 'C') => Some(EditorAction::Copy),
+        KeyCode::Char('q' | 'Q') => Some(EditorAction::Quit),
         KeyCode::Char('x' | 'X') => Some(EditorAction::Cut),
         KeyCode::Char('v' | 'V') => Some(EditorAction::PasteFromClipboard),
         KeyCode::Char('a' | 'A') => Some(EditorAction::SelectAll),
@@ -183,7 +187,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                     key.modifiers.control()
                         && matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&want))
                 };
-                if !ctrl_char('c') {
+                if !ctrl_char('c') && !ctrl_char('q') {
                     self.pending_quit = false;
                 }
                 if !ctrl_char('s') {
@@ -424,6 +428,11 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// printable key is ignored — Normal mode never inserts — as are
     /// Backspace/Delete.
     fn handle_normal_key(&mut self, key: &KeyEvent) -> Result<Action, AppError> {
+        if self.is_diff_tab()
+            && let Some(action) = self.handle_diff_key(key)
+        {
+            return Ok(action);
+        }
         let ctrl = key.modifiers.control();
         let alt = key.modifiers.alt();
         let extend = key.modifiers.shift();
@@ -701,6 +710,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                     self.attempt_quit()
                 }
             }
+            EditorAction::Quit => self.attempt_quit(),
             EditorAction::Cut => self.copy_or_cut(true),
             EditorAction::PasteFromClipboard if self.needs_edit_path() => {
                 self.status = "Create or open a file before pasting (Ctrl+N)".to_owned();
