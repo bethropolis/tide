@@ -112,9 +112,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// The sidebar starts at `pane_top`, one row above the editor body
     /// when the tab bar is present, so it is one row taller than the body.
     pub(crate) fn explorer_rows_visible(&self) -> usize {
-        tide_render_model::sidebar_rows(usize::from(self.height))
-            .saturating_sub(1)
-            .max(1)
+        self.sidebar_split_now().0.saturating_sub(1).max(1)
     }
 
     /// Effective explorer scroll for a list of `len` entries: the
@@ -200,6 +198,37 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             visible,
             self.explorer_width,
         )
+    }
+
+    /// Whether `column` can start a divider drag: the divider column
+    /// itself, plus (when the sidebar has its 2-cell inset, so those
+    /// cells are blank padding/scrollbar) the two columns left of it —
+    /// a 1-cell target is too fiddly to grab.
+    pub(crate) fn on_divider_grab_zone(&self, column: usize) -> bool {
+        let sidebar = self.sidebar_width();
+        if sidebar == 0 || column >= sidebar {
+            return false;
+        }
+        let reach = if sidebar >= 12 && tide_render_model::pane_top(usize::from(self.height)) > 0 {
+            2
+        } else {
+            0
+        };
+        column + 1 + reach >= sidebar
+    }
+
+    /// Keyboard resize (`Ctrl+Left`/`Ctrl+Right` with the sidebar
+    /// focused): grows/shrinks the sidebar by `delta` cells, clamped by
+    /// the shared sized-width rule.
+    pub(crate) fn resize_sidebar_by(&mut self, delta: isize) {
+        let current = self.sidebar_width();
+        let target = current.saturating_add_signed(delta);
+        self.explorer_width = Some(tide_render_model::sidebar_width_sized(
+            usize::from(self.width),
+            true,
+            Some(target),
+        ));
+        self.reflow_sidebar();
     }
 
     pub(crate) fn document_width(&self) -> usize {
@@ -765,6 +794,19 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         let alt = key.modifiers.alt();
         if alt && key.code == KeyCode::Enter {
             return Ok(self.copy_link_destination());
+        }
+        // `<` / `>` resize the sidebar (Ctrl+Arrows are claimed by macOS
+        // Mission Control in many setups, so they cannot be the only way).
+        if !ctrl && !alt && matches!(key.code, KeyCode::Char('<' | '>')) {
+            self.resize_sidebar_by(if key.code == KeyCode::Char('<') {
+                -2
+            } else {
+                2
+            });
+            return Ok(Action::Redraw);
+        }
+        if self.vcs.view != crate::vcs::SidebarView::Files {
+            return Ok(self.handle_vcs_key(key));
         }
         match key.code {
             KeyCode::Esc => {

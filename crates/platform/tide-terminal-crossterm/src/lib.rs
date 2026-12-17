@@ -154,6 +154,8 @@ fn restore(stdout: &mut Stdout) -> (Option<TerminalError>, bool) {
             first = Some(err(e));
         }
     };
+    // Best effort, like the push in `start`.
+    let _ = stdout.execute(crossterm::event::PopKeyboardEnhancementFlags);
     step(
         stdout
             .execute(crossterm::event::DisableBracketedPaste)
@@ -207,6 +209,13 @@ impl Terminal for CrosstermTerminal {
         step!(stdout.execute(crossterm::event::EnableBracketedPaste));
         step!(stdout.execute(crossterm::event::EnableMouseCapture));
         step!(stdout.execute(crossterm::cursor::Hide));
+        // Ask kitty-protocol terminals (kitty, Ghostty, WezTerm, recent
+        // iTerm2, …) to disambiguate modified keys so chords such as
+        // Cmd+B reach us. Terminals without the protocol ignore the
+        // sequence; legacy Windows consoles refuse it — neither matters.
+        let _ = stdout.execute(crossterm::event::PushKeyboardEnhancementFlags(
+            crossterm::event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES,
+        ));
         self.started = true;
         Ok(())
     }

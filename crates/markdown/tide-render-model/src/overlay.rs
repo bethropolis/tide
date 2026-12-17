@@ -201,6 +201,17 @@ pub struct SidebarRow {
     pub is_active: bool,
     /// Whether this row's file has unsaved modifications.
     pub is_modified: bool,
+    /// `(text, style_name)` segments drawn flush against the right
+    /// edge (counts, labels); the left segments are elided to make
+    /// room, the right ones never are.
+    pub right: Vec<(String, String)>,
+    /// How many trailing `segments` are optional: when the row does not
+    /// fit they are dropped whole (last first) before any remaining
+    /// segment is elided.
+    pub droppable_tail: usize,
+    /// A second (or later) display line of the previous row's entry:
+    /// it is highlighted together with it when that one is selected.
+    pub continuation: bool,
 }
 
 impl SidebarRow {
@@ -223,6 +234,50 @@ impl SidebarRow {
             is_dir: false,
             is_active: false,
             is_modified: false,
+            right: Vec::new(),
+            droppable_tail: 0,
+            continuation: false,
+        }
+    }
+}
+
+/// A bottom-anchored sidebar panel: just its title bar while closed
+/// (a pinned button), or the title bar with `rows` listed beneath while
+/// open (a sheet growing upward from the bottom edge). It scrolls
+/// independently of the main sidebar list.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SidebarSheet {
+    /// `(text, style_name)` segments of the title bar.
+    pub title: Vec<(String, String)>,
+    /// Segments drawn flush right on the title bar.
+    pub title_right: Vec<(String, String)>,
+    /// Whether the rows are shown.
+    pub open: bool,
+    /// Rows listed under the title while open (display lines).
+    pub rows: Vec<SidebarRow>,
+    /// Display-line index of the selected entry.
+    pub selected: usize,
+    /// First display line drawn.
+    pub scroll: usize,
+    /// Whether the sheet (not the main list) owns keyboard focus.
+    pub focused: bool,
+}
+
+/// Rows `(main, sheet)` a sidebar of `total` rows (at least 10; shorter
+/// sidebars keep every row for the main list) splits into when it
+/// has a bottom sheet (`Some(open)`) or not (`None`). `main` includes
+/// the header row; `sheet` includes the title bar. Shared by the
+/// renderer and the application's hit-testing so they cannot drift.
+#[must_use]
+pub fn sidebar_split(total: usize, sheet: Option<bool>) -> (usize, usize) {
+    match sheet {
+        // Too short to spare a row for the pinned bar.
+        _ if total < 10 => (total, 0),
+        None => (total, 0),
+        Some(false) => (total - 1, 1),
+        Some(true) => {
+            let sheet_rows = (total * 11 / 20).clamp(4, total - 4);
+            (total - sheet_rows, sheet_rows)
         }
     }
 }
@@ -274,6 +329,9 @@ pub struct OverlayData {
     /// Open documents, drawn as a tab bar in the top gutter row of the
     /// editor pane (taller terminals only; empty draws nothing).
     pub tabs: Vec<crate::TabItem>,
+    /// Bottom-anchored sidebar panel (the pinned Source Control button,
+    /// or the Graph sheet), when the sidebar is shown.
+    pub sidebar_sheet: Option<SidebarSheet>,
 }
 
 /// Computes the visible `(start, end)` slice of a list of
@@ -549,6 +607,17 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_split_reserves_a_pinned_bar_and_a_bottom_sheet() {
+        assert_eq!(sidebar_split(30, None), (30, 0));
+        assert_eq!(sidebar_split(30, Some(false)), (29, 1));
+        let (main, sheet) = sidebar_split(30, Some(true));
+        assert_eq!(main + sheet, 30);
+        assert!(sheet >= 4 && main >= 4, "{main}/{sheet}");
+        // Too short for a bar: everything stays with the main list.
+        assert_eq!(sidebar_split(9, Some(true)), (9, 0));
+    }
+
+    #[test]
     fn overlay_data_defaults_to_no_newfile_prompt() {
         assert_eq!(OverlayData::default().newfile, None);
         let prompt = NewFilePromptData {
@@ -609,6 +678,7 @@ mod tests {
             is_dir: false,
             is_active: true,
             is_modified: true,
+            ..SidebarRow::default()
         };
         assert_eq!(row.text(), "  note.md");
         assert!(row.is_active && row.is_modified && !row.is_dir);

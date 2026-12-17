@@ -26,6 +26,7 @@ pub use tide_app::{
 pub use tide_session::{Session, default_session_path};
 pub use tide_terminal_crossterm::CrosstermTerminal;
 pub use tide_theme::Theme;
+pub use tide_vcs_api::{VcsRequest, VcsResponse};
 pub use tide_workspace::{Workspace, default_workspace_path};
 
 use std::path::{Path, PathBuf};
@@ -1080,6 +1081,43 @@ pub fn badge_worker_loop<F: tide_badge_api::BadgeFetcher>(
             })
             .is_err();
         if send_failed {
+            break;
+        }
+    }
+}
+
+/// Git provider for the commit/diff viewer, rooted at `start` (the
+/// workspace/explorer root). Construction spawns nothing; `git` first
+/// runs on the worker's first request (provider selection stays in
+/// this composition root).
+#[must_use]
+pub fn vcs_provider(start: PathBuf) -> Arc<dyn tide_vcs_api::VcsProvider> {
+    Arc::new(tide_vcs_git::GitProvider::new(start))
+}
+
+/// Worker loop for the commit/diff viewer: answers each
+/// [`VcsRequest`] through `provider` until the request sender is
+/// dropped or a result send fails. A panicking provider becomes an
+/// `Err` reply for that request instead of a dead worker.
+pub fn vcs_worker_loop(
+    requests: std::sync::mpsc::Receiver<VcsRequest>,
+    results: std::sync::mpsc::Sender<VcsResponse>,
+    provider: Arc<dyn tide_vcs_api::VcsProvider>,
+) {
+    while let Ok(request) = requests.recv() {
+        let reply = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            tide_vcs_api::run_query(provider.as_ref(), &request.query)
+        })) {
+            Ok(reply) => reply,
+            Err(_) => Err("git worker panicked".to_owned()),
+        };
+        if results
+            .send(VcsResponse {
+                id: request.id,
+                reply,
+            })
+            .is_err()
+        {
             break;
         }
     }

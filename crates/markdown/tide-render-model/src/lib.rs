@@ -20,8 +20,8 @@ pub use model::{
 };
 pub use overlay::{
     EmptyStateData, EmptyStateVariant, FindBarData, HelpData, NewFilePromptData, OutlineData,
-    OutlineItem, OverlayData, PaletteBox, PaletteData, SIDEBAR_MIN_WIDTH, SidebarRow, help_box,
-    palette_box, sidebar_width, sidebar_width_sized, visible_window,
+    OutlineItem, OverlayData, PaletteBox, PaletteData, SIDEBAR_MIN_WIDTH, SidebarRow, SidebarSheet,
+    help_box, palette_box, sidebar_split, sidebar_width, sidebar_width_sized, visible_window,
 };
 
 pub use tabs::{TabHit, TabItem, TabSlot, tab_hit, tab_layout};

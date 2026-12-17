@@ -195,9 +195,10 @@ palette/outline/find bar still wins).
 | `Alt+Left` / `Alt+Right` | Previous / next tab, wrapping |
 | `Ctrl+N` | Open the new-file prompt (prefilled `<explorer-root>/untitled.md`, or `./untitled.md` unwired); Enter creates and binds the file, Esc cancels |
 | `F1` | Open the help overlay (static keymap). While open: Esc closes, arrows/PgUp/PgDn/Home/End page, `Ctrl+P`/`Ctrl+F`/`Ctrl+N`/`Ctrl+O` close it and open that overlay |
-| `Ctrl+E` | Toggle explorer sidebar (ends on document focus) |
+| `Ctrl+E` / `Ctrl+B` / `Cmd+B` | Toggle explorer sidebar (ends on document focus). `Cmd+B` needs a terminal speaking the kitty keyboard protocol (kitty, Ghostty, WezTerm, recent iTerm2) that passes the Cmd key through; `Ctrl+B` works everywhere |
 | `Ctrl+P` | Open fuzzy palette |
 | `Ctrl+O` | Open document outline picker (Esc closes it) |
+| `Ctrl+G` | Switch the sidebar between the file tree and the commit list (git). First use loads the log on a background worker; nothing runs at launch |
 | `Ctrl+F` | Open the inline find bar (focuses the document) |
 | `Ctrl+T` | Toggle task marker under the cursor |
 | `Alt+Enter` | Copy link/image destination under the cursor |
@@ -488,3 +489,28 @@ Wave-2 notes (typed coordinates & shared geometry):
   in normal and modal dispatch alike, preserving the pre-wave-1
   behaviour. Key releases never reach the app (the terminal backend
   drops them).
+
+### Source control (`Ctrl+G`)
+
+The sidebar ends in a **pinned bottom bar** (terminals with at least 10
+sidebar rows). In the file tree it is the **Source Control** button;
+`Ctrl+G` or a click on it swaps the tree for the Source Control view: a
+**Changes** list (working-tree files with the directory dimmed and
+`+added −removed` right-aligned, `U` = untracked) with the **Graph** bar
+pinned beneath it. Opening the Graph (`g` or a click) grows a **bottom
+sheet upward** from that bar: commits newest first, two lines each (subject
+with branch labels and `✦` for agent/bot commits, then `hash · author ·
+date`), joined by a rail. The Changes list and the Graph sheet **scroll
+independently** (wheel over either; `Tab` switches keyboard focus). The
+sidebar is resizable by dragging its divider (grab zone: the line plus the two blank columns left of it, on any sidebar row; terminals that report drags as plain motion work too), or from the keyboard with `<` / `>` (or `Ctrl+Left`/`Ctrl+Right`) while it is focused.
+
+While it is focused: `Up`/`Down`/`PageUp`/`PageDown`/`Home`/`End` move in
+the active list; `Enter` (or a click) expands/collapses a commit inline to
+its changed files, or opens a file's unified diff in a **read-only,
+unbound tab** (highlighted with the `diff` syntax); `Left` collapses a
+commit; `Load more…` pages further back; `r` refreshes; `Esc` focuses the
+document; clicking the `Source Control` header or `Ctrl+G` returns to the
+file tree. Git runs only on a lazily spawned worker thread after the first
+open (working status every time, the log once); failures (not a repo, no
+`git`) show in the status line. Staging and committing are not part of the
+viewer.

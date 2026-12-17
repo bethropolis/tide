@@ -171,7 +171,9 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         // the open document is parked (edits and undo intact) and the
         // new file starts from an empty buffer. Save As on an unnamed
         // buffer rebinds the live buffer instead.
-        if state.kind == NewFilePromptKind::New && self.path.is_some() {
+        if state.kind == NewFilePromptKind::New
+            && (self.path.is_some() || self.virtual_title.is_some())
+        {
             self.park_active_into_new_tab();
             self.replace_buffer_contents("")?;
             self.history = tide_history::History::new();
@@ -186,6 +188,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         }
         self.session.open(target.clone());
         self.path = Some(target.clone());
+        self.virtual_title = None;
         let byte_len = self.buffer.byte_len();
         let max_markdown_bytes = self.config.editor.max_markdown_bytes;
         self.over_markdown_limit =

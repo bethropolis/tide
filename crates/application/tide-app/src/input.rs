@@ -302,7 +302,9 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         }
         let ctrl = key.modifiers.control();
         if let KeyCode::Char(c) = key.code {
-            if ctrl && c.eq_ignore_ascii_case(&'e') {
+            if (ctrl && (c.eq_ignore_ascii_case(&'e') || c.eq_ignore_ascii_case(&'b')))
+                || (key.modifiers.super_key() && c.eq_ignore_ascii_case(&'b'))
+            {
                 self.show_explorer = !self.show_explorer;
                 self.reflow_sidebar();
                 // Toggling the sidebar always ends on document
@@ -316,6 +318,9 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                     self.clamp_explorer_selected();
                 }
                 return Ok(Action::Redraw);
+            }
+            if ctrl && c.eq_ignore_ascii_case(&'g') {
+                return Ok(self.toggle_commits_view());
             }
             if ctrl && c.eq_ignore_ascii_case(&'p') {
                 self.open_palette();
@@ -368,6 +373,10 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         if self.focus == PaneFocus::Explorer {
             if key.modifiers.alt() && key.code == KeyCode::Enter {
                 return Ok(self.copy_link_destination());
+            }
+            if ctrl && matches!(key.code, KeyCode::Left | KeyCode::Right) {
+                self.resize_sidebar_by(if key.code == KeyCode::Left { -2 } else { 2 });
+                return Ok(Action::Redraw);
             }
             if let Some(action) = global_ctrl_action(key) {
                 return self.execute_document_action(action);

@@ -172,6 +172,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                                     is_dir: false,
                                     is_active: false,
                                     is_modified: false,
+                                    ..SidebarRow::default()
                                 };
                             }
                             let is_active = active_path.as_deref() == Some(entry.path.as_path());
@@ -224,6 +225,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                                 is_dir: entry.is_dir,
                                 is_active,
                                 is_modified,
+                                ..SidebarRow::default()
                             }
                         })
                         .collect();
@@ -268,7 +270,20 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             },
             None => String::new(),
         };
-        let sidebar_scroll = self.effective_explorer_scroll(self.visible_explorer_entries().len());
+        let mut sidebar_scroll =
+            self.effective_explorer_scroll(self.visible_explorer_entries().len());
+        let sidebar_visible = !sidebar.is_empty();
+        let mut sidebar = sidebar;
+        let mut sidebar_selected = sidebar_selected;
+        let mut sidebar_header = sidebar_header;
+        if !sidebar.is_empty()
+            && let Some((rows, selected, header, scroll)) = self.vcs_sidebar()
+        {
+            sidebar = rows;
+            sidebar_selected = selected;
+            sidebar_header = header;
+            sidebar_scroll = scroll;
+        }
         let outline = self.outline.as_ref().map(|state| OutlineData {
             items: state.items.clone(),
             selected: state.selected,
@@ -316,6 +331,11 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             empty_state,
             help,
             tabs: self.tab_items(),
+            sidebar_sheet: if sidebar_visible {
+                self.vcs_sheet()
+            } else {
+                None
+            },
         }
     }
 
@@ -422,6 +442,9 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     }
 
     fn plain_syntax_hint(&self) -> Option<String> {
+        if self.virtual_title.is_some() {
+            return Some("diff".to_owned());
+        }
         let path = self.path.as_deref()?;
         let name = path.file_name()?.to_str()?;
         let suffix = path.extension().and_then(|ext| ext.to_str());
@@ -1522,6 +1545,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             .path
             .as_deref()
             .map(|p| p.display().to_string())
+            .or_else(|| self.virtual_title.clone())
             .unwrap_or_else(|| "[No Name]".to_owned());
         let modified = if self.is_modified() { " [+]" } else { "" };
         // Persistent hint for an over-limit Markdown file opened in
@@ -1884,7 +1908,7 @@ fn truncate_to_display_width(text: &str, max_width: usize) -> String {
 /// `tide_theme::style_name`. Git dotfiles (`.gitignore` and kin,
 /// which have no extension) fall through to `icon_git` once the
 /// extension rules miss.
-fn icon_style_for(path: &Path) -> &'static str {
+pub(crate) fn icon_style_for(path: &Path) -> &'static str {
     let extension = path
         .extension()
         .map(|ext| ext.to_string_lossy().to_lowercase());

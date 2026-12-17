@@ -636,6 +636,69 @@ fn pump_dir_listings(
     applied
 }
 
+/// Channel state for the commit/diff viewer worker. Everything is
+/// `None`/empty until the user first opens the viewer: the worker
+/// thread (and therefore every `git` process) spawns on the first
+/// forwarded request, never at launch.
+#[derive(Default)]
+struct VcsPump {
+    request_tx: Option<Sender<tide_bootstrap::VcsRequest>>,
+    result_rx: Option<Receiver<tide_bootstrap::VcsResponse>>,
+    pending: VecDeque<tide_bootstrap::VcsRequest>,
+}
+
+impl VcsPump {
+    /// Forwards queued requests (spawning the worker on first use),
+    /// then applies every result already back. Returns whether any
+    /// result changed the app. Requests that fail to send (worker
+    /// died) wait in `pending` for a respawn on the next pump.
+    fn pump(&mut self, app: &mut tide_bootstrap::EditorApp, root: &Path) -> bool {
+        self.pending.extend(app.drain_vcs_requests());
+        if self.pending.is_empty() && self.result_rx.is_none() {
+            return false;
+        }
+        if !self.pending.is_empty() && self.request_tx.is_none() {
+            let (new_request_tx, request_rx) = std::sync::mpsc::channel();
+            let (result_tx, new_result_rx) = std::sync::mpsc::channel();
+            let provider = tide_bootstrap::vcs_provider(root.to_path_buf());
+            std::thread::spawn(move || {
+                tide_bootstrap::vcs_worker_loop(request_rx, result_tx, provider);
+            });
+            self.request_tx = Some(new_request_tx);
+            self.result_rx = Some(new_result_rx);
+        }
+        if let Some(sender) = self.request_tx.as_ref() {
+            while let Some(request) = self.pending.pop_front() {
+                if let Err(error) = sender.send(request) {
+                    self.pending.push_front(error.0);
+                    self.request_tx = None;
+                    self.result_rx = None;
+                    break;
+                }
+            }
+        }
+        let mut applied = false;
+        let mut disconnected = false;
+        if let Some(receiver) = self.result_rx.as_ref() {
+            loop {
+                match receiver.try_recv() {
+                    Ok(response) => applied |= app.apply_vcs_response(response),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnected {
+            self.request_tx = None;
+            self.result_rx = None;
+        }
+        applied
+    }
+}
+
 /// Drains the app's render outbox into the worker channel,
 /// spawning the single render worker on first use (lazy spawn: no
 /// thread until a request is actually queued — the app only queues
@@ -1169,6 +1232,8 @@ fn run(
     // Requests handed to the badge worker but not yet answered, so
     // a worker death can requeue them instead of wedging their keys.
     let mut badge_sent: VecDeque<tide_bootstrap::BadgeRequest> = VecDeque::new();
+    // Commit/diff viewer worker (lazy: inert until the first `Ctrl+G`).
+    let mut vcs_pump = VcsPump::default();
     // First-seen time of the pending (debounced) watcher batch.
     let mut watcher_pending_since: Option<Instant> = None;
 
@@ -1223,6 +1288,9 @@ fn run(
             &mut badge_sent,
             &badge_config,
         ) {
+            redraw_gate.note_action(Action::Redraw);
+        }
+        if vcs_pump.pump(&mut app, &watch_root) {
             redraw_gate.note_action(Action::Redraw);
         }
         // Palette-index pump, point (a) (doc §3.2): same loop
@@ -1474,6 +1542,9 @@ fn run(
             &mut badge_sent,
             &badge_config,
         ) {
+            redraw_gate.note_action(Action::Redraw);
+        }
+        if vcs_pump.pump(&mut app, &watch_root) {
             redraw_gate.note_action(Action::Redraw);
         }
         // Palette-index pump, point (b) (doc §3.2): apply batches

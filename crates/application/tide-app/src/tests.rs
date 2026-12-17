@@ -4030,15 +4030,16 @@ fn explorer_wheel_scrolls_offset_without_moving_selection() {
     assert_eq!(app.view().overlay.sidebar_selected, 0);
 
     // A taller terminal fits more entries: resize clamps the
-    // stored offset to the new last page (20 - 15 = 5; the sidebar
-    // starts at `pane_top`, one row above the editor body).
+    // stored offset to the new last page (20 - 14 = 6; the sidebar
+    // starts at `pane_top`, one row above the editor body, and its
+    // bottom row is the pinned Source Control bar).
     app.handle_event(TerminalEvent::Resize {
         width: 40,
         height: 20,
     })
     .expect("resize");
-    assert_eq!(app.explorer_scroll_offset(), 5);
-    assert_eq!(app.view().overlay.sidebar_scroll, 5);
+    assert_eq!(app.explorer_scroll_offset(), 6);
+    assert_eq!(app.view().overlay.sidebar_scroll, 6);
 }
 
 #[test]

@@ -27,6 +27,8 @@ tide_terminal_crossterm = { workspace = true }
 tide_render_ratatui = { workspace = true }
 tide_search_nucleo = { workspace = true }
 tide_syntax_syntect = { workspace = true }
+tide_vcs_api = { workspace = true }
+tide_vcs_git = { workspace = true }
 tide_vfs_std = { workspace = true }
 tide_walker_ignore = { workspace = true }
 tide_watch_api = { workspace = true }

@@ -32,6 +32,8 @@ const MAX_LABEL_CELLS: usize = 24;
 /// A parked (non-live) document.
 pub(crate) struct TabSnapshot {
     pub(crate) path: Option<PathBuf>,
+    /// Title of a virtual (diff) tab; `None` for file tabs.
+    pub(crate) virtual_title: Option<String>,
     pub(crate) text: String,
     pub(crate) history: History,
     pub(crate) cursor: usize,
@@ -58,6 +60,11 @@ fn tab_label(path: Option<&Path>) -> String {
         .and_then(|p| p.file_name())
         .and_then(|n| n.to_str())
         .unwrap_or("[No Name]");
+    elide_label(name)
+}
+
+/// `name` elided to [`MAX_LABEL_CELLS`] cells.
+fn elide_label(name: &str) -> String {
     let mut out = String::new();
     let mut width = 0;
     let too_long = tide_text::display_width(name) > MAX_LABEL_CELLS;
@@ -119,6 +126,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         self.end_edit_group();
         TabSnapshot {
             path: self.path.clone(),
+            virtual_title: self.virtual_title.clone(),
             text: self.buffer.text(),
             history: std::mem::replace(&mut self.history, History::new()),
             cursor: self.cursor,
@@ -217,6 +225,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         self.palette = None;
         self.newfile = None;
         self.path = snapshot.path;
+        self.virtual_title = snapshot.virtual_title;
         self.file_kind = snapshot.file_kind;
         self.read_only = snapshot.read_only;
         self.over_markdown_limit = snapshot.over_markdown_limit;
@@ -257,11 +266,22 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             .iter()
             .enumerate()
             .map(|(index, tab)| {
-                let (path, dirty) = match tab {
-                    Some(snapshot) => (snapshot.path.as_deref(), snapshot.modified()),
-                    None => (self.path.as_deref(), self.is_modified()),
+                let (path, title, dirty) = match tab {
+                    Some(snapshot) => (
+                        snapshot.path.as_deref(),
+                        snapshot.virtual_title.as_deref(),
+                        snapshot.modified(),
+                    ),
+                    None => (
+                        self.path.as_deref(),
+                        self.virtual_title.as_deref(),
+                        self.is_modified(),
+                    ),
                 };
-                let label = tab_label(path);
+                let label = match title {
+                    Some(title) => elide_label(title),
+                    None => tab_label(path),
+                };
                 TabItem {
                     label_width: tide_text::display_width(&label),
                     label,

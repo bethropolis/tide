@@ -31,6 +31,8 @@ members = [
     "crates/features/tide-search-nucleo",
     "crates/features/tide-syntax-api",
     "crates/features/tide-syntax-syntect",
+    "crates/features/tide-vcs-api",
+    "crates/features/tide-vcs-git",
     "crates/platform/tide-terminal-api",
     "crates/platform/tide-terminal-crossterm",
     "crates/platform/tide-watch-api",
@@ -73,17 +75,19 @@ toml = "1"
 toml_edit = "0.25"
 thiserror = "2"
 anyhow = "1"
-tracing = "0.1"
+# No `attributes`: nothing uses `#[instrument]`, so the proc-macro crate is not built.
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 notify = "9"
 arboard = { version = "3", default-features = false }
 usage_rs = { package = "usage-rs", version = "7" }
 dhat = "0.3"
-criterion = "0.5"
+# Dev-only benches: no rayon/plotters/HTML reports, just the cargo bench harness.
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
 unicode_segmentation = { package = "unicode-segmentation", version = "1.14" }
 unicode_width = { package = "unicode-width", version = "0.2" }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
-resvg = { version = "0.51", default-features = false, features = ["text", "system-fonts", "raster-images", "svgz"] }
+resvg = { version = "0.51", default-features = false, features = ["text", "system-fonts", "raster-images"] }
 # Streaming gzip for capped SVGZ decompression (tide-image, svg feature).
 flate2 = "1"
 tide_app = { package = "tide-app", path = "crates/application/tide-app" }
@@ -112,6 +116,8 @@ tide_search_api = { package = "tide-search-api", path = "crates/features/tide-se
 tide_search_nucleo = { package = "tide-search-nucleo", path = "crates/features/tide-search-nucleo" }
 tide_syntax_api = { package = "tide-syntax-api", path = "crates/features/tide-syntax-api" }
 tide_syntax_syntect = { package = "tide-syntax-syntect", path = "crates/features/tide-syntax-syntect" }
+tide_vcs_api = { package = "tide-vcs-api", path = "crates/features/tide-vcs-api" }
+tide_vcs_git = { package = "tide-vcs-git", path = "crates/features/tide-vcs-git" }
 tide_terminal_api = { package = "tide-terminal-api", path = "crates/platform/tide-terminal-api" }
 tide_terminal_crossterm = { package = "tide-terminal-crossterm", path = "crates/platform/tide-terminal-crossterm" }
 tide_watch_api = { package = "tide-watch-api", path = "crates/platform/tide-watch-api" }

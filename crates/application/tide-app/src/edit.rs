@@ -99,6 +99,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         self.begin_reveal(&path);
         self.session.open(path.clone());
         self.path = Some(path);
+        self.virtual_title = None;
         // Re-derive the file kind from the newly bound path: Markdown
         // clears read-only, code sets it. A Markdown file over
         // `editor.max_markdown_bytes` downgrades to plain Code (and
@@ -200,6 +201,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         self.pending_quit = false;
         self.save_overwrite_armed = false;
         self.path = None;
+        self.virtual_title = None;
         self.file_kind = FileKind::Markdown;
         self.read_only = false;
         self.image_preview = false;

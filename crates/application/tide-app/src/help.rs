@@ -40,6 +40,15 @@ pub(crate) const HELP_ROWS: &[(&str, &str)] = &[
     ("Ctrl+E", "Toggle explorer sidebar"),
     ("Ctrl+P", "Open file (fuzzy palette)"),
     ("Ctrl+O", "Document outline"),
+    (
+        "Ctrl+G",
+        "Source control sidebar (changes, commit graph, diffs)",
+    ),
+    ("Ctrl+B / Cmd+B", "Toggle sidebar (same as Ctrl+E)"),
+    (
+        "< / >",
+        "Narrow / widen sidebar (also Ctrl+Left/Right, or drag the divider)",
+    ),
     ("Ctrl+F", "Find"),
     ("n / N", "Repeat last find, next / previous (Normal)"),
     ("Ctrl+C", "Copy; quit if no selection (2× if unsaved)"),

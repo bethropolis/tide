@@ -389,6 +389,11 @@ pub struct App<B: TextBuffer, P: MarkdownParser> {
     /// never spawns threads: ids are minted here, listing happens in
     /// the worker, results return via `apply_dir_listing`.
     pub(crate) dir_listing_outbox: Vec<DirListingRequest>,
+    /// Commit/diff viewer state (inert until `Ctrl+G`; see `vcs`).
+    pub(crate) vcs: crate::vcs::VcsState,
+    /// Title of the live document when it is a virtual (unbound,
+    /// read-only) diff tab; `None` for ordinary documents.
+    pub(crate) virtual_title: Option<String>,
     /// Next directory-listing request id to mint (starts at 1; 0 is
     /// never valid). Kept monotonic across wholesale tree replacement
     /// (wholesale tree replacement) so a late result for an old tree
@@ -566,6 +571,8 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             help: None,
             last_find_query: None,
             dir_listing_outbox: Vec::new(),
+            vcs: crate::vcs::VcsState::default(),
+            virtual_title: None,
             next_dir_listing_id: 1,
             pending_reveal: None,
             render_outbox: None,

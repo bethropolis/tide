@@ -29,6 +29,10 @@ check_absent 'arboard::' 'tide-clipboard-arboard'
 if grep -R -n --include='*.rs' -E '(^|[^A-Za-z0-9_])tide_badge_curl::' crates/ --exclude-dir=tide-badge-curl --exclude-dir=tide-bootstrap --exclude-dir=tests; then
   echo "Boundary violation: tide_badge_curl:: outside tide-badge-curl/tide-bootstrap (composition root)"; exit 1
 fi
+# tide-vcs-git is the sole git provider, selected only in tide-bootstrap.
+if grep -R -n --include='*.rs' -E '(^|[^A-Za-z0-9_])tide_vcs_git::' crates/ --exclude-dir=tide-vcs-git --exclude-dir=tide-bootstrap --exclude-dir=tests; then
+  echo "Boundary violation: tide_vcs_git:: outside tide-vcs-git/tide-bootstrap (composition root)"; exit 1
+fi
 check_absent 'resvg::' 'tide-image'
 check_absent 'serde_json::' 'tide-badge-curl'
 check_absent 'flate2::' 'tide-image'

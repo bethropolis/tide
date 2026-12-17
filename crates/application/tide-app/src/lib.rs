@@ -46,6 +46,7 @@ mod palette;
 mod session;
 mod tabs;
 mod types;
+mod vcs;
 mod view;
 mod workspace;
 
@@ -85,6 +86,8 @@ mod tests_svg;
 mod tests_tabs;
 #[cfg(test)]
 mod tests_theme_scheme;
+#[cfg(test)]
+mod tests_vcs;
 #[cfg(test)]
 mod tests_windowed;
 #[cfg(test)]

@@ -173,11 +173,18 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             // The sidebar starts at `pane_top`, one row above the body:
             // its header row sits in this gutter band.
             let pane_top = tide_render_model::pane_top(usize::from(self.height));
+            if pane_top > 0 && self.on_divider_grab_zone(column) {
+                self.divider_dragging = true;
+                return Ok(Action::Redraw);
+            }
             if pane_top > 0
                 && usize::from(mouse.row) == pane_top
                 && column < self.sidebar_width().saturating_sub(1)
             {
                 self.focus_explorer();
+                if self.vcs.view != crate::vcs::SidebarView::Files {
+                    return Ok(self.vcs_click(0).unwrap_or(Action::Redraw));
+                }
                 return Ok(Action::Redraw);
             }
             return Ok(Action::None);
@@ -187,7 +194,9 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         // Dragging the divider deliberately does NOT take keyboard
         // focus for the explorer — resizing is a pointer gesture,
         // not a pane switch — so focus/selection/cursor are untouched.
-        if sidebar > 0 && column == sidebar - 1 && row < self.body_rows() {
+        // The grab zone spans every sidebar row (incl. the pinned bar)
+        // and, on spacious layouts, the padding cells beside the line.
+        if sidebar > 0 && self.on_divider_grab_zone(column) && row < self.body_rows() + 1 {
             self.divider_dragging = true;
             return Ok(Action::Redraw);
         }
@@ -201,6 +210,18 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             // cannot occur from a real terminal.
             if row >= tide_render_model::sidebar_rows(usize::from(self.height)) {
                 return Ok(Action::None);
+            }
+            // The Source Control view owns every sidebar row (header
+            // back-button, Changes list, Graph bar and sheet).
+            if self.vcs.view != crate::vcs::SidebarView::Files {
+                return Ok(self.vcs_click(row).unwrap_or(Action::Redraw));
+            }
+            // The pinned bar at the bottom of the file tree opens
+            // Source Control.
+            let (main_rows, sheet_rows) = self.sidebar_split_now();
+            if sheet_rows > 0 && row >= main_rows {
+                self.focus_explorer();
+                return Ok(self.toggle_commits_view());
             }
             // 2) Header row (row 0 draws the tree-root label):
             // focus the explorer, change nothing else.
@@ -403,6 +424,13 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             // (it may scroll out of view — the next keyboard move
             // brings it back via `ensure_explorer_visible`).
             self.focus_explorer();
+            if self.vcs.view != crate::vcs::SidebarView::Files {
+                let row = usize::from(mouse.row)
+                    .saturating_sub(tide_render_model::pane_top(usize::from(self.height)));
+                let pane = self.vcs_pane_at(row);
+                self.vcs_wheel(pane, down, WHEEL_LINES);
+                return Action::Redraw;
+            }
             let len = self.visible_explorer_entries().len();
             if len > 0 {
                 let max_scroll = len.saturating_sub(self.explorer_rows_visible());
@@ -458,11 +486,17 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         {
             return Ok(Action::None);
         }
+        // Some terminals report a held-button drag as plain motion:
+        // while a divider drag is in progress, motion resizes too.
+        if self.divider_dragging {
+            return self.handle_mouse_drag(mouse);
+        }
         let column = usize::from(mouse.column);
         let rows = usize::from(self.height);
         let row = usize::from(mouse.row).saturating_sub(tide_render_model::pane_top(rows));
         let sidebar = self.sidebar_width();
         let hovered = if sidebar == 0
+            || self.vcs.view != crate::vcs::SidebarView::Files
             || column >= sidebar
             || usize::from(mouse.row) < tide_render_model::pane_top(rows)
             || row == 0

@@ -29,6 +29,7 @@ tide_search_api = { workspace = true }
 tide_explorer = { workspace = true }
 tide_config_model = { workspace = true }
 tide_theme = { workspace = true }
+tide_vcs_api = { workspace = true }
 thiserror = { workspace = true }
 
 [[bench]]
