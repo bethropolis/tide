@@ -228,6 +228,12 @@ pub struct HeightIndex {
     /// misaligned range; `None` when it found the document aligned
     /// (the common case — no clone is retained).
     sanitized: Option<Box<Document>>,
+    /// Markdown mode only: per-block table column widths computed once
+    /// at build time (they were rescanned on every window layout —
+    /// the hull plus each refined unit). Keyed on revision, block count
+    /// and `tab_width` (see `table_widths`); excluded from `PartialEq`.
+    table_widths: Option<std::sync::Arc<Vec<Option<usize>>>>,
+    table_tab_width: usize,
 }
 
 /// Value identity of a [`HeightIndex`]: every field except the
@@ -340,6 +346,8 @@ impl HeightIndex {
                 alignment_blocks_ptr: 0,
                 alignment_blocks_len: 0,
                 sanitized: None,
+                table_widths: None,
+                table_tab_width: 0,
             };
         }
         // Same defensive alignment as materialization (see
@@ -414,6 +422,8 @@ impl HeightIndex {
             alignment_blocks_ptr,
             alignment_blocks_len,
             sanitized: sanitized.map(Box::new),
+            table_widths: Some(std::sync::Arc::new(table_widths)),
+            table_tab_width: opts.tab_width,
         }
     }
 
@@ -474,6 +484,28 @@ impl HeightIndex {
             Some(clean) => AlignmentVerdict::Sanitized(clean),
             None => AlignmentVerdict::Aligned,
         }
+    }
+
+    /// The table column widths memoized at build time for `document`
+    /// under `tab_width`; `None` when the memo does not identify it (the
+    /// caller recomputes). Keyed on revision and block count, not on the
+    /// block allocation: the parse cache hands out clones of one parse
+    /// (new allocations, same revision), and the windowed path already
+    /// treats revision as the identity of an index
+    /// ([`HeightIndex::matches`]).
+    pub(crate) fn table_widths(
+        &self,
+        document: &Document,
+        tab_width: usize,
+    ) -> Option<std::sync::Arc<Vec<Option<usize>>>> {
+        if self.key.plain_text
+            || self.revision != document.revision
+            || self.table_tab_width != tab_width
+            || self.alignment_blocks_len != document.blocks.len()
+        {
+            return None;
+        }
+        self.table_widths.clone()
     }
 
     /// Number of layout units (including zero-advance ones). In
@@ -2564,6 +2596,38 @@ mod tests {
                 },
             ],
             "alien misaligned doc still snaps via the fallback scan"
+        );
+    }
+
+    #[test]
+    fn table_widths_are_memoized_at_build_and_keyed_on_the_document() {
+        let source = "| a | bb |\n| - | - |\n| ccc | d |\n\nafter\n";
+        let document = parse(source);
+        let opts = LayoutOptions::new(60);
+        let index = HeightIndex::build(&document, source, &opts, &|_| None);
+        let memo = index
+            .table_widths(&document, opts.tab_width)
+            .expect("memo for the built document");
+        assert_eq!(
+            *memo,
+            crate::tables::table_column_widths(&document, opts.tab_width)
+        );
+        assert!(memo.iter().any(Option::is_some), "the table has widths");
+        // A different tab width or another revision is not identified
+        // by the memo; a clone of the same parse is.
+        assert!(index.table_widths(&document, opts.tab_width + 1).is_none());
+        let clone = document.clone();
+        assert_eq!(index.table_widths(&clone, opts.tab_width), Some(memo));
+        let mut newer = document.clone();
+        newer.revision = Revision(document.revision.0 + 1);
+        assert!(index.table_widths(&newer, opts.tab_width).is_none());
+        let mut plain = LayoutOptions::new(60);
+        plain.plain_text = true;
+        let plain_index = HeightIndex::build(&document, source, &plain, &|_| None);
+        assert!(
+            plain_index
+                .table_widths(&document, plain.tab_width)
+                .is_none()
         );
     }
 }

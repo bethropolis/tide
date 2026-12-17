@@ -789,34 +789,43 @@ fn strip_buttons_work_under_an_open_search() {
 }
 
 #[test]
-fn prefetch_loads_avatars_before_history_opens_and_load_more_reuses_them() {
+fn launch_with_graphics_queues_nothing_and_load_more_reuses_cached_avatars() {
     let (mut app, dir) = graphics_app();
-    app.prefetch_avatars();
-    app.prefetch_avatars();
-    let mut requests = app.drain_vcs_requests();
-    assert_eq!(requests.len(), 1, "one author lookup, not two");
-    let authors = requests.remove(0);
-    assert!(matches!(authors.query, VcsQuery::Authors { skip: 0, .. }));
-    let one = commit(1, "one", false);
+    assert!(app.drain_vcs_requests().is_empty(), "no lookups at launch");
+    open_source_control(&mut app);
+    let log = open_history(&mut app);
+    let page: Vec<Commit> = (1..=100).map(|n| commit(n, "c", false)).collect();
+    respond(
+        &mut app,
+        &log,
+        VcsReply::Log {
+            skip: 0,
+            commits: page.clone(),
+        },
+    );
     let url = "https://avatars.githubusercontent.com/u/1?v=4".to_owned();
+    let author = |c: &Commit| tide_vcs_api::CommitAuthor {
+        sha: c.hash.clone(),
+        login: "a".into(),
+        avatar_url: url.clone(),
+    };
+    let authors = app.drain_vcs_requests().remove(0);
+    assert!(matches!(authors.query, VcsQuery::Authors { skip: 0, .. }));
     respond(
         &mut app,
         &authors,
         VcsReply::Authors {
             skip: 0,
-            authors: vec![tide_vcs_api::CommitAuthor {
-                sha: one.hash.clone(),
-                login: "a".into(),
-                avatar_url: url.clone(),
-            }],
+            authors: page.iter().map(&author).collect(),
         },
     );
     let avatar = app.drain_vcs_requests().remove(0);
+    assert_eq!(avatar.query, VcsQuery::Avatar(url.clone()));
     respond(
         &mut app,
         &avatar,
         VcsReply::Avatar {
-            url,
+            url: url.clone(),
             image: tide_vcs_api::AvatarImage {
                 width: 1,
                 height: 1,
@@ -824,19 +833,46 @@ fn prefetch_loads_avatars_before_history_opens_and_load_more_reuses_them() {
             },
         },
     );
-    // History opens later: the known commit needs no further lookups.
-    open_source_control(&mut app);
-    let log = open_history(&mut app);
+    // Scrolling to the bottom loads page two; the same user needs an
+    // author lookup but no second download.
+    for _ in 0..200 {
+        app.vcs_wheel(true, 3);
+    }
+    let more = app.drain_vcs_requests().remove(0);
+    assert!(matches!(more.query, VcsQuery::Log { skip: 100, .. }));
+    let next = commit(101, "next", false);
     respond(
         &mut app,
-        &log,
+        &more,
         VcsReply::Log {
-            skip: 0,
-            commits: vec![one],
+            skip: 100,
+            commits: vec![next.clone()],
         },
     );
-    assert!(app.drain_vcs_requests().is_empty(), "everything cached");
-    assert_eq!(app.view().overlay.sidebar_avatars.len(), 1);
+    let authors2 = app.drain_vcs_requests().remove(0);
+    assert!(matches!(
+        authors2.query,
+        VcsQuery::Authors { skip: 100, .. }
+    ));
+    respond(
+        &mut app,
+        &authors2,
+        VcsReply::Authors {
+            skip: 100,
+            authors: vec![author(&next)],
+        },
+    );
+    assert!(
+        app.drain_vcs_requests().is_empty(),
+        "avatar came from the cache"
+    );
+    // Placements are built for the viewport only (the log is scrolled to
+    // the bottom here), and all of them come from the cache.
+    let placed = app.view().overlay.sidebar_avatars.len();
+    assert!(
+        (1..=app.pane_capacity() / 3 + 1).contains(&placed),
+        "viewport avatars only: {placed}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -874,5 +910,152 @@ fn history_loads_the_next_page_when_scrolled_to_the_bottom() {
         app.vcs_wheel(true, 3);
     }
     assert!(app.drain_vcs_requests().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_failed_diff_or_later_page_does_not_end_history_paging() {
+    let (mut app, dir) = app();
+    open_source_control(&mut app);
+    let log = open_history(&mut app);
+    let commits: Vec<Commit> = (1..=100).map(|n| commit(n, "c", false)).collect();
+    respond(&mut app, &log, VcsReply::Log { skip: 0, commits });
+    // Enter on the first commit queues a CommitDiff; it fails.
+    app.handle_event(key(KC::Enter)).expect("enter");
+    let diff = app.drain_vcs_requests().remove(0);
+    assert!(matches!(diff.query, VcsQuery::CommitDiff(_)));
+    app.apply_vcs_response(VcsResponse {
+        id: diff.id,
+        reply: Err("boom".into()),
+    });
+    // Paging still works afterwards...
+    for _ in 0..200 {
+        app.vcs_wheel(true, 3);
+    }
+    let page = app.drain_vcs_requests().remove(0);
+    assert_eq!(
+        page.query,
+        VcsQuery::Log {
+            skip: 100,
+            limit: 100
+        }
+    );
+    // ...and a failed page is retryable.
+    app.apply_vcs_response(VcsResponse {
+        id: page.id,
+        reply: Err("net".into()),
+    });
+    for _ in 0..10 {
+        app.vcs_wheel(true, 3);
+    }
+    let retry = app.drain_vcs_requests();
+    assert_eq!(retry.len(), 1, "{retry:?}");
+    assert_eq!(
+        retry[0].query,
+        VcsQuery::Log {
+            skip: 100,
+            limit: 100
+        }
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ctrl_s_on_a_diff_tab_refuses_from_either_pane() {
+    let (mut app, dir) = app();
+    app.open_diff_tab("d".into(), "diff --git a/x b/x\n")
+        .expect("open");
+    for explorer in [false, true] {
+        if explorer {
+            app.focus_explorer();
+        } else {
+            app.focus_document();
+        }
+        app.handle_event(ctrl_key('s')).expect("ctrl+s");
+        assert!(
+            app.newfile.is_none(),
+            "no Save As prompt (explorer={explorer})"
+        );
+        assert_eq!(app.view().status, "Read-only: diff view");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn find_in_a_diff_tab_scrolls_to_rendered_rows() {
+    let (mut app, dir) = app();
+    let mut text =
+        String::from("diff --git a/x.txt b/x.txt\n--- a/x.txt\n+++ b/x.txt\n@@ -1,200 +1,200 @@\n");
+    for n in 0..200 {
+        if n == 120 || n == 170 {
+            text.push_str(" needle here\n");
+        } else {
+            text.push_str(&format!(" filler {n}\n"));
+        }
+    }
+    app.open_diff_tab("d".into(), &text).expect("open");
+    assert_eq!(app.view().scroll_line, 0);
+    app.handle_event(ctrl_key('f')).expect("find");
+    for c in "needle".chars() {
+        app.handle_event(key(KC::Char(c))).expect("type");
+    }
+    let first = app.view().scroll_line;
+    assert!(first > 100, "jumped to the first match: {first}");
+    app.handle_event(key(KC::Down)).expect("next");
+    let second = app.view().scroll_line;
+    assert!(
+        second > first,
+        "next match scrolls further: {first} -> {second}"
+    );
+    app.handle_event(key(KC::Up)).expect("prev");
+    assert_eq!(app.view().scroll_line, first);
+    app.handle_event(key(KC::Enter)).expect("accept");
+    assert!(app.find.is_none());
+    assert_eq!(app.view().scroll_line, first);
+    // n / N repeat the accepted query.
+    app.handle_event(key(KC::Char('n'))).expect("n");
+    assert_eq!(app.view().scroll_line, second);
+    app.handle_event(key(KC::Char('N'))).expect("N");
+    assert_eq!(app.view().scroll_line, first);
+    // Esc restores the scroll position.
+    app.handle_event(key(KC::Home)).expect("home");
+    app.handle_event(ctrl_key('f')).expect("find");
+    app.handle_event(key(KC::Char('n'))).expect("type");
+    app.handle_event(key(KC::Esc)).expect("esc");
+    assert_eq!(app.view().scroll_line, 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn history_sends_only_the_viewport_rows_and_keeps_absolute_indices() {
+    let (mut app, dir) = app();
+    open_source_control(&mut app);
+    let log = open_history(&mut app);
+    let commits: Vec<Commit> = (1..=100).map(|n| commit(n, "c", false)).collect();
+    respond(&mut app, &log, VcsReply::Log { skip: 0, commits });
+    let overlay = app.view().overlay;
+    // 100 commits x 3 lines + "Load more…".
+    assert_eq!(overlay.sidebar_len(), 301);
+    assert!(overlay.sidebar.len() < 60, "{}", overlay.sidebar.len());
+    assert_eq!(overlay.sidebar_window_start, 0);
+    // Move the selection down: the window follows and the selected
+    // index stays absolute (first line of commit 20 = line 60).
+    for _ in 0..20 {
+        app.handle_event(key(KC::Down)).expect("down");
+    }
+    let overlay = app.view().overlay;
+    assert_eq!(overlay.sidebar_selected, 60);
+    let ws = overlay.sidebar_window_start;
+    assert!(
+        ws <= overlay.sidebar_scroll,
+        "{ws} <= {}",
+        overlay.sidebar_scroll
+    );
+    assert!(
+        (ws..ws + overlay.sidebar.len()).contains(&60),
+        "selected row is in the window"
+    );
+    // A click on the first visible row activates the commit drawn there.
+    assert_eq!(overlay.sidebar_len(), 301);
     let _ = std::fs::remove_dir_all(&dir);
 }

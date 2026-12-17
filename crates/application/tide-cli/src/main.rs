@@ -631,31 +631,36 @@ fn pump_dir_listings(
     if disconnected {
         *request_tx = None;
         *result_rx = None;
+        let keep: Vec<u64> = pending.iter().map(|request| request.request_id).collect();
+        app.abandon_dir_listings(&keep);
     }
     forward_dir_listing_requests(app, request_tx, result_rx, pending, root);
+    if request_tx.is_none() && result_rx.is_none() && !app.dir_inflight_is_empty() {
+        // A failed send dropped the worker: whatever it had been given
+        // is lost; only the still-queued requests will be resent.
+        let keep: Vec<u64> = pending.iter().map(|request| request.request_id).collect();
+        app.abandon_dir_listings(&keep);
+    }
     applied
 }
 
-/// Channel state for the commit/diff viewer worker. Everything is
-/// `None`/empty until the user first opens the viewer: the worker
-/// thread (and therefore every `git` process) spawns on the first
-/// forwarded request, never at launch.
+/// One lazily spawned VCS worker thread with its channels. Everything is
+/// `None`/empty until a request is first forwarded to it.
 #[derive(Default)]
-struct VcsPump {
+struct VcsLane {
     request_tx: Option<Sender<tide_bootstrap::VcsRequest>>,
     result_rx: Option<Receiver<tide_bootstrap::VcsResponse>>,
     pending: VecDeque<tide_bootstrap::VcsRequest>,
+    /// Ids sent to this lane's worker and not yet answered.
+    inflight: std::collections::HashSet<u64>,
 }
 
-impl VcsPump {
-    /// Forwards queued requests (spawning the worker on first use),
-    /// then applies every result already back. Returns whether any
-    /// result changed the app. Requests that fail to send (worker
-    /// died) wait in `pending` for a respawn on the next pump.
-    fn pump(&mut self, app: &mut tide_bootstrap::EditorApp, root: &Path) -> bool {
-        self.pending.extend(app.drain_vcs_requests());
+impl VcsLane {
+    /// Sends what is queued (spawning the worker on first use) and
+    /// applies every result already back. Returns `(applied, lost)`.
+    fn flush(&mut self, app: &mut tide_bootstrap::EditorApp, root: &Path) -> (bool, bool) {
         if self.pending.is_empty() && self.result_rx.is_none() {
-            return false;
+            return (false, false);
         }
         if !self.pending.is_empty() && self.request_tx.is_none() {
             let (new_request_tx, request_rx) = std::sync::mpsc::channel();
@@ -667,14 +672,18 @@ impl VcsPump {
             self.request_tx = Some(new_request_tx);
             self.result_rx = Some(new_result_rx);
         }
+        let mut lost = false;
         if let Some(sender) = self.request_tx.as_ref() {
             while let Some(request) = self.pending.pop_front() {
+                let id = request.id;
                 if let Err(error) = sender.send(request) {
                     self.pending.push_front(error.0);
                     self.request_tx = None;
                     self.result_rx = None;
+                    lost = true;
                     break;
                 }
+                self.inflight.insert(id);
             }
         }
         let mut applied = false;
@@ -682,7 +691,10 @@ impl VcsPump {
         if let Some(receiver) = self.result_rx.as_ref() {
             loop {
                 match receiver.try_recv() {
-                    Ok(response) => applied |= app.apply_vcs_response(response),
+                    Ok(response) => {
+                        self.inflight.remove(&response.id);
+                        applied |= app.apply_vcs_response(response);
+                    }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
                         disconnected = true;
@@ -694,6 +706,129 @@ impl VcsPump {
         if disconnected {
             self.request_tx = None;
             self.result_rx = None;
+            lost = true;
+        }
+        if lost {
+            self.inflight.clear();
+        }
+        (applied, lost)
+    }
+}
+
+/// Channel state for the commit/diff viewer. Two workers: `git` runs
+/// status, log and diffs; `cosmetic` runs author lookups and avatar
+/// downloads, so a slow network call never delays a diff. Neither
+/// thread (nor any `git`/`curl` process) exists until its first request.
+#[derive(Default)]
+struct VcsPump {
+    git: VcsLane,
+    cosmetic: VcsLane,
+}
+
+impl VcsPump {
+    /// Routes queued requests to their lane and applies every result
+    /// already back. Returns whether any result changed the app.
+    /// Requests that fail to send (worker died) wait in `pending` for a
+    /// respawn on the next pump.
+    fn pump(&mut self, app: &mut tide_bootstrap::EditorApp, root: &Path) -> bool {
+        for request in app.drain_vcs_requests() {
+            if tide_bootstrap::vcs_request_is_cosmetic(&request) {
+                self.cosmetic.pending.push_back(request);
+            } else {
+                self.git.pending.push_back(request);
+            }
+        }
+        let (mut applied, git_lost) = self.git.flush(app, root);
+        let (cosmetic_applied, cosmetic_lost) = self.cosmetic.flush(app, root);
+        applied |= cosmetic_applied;
+        if git_lost || cosmetic_lost {
+            // Requests sent to a dead worker are gone; keep what is
+            // still queued (any lane) and what the surviving lane has
+            // in flight.
+            let mut keep: Vec<u64> = self
+                .git
+                .pending
+                .iter()
+                .chain(self.cosmetic.pending.iter())
+                .map(|request| request.id)
+                .collect();
+            keep.extend(self.git.inflight.iter().copied());
+            keep.extend(self.cosmetic.inflight.iter().copied());
+            app.abandon_vcs_requests(&keep);
+            applied = true;
+        }
+        applied
+    }
+}
+
+/// Channel state for the syntax-highlight worker (lazy: spawned on the
+/// first queued request, like the other workers).
+#[derive(Default)]
+struct HighlightPump {
+    request_tx: Option<Sender<tide_bootstrap::HighlightRequest>>,
+    result_rx: Option<
+        Receiver<(
+            tide_bootstrap::HighlightRequest,
+            tide_bootstrap::HighlightResult,
+        )>,
+    >,
+    pending: Option<tide_bootstrap::HighlightRequest>,
+}
+
+impl HighlightPump {
+    /// Forwards the queued request (spawning the worker on first use) and
+    /// applies every result already back. Returns whether the view changed.
+    fn pump(&mut self, app: &mut tide_bootstrap::EditorApp) -> bool {
+        if let Some(request) = app.drain_highlight_request() {
+            self.pending = Some(request);
+        }
+        if self.pending.is_none() && self.result_rx.is_none() {
+            return false;
+        }
+        if self.pending.is_some() && self.request_tx.is_none() {
+            let (new_request_tx, request_rx) = std::sync::mpsc::channel();
+            let (result_tx, new_result_rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                tide_bootstrap::highlight_worker_loop(request_rx, result_tx);
+            });
+            self.request_tx = Some(new_request_tx);
+            self.result_rx = Some(new_result_rx);
+        }
+        let mut lost = false;
+        if let Some(sender) = self.request_tx.as_ref()
+            && let Some(request) = self.pending.take()
+            && let Err(error) = sender.send(request)
+        {
+            // Worker gone: whatever it held is lost; stay plain.
+            let _ = error;
+            self.request_tx = None;
+            self.result_rx = None;
+            lost = true;
+        }
+        let mut applied = false;
+        if let Some(receiver) = self.result_rx.as_ref() {
+            loop {
+                match receiver.try_recv() {
+                    Ok((request, result)) => match app.apply_highlight_result(&request, result) {
+                        Ok(changed) => applied |= changed,
+                        Err(error) => {
+                            tracing::warn!(error = %error, "highlight apply failed (continuing)");
+                            applied = true;
+                        }
+                    },
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        self.request_tx = None;
+                        self.result_rx = None;
+                        lost = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if lost {
+            app.abandon_highlight();
+            applied = true;
         }
         applied
     }
@@ -702,7 +837,7 @@ impl VcsPump {
 /// Drains the app's render outbox into the worker channel,
 /// spawning the single render worker on first use (lazy spawn: no
 /// thread until a request is actually queued — the app only queues
-/// at ≥512 KiB with the composition root's opt-in). Unlike
+/// at ≥4 MiB with the composition root's opt-in). Unlike
 /// listings the slot is depth-1 `Option`: a newer queued request
 /// replaces an unsent one (losing a superseded request is the
 /// point, off-thread doc §3.4). A request that fails to send
@@ -953,6 +1088,9 @@ enum IndexMsg {
 const INDEX_BATCH_SIZE: usize = 1024;
 /// Check for worker results promptly while an open palette is loading.
 const INDEX_POLL_INTERVAL: Duration = Duration::from_millis(16);
+/// Poll interval while any worker result is due (render, listing, git,
+/// badge): results show up within a few ms of completing.
+const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(8);
 
 /// Owns the palette-index worker lifecycle (doc §3.2): the
 /// generation counter, the worker's cancel flag, and its result
@@ -1235,7 +1373,7 @@ fn run(
     let mut badge_sent: VecDeque<tide_bootstrap::BadgeRequest> = VecDeque::new();
     // Commit/diff viewer worker (lazy: inert until the first `Ctrl+G`).
     let mut vcs_pump = VcsPump::default();
-    let mut avatars_prefetched = false;
+    let mut highlight_pump = HighlightPump::default();
     // First-seen time of the pending (debounced) watcher batch.
     let mut watcher_pending_since: Option<Instant> = None;
 
@@ -1293,6 +1431,9 @@ fn run(
             redraw_gate.note_action(Action::Redraw);
         }
         if vcs_pump.pump(&mut app, &watch_root) {
+            redraw_gate.note_action(Action::Redraw);
+        }
+        if highlight_pump.pump(&mut app) {
             redraw_gate.note_action(Action::Redraw);
         }
         // Palette-index pump, point (a) (doc §3.2): same loop
@@ -1384,11 +1525,6 @@ fn run(
                 watcher_ready = Some(spawn_watcher_setup(watch_root.clone(), target));
             }
             palette_index.ensure_started(&mut app, &watch_root);
-            // Avatars load in the background so History opens warm.
-            if !avatars_prefetched {
-                avatars_prefetched = true;
-                app.prefetch_avatars();
-            }
         }
 
         // Poll with a timeout so worker and watcher events are drained promptly
@@ -1405,7 +1541,11 @@ fn run(
         let mut first_poll = true;
         while handled < MAX_EVENTS_PER_FRAME {
             let timeout = if first_poll {
-                if app.is_palette_open() && palette_index.receiver.is_some() {
+                if app.has_inflight_work() || !badge_sent.is_empty() {
+                    // Worker results are only noticed between polls: poll
+                    // quickly while any are due, idle at 200 ms otherwise.
+                    WORKER_POLL_INTERVAL
+                } else if app.is_palette_open() && palette_index.receiver.is_some() {
                     INDEX_POLL_INTERVAL
                 } else {
                     Duration::from_millis(200)
@@ -1562,6 +1702,9 @@ fn run(
             redraw_gate.note_action(Action::Redraw);
         }
         if vcs_pump.pump(&mut app, &watch_root) {
+            redraw_gate.note_action(Action::Redraw);
+        }
+        if highlight_pump.pump(&mut app) {
             redraw_gate.note_action(Action::Redraw);
         }
         // Palette-index pump, point (b) (doc §3.2): apply batches
@@ -2249,7 +2392,7 @@ mod tests {
     #[test]
     fn render_pump_spawns_worker_on_first_request_and_applies() {
         // End-to-end slice-2/3 path: the production composition
-        // root opts into offload, a keystroke on a ≥512 KiB
+        // root opts into offload, a keystroke on a ≥4 MiB
         // Markdown doc queues a render, and the pump lazily spawns
         // the single worker thread, applies its result, and arms.
         // §3.5 slice 3 removed the image gate: the DEFAULT config
@@ -2263,7 +2406,7 @@ mod tests {
         let mut source = String::from(
             "# Title\n\n![x](https://badges.example.com/badge/build-passing-green)\n\n",
         );
-        while source.len() < 600 * 1024 {
+        while source.len() < 4 * 1024 * 1024 + 100 * 1024 {
             source.push_str("some words here\n");
         }
         std::fs::write(&doc, &source).expect("seed big doc");
@@ -2733,6 +2876,47 @@ mod tests {
         assert!(
             message.contains("tab_width"),
             "error must name the field: {message}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_dead_git_worker_stops_the_fast_poll_and_loading_state() {
+        use std::sync::mpsc::channel;
+        let dir = std::env::temp_dir().join(format!("tide-deadvcs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(dir.join("a.md"), "# a\n").expect("write");
+        let mut app = tide_bootstrap::build_app(Some(dir.clone()), 80, 24).expect("build app");
+        assert!(!app.has_inflight_work(), "idle at launch");
+        // Ctrl+G queues the working-tree status request.
+        app.handle_event(tide_terminal_api::TerminalEvent::Key(
+            tide_terminal_api::KeyEvent::press(
+                tide_terminal_api::KeyCode::Char('g'),
+                tide_terminal_api::Modifiers::from_bits(0)
+                    .union(tide_terminal_api::Modifiers::CONTROL),
+            ),
+        ))
+        .expect("ctrl+g");
+        assert!(app.has_inflight_work(), "a git request is awaited");
+
+        // The request was sent to a worker that then died: its result
+        // channel reports disconnection and nothing is queued for a
+        // respawn, so the app must stop waiting for it.
+        let sent = app.drain_vcs_requests();
+        assert_eq!(sent.len(), 1);
+        let (tx, rx) = channel::<tide_bootstrap::VcsResponse>();
+        drop(tx);
+        let mut pump = VcsPump {
+            git: VcsLane {
+                result_rx: Some(rx),
+                ..VcsLane::default()
+            },
+            ..VcsPump::default()
+        };
+        pump.pump(&mut app, &dir);
+        assert!(
+            !app.has_inflight_work(),
+            "nothing awaited after the worker died"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

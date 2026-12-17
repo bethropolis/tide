@@ -13,8 +13,16 @@ use tide_markdown_api::{CachingParser, MarkdownParser, Revision, SourceFingerpri
 use tide_markdown_pulldown::PulldownParser;
 use tide_terminal_api::{KeyCode, KeyEvent, Modifiers, TerminalEvent};
 
+/// Bytes in one generated block (see `generated_doc`).
+const BLOCK_BYTES: usize = 138;
+
+/// Blocks needed for a document of about `mib` MiB (labels are real sizes).
+const fn blocks_for_mib_x10(mib_x10: usize) -> usize {
+    mib_x10 * 1024 * 1024 / 10 / BLOCK_BYTES
+}
+
 fn generated_doc(paragraphs: usize) -> String {
-    // ~90 bytes/paragraph incl. heading/list/table variety so parse
+    // 138 bytes per block incl. heading/list/table variety so parse
     // and layout both do representative work.
     let block = "# Heading\n\nSome prose with **bold** and a [link](https://example.com) \
                  plus `code`.\n\n- item one\n- item two\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n";
@@ -27,7 +35,11 @@ fn key(code: KeyCode) -> TerminalEvent {
 
 fn bench_insert(c: &mut Criterion) {
     let mut group = c.benchmark_group("insert_char_refresh");
-    for (label, paragraphs) in [("0.5MB", 6_000), ("2.5MB", 30_000), ("10MB", 120_000)] {
+    for (label, paragraphs) in [
+        ("0.5MiB", blocks_for_mib_x10(5)),
+        ("2.5MiB", blocks_for_mib_x10(25)),
+        ("10MiB", blocks_for_mib_x10(100)),
+    ] {
         let source = generated_doc(paragraphs);
         let mut app = App::new(
             CropBuffer::from_text(&source),
@@ -60,7 +72,10 @@ fn bench_insert(c: &mut Criterion) {
 // integration test (`tests_render_offload`/pump test), not this leg.
 fn bench_insert_offloaded(c: &mut Criterion) {
     let mut group = c.benchmark_group("insert_char_refresh_offloaded_ui");
-    for (label, paragraphs) in [("0.5MB", 6_000), ("2.5MB", 30_000), ("10MB", 120_000)] {
+    for (label, paragraphs) in [
+        ("5MiB", blocks_for_mib_x10(50)),
+        ("10MiB", blocks_for_mib_x10(100)),
+    ] {
         let source = generated_doc(paragraphs);
         let mut app = App::new(
             CropBuffer::from_text(&source),
@@ -83,7 +98,10 @@ fn bench_insert_offloaded(c: &mut Criterion) {
 
 fn bench_cursor_down(c: &mut Criterion) {
     let mut group = c.benchmark_group("cursor_down_refresh");
-    for (label, paragraphs) in [("0.5MB", 6_000), ("2.5MB", 30_000)] {
+    for (label, paragraphs) in [
+        ("0.5MiB", blocks_for_mib_x10(5)),
+        ("2.5MiB", blocks_for_mib_x10(25)),
+    ] {
         let source = generated_doc(paragraphs);
         let mut app = App::new(
             CropBuffer::from_text(&source),
@@ -147,7 +165,10 @@ fn bench_cursor_down(c: &mut Criterion) {
 //   i.e. exactly the parse a one-byte mid-document keystroke pays
 //   today and the number incremental reparse (2d) would eliminate.
 
-const SLICE0_SIZES: [(&str, usize); 2] = [("0.5MB", 6_000), ("2.5MB", 30_000)];
+const SLICE0_SIZES: [(&str, usize); 2] = [
+    ("0.5MiB", blocks_for_mib_x10(5)),
+    ("2.5MiB", blocks_for_mib_x10(25)),
+];
 
 fn bench_parse_direct(c: &mut Criterion) {
     let mut group = c.benchmark_group("parse_direct");

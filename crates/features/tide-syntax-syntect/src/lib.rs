@@ -18,7 +18,7 @@ mod typescript;
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use syntect::parsing::{ParseState, ScopeStack, SyntaxSet};
 use tide_syntax_api::{ByteOffset, HighlightedSpan, SourceRange, SyntaxHighlighter, style};
@@ -46,7 +46,7 @@ const MAX_CACHE_ENTRIES: usize = 64;
 /// that costs hit rate, never correctness.
 type CacheKey = (u64, Option<String>);
 
-type HighlightCache = HashMap<CacheKey, Vec<HighlightedSpan>>;
+type HighlightCache = HashMap<CacheKey, Arc<[HighlightedSpan]>>;
 
 /// Syntax highlighter backed by the `syntect` crate's bundled
 /// default syntaxes.
@@ -121,7 +121,7 @@ impl SyntectHighlighter {
             language_hint
         };
         let Some(syntax) = find_syntax(set, hint) else {
-            return self.highlight_plain(source);
+            return self.highlight_plain(source).to_vec();
         };
 
         let mut parse_state = ParseState::new(syntax);
@@ -149,10 +149,10 @@ impl SyntectHighlighter {
 }
 
 impl SyntaxHighlighter for SyntectHighlighter {
-    fn highlight(&self, source: &str, language_hint: Option<&str>) -> Vec<HighlightedSpan> {
+    fn highlight(&self, source: &str, language_hint: Option<&str>) -> Arc<[HighlightedSpan]> {
         // Empty source yields no spans and is not cached.
         if source.is_empty() {
-            return Vec::new();
+            return Arc::from(Vec::new());
         }
         let key = cache_key(source, language_hint);
         {
@@ -164,12 +164,13 @@ impl SyntaxHighlighter for SyntectHighlighter {
         // Compute without holding the lock (fresh `ParseState` etc.
         // inside), so concurrent misses compute in parallel and a
         // slow parse never blocks cache readers.
-        let spans = self.highlight_uncached(source, language_hint);
+        let spans: Arc<[HighlightedSpan]> =
+            Arc::from(self.highlight_uncached(source, language_hint));
         let mut cache = self.lock_cache();
         if cache.len() >= MAX_CACHE_ENTRIES && !cache.contains_key(&key) {
             cache.clear();
         }
-        cache.insert(key, spans.clone());
+        cache.insert(key, Arc::clone(&spans));
         spans
     }
 }

@@ -38,6 +38,7 @@ mod edit;
 mod explorer;
 mod find;
 mod help;
+mod highlight;
 mod images;
 mod input;
 mod mouse;
@@ -99,6 +100,7 @@ pub use badges::{
     BadgeCacheEntry, BadgeFetchData, BadgeFetchKind, BadgeRequest, BadgeResult, BadgesMode,
     default_badge_cache_path, load_badge_cache, save_badge_cache,
 };
+pub use highlight::{HighlightRequest, HighlightResult};
 pub use images::ImageResolver;
 pub use types::{
     Action, AppError, DirLister, DirListingRequest, DirListingResult, EditorMode, ImageLoader,

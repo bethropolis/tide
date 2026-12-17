@@ -28,18 +28,26 @@ pub(crate) fn find_matches(text: &str, query: &str) -> Vec<SourceRange> {
     if query.is_empty() {
         return Vec::new();
     }
-    let haystack = text.to_ascii_lowercase();
-    let needle = query.to_ascii_lowercase();
+    // Byte-wise ASCII-case-insensitive scan: no lowercased copy of the
+    // text (a megabyte per keystroke before). Non-ASCII bytes compare
+    // exactly, so matches still start and end on char boundaries.
+    let haystack = text.as_bytes();
+    let needle = query.as_bytes();
+    let first = needle[0].to_ascii_lowercase();
     let mut matches = Vec::new();
-    let mut from = 0;
-    while let Some(index) = haystack[from..].find(&needle) {
-        let start = from + index;
-        let end = start + needle.len();
-        matches.push(SourceRange {
-            start: ByteOffset(start),
-            end: ByteOffset(end),
-        });
-        from = end;
+    let mut at = 0;
+    while at + needle.len() <= haystack.len() {
+        if haystack[at].to_ascii_lowercase() == first
+            && haystack[at..at + needle.len()].eq_ignore_ascii_case(needle)
+        {
+            matches.push(SourceRange {
+                start: ByteOffset(at),
+                end: ByteOffset(at + needle.len()),
+            });
+            at += needle.len();
+        } else {
+            at += 1;
+        }
     }
     matches
 }
@@ -62,7 +70,13 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             query: String::new(),
             matches: Vec::new(),
             current: None,
-            saved_cursor: self.cursor,
+            // A diff tab has no cursor: its "position" is the scroll line
+            // and its matches are rendered rows (see `diff_find_rows`).
+            saved_cursor: if self.is_diff_tab() {
+                self.scroll_line
+            } else {
+                self.cursor
+            },
             saved_anchor: self.selection_anchor,
         });
         self.recompute_find(true);
@@ -81,7 +95,13 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         };
         let query = state.query.clone();
         let saved_cursor = state.saved_cursor;
-        let matches = find_matches(&self.buffer.text(), &query);
+        let matches = if self.is_diff_tab() {
+            self.diff_find_rows(&query)
+        } else if let Some(cached) = self.cached_source_if_current() {
+            find_matches(cached, &query)
+        } else {
+            find_matches(&self.buffer.text(), &query)
+        };
         let state = self.find.as_mut().expect("checked above");
         state.matches = matches;
         if state.query.is_empty() || state.matches.is_empty() {
@@ -103,6 +123,44 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                     .unwrap_or(0)
                     .min(state.matches.len().saturating_sub(1)),
             );
+        }
+    }
+
+    /// Rendered rows of the diff tab containing `query` (same ASCII case
+    /// folding as `find_matches`), one match per row. A match's "range"
+    /// is the row index: diff models are sourceless, so byte offsets
+    /// mean nothing there.
+    fn diff_find_rows(&self, query: &str) -> Vec<SourceRange> {
+        if query.is_empty() {
+            return Vec::new();
+        }
+        self.model
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| {
+                let text: String = line.spans.iter().map(|s| s.text.as_str()).collect();
+                !find_matches(&text, query).is_empty()
+            })
+            .map(|(row, _)| SourceRange {
+                start: ByteOffset(row),
+                end: ByteOffset(row),
+            })
+            .collect()
+    }
+
+    /// In a diff tab, scrolls so the current match row is in view.
+    fn reveal_diff_match(&mut self) {
+        if !self.is_diff_tab() {
+            return;
+        }
+        let row = self
+            .find
+            .as_ref()
+            .and_then(|state| state.current.and_then(|i| state.matches.get(i)))
+            .map(|range| range.start.get());
+        if let Some(row) = row {
+            self.scroll_line = row.saturating_sub(2).min(self.max_scroll());
         }
     }
 
@@ -140,6 +198,11 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         let Some(state) = self.find.take() else {
             return Ok(Action::None);
         };
+        if self.is_diff_tab() {
+            self.scroll_line = state.saved_cursor;
+            self.refresh()?;
+            return Ok(Action::Redraw);
+        }
         self.cursor = state.saved_cursor;
         self.selection_anchor = state.saved_anchor;
         self.refresh()?;
@@ -156,6 +219,17 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         };
         if !state.query.is_empty() {
             self.last_find_query = Some(state.query.clone());
+        }
+        if self.is_diff_tab() {
+            let row = state
+                .current
+                .and_then(|index| state.matches.get(index))
+                .map(|range| range.start.get());
+            if let Some(row) = row {
+                self.scroll_line = row.saturating_sub(2).min(self.max_scroll());
+            }
+            self.refresh()?;
+            return Ok(Action::Redraw);
         }
         if let Some(range) = state
             .current
@@ -180,6 +254,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                 .extend(text.chars().filter(|c| *c != '\n' && *c != '\r'));
         }
         self.recompute_find(true);
+        self.reveal_diff_match();
         self.refresh()
     }
 
@@ -212,6 +287,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             }
             _ => return Ok(Action::None),
         }
+        self.reveal_diff_match();
         self.refresh()?;
         Ok(Action::Redraw)
     }
@@ -229,6 +305,27 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             self.status = "No previous search".to_owned();
             return Ok(Action::Redraw);
         };
+        if self.is_diff_tab() {
+            let rows = self.diff_find_rows(&query);
+            // Compare against the row below/above the first visible one.
+            let here = self.scroll_line + 2;
+            let target = if forward {
+                rows.iter()
+                    .find(|r| r.start.get() > here)
+                    .or_else(|| rows.first())
+            } else {
+                rows.iter()
+                    .rev()
+                    .find(|r| r.start.get() < here)
+                    .or_else(|| rows.last())
+            };
+            let Some(row) = target.map(|r| r.start.get()) else {
+                self.status = "No match".to_owned();
+                return Ok(Action::Redraw);
+            };
+            self.scroll_line = row.saturating_sub(2).min(self.max_scroll());
+            return Ok(Action::Redraw);
+        }
         let matches = find_matches(&self.buffer.text(), &query);
         let target = if forward {
             matches
@@ -249,5 +346,60 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         self.prepare_move(false);
         self.cursor = range.start.get();
         self.after_cursor_move()
+    }
+}
+
+#[cfg(test)]
+mod find_tests {
+    use super::find_matches;
+
+    /// The previous implementation (lowercased copies + `str::find`).
+    fn reference(text: &str, query: &str) -> Vec<(usize, usize)> {
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let haystack = text.to_ascii_lowercase();
+        let needle = query.to_ascii_lowercase();
+        let mut out = Vec::new();
+        let mut from = 0;
+        while let Some(index) = haystack[from..].find(&needle) {
+            let start = from + index;
+            out.push((start, start + needle.len()));
+            from = start + needle.len();
+        }
+        out
+    }
+
+    #[test]
+    fn byte_scan_equals_the_lowercase_copy_search() {
+        let texts = [
+            "Hello hello HELLO héllo HÉLLO aaaa aAaA",
+            "ünï Ünï ünï \u{1F600} x\u{1F600}x",
+            "",
+            "a",
+            "abababab",
+        ];
+        let queries = [
+            "hello",
+            "HELLO",
+            "é",
+            "É",
+            "aa",
+            "ab",
+            "ünï",
+            "\u{1F600}",
+            "zzz",
+            "a",
+            "",
+        ];
+        for text in texts {
+            for query in queries {
+                let got: Vec<(usize, usize)> = find_matches(text, query)
+                    .iter()
+                    .map(|r| (r.start.get(), r.end.get()))
+                    .collect();
+                assert_eq!(got, reference(text, query), "{text:?} / {query:?}");
+            }
+        }
     }
 }

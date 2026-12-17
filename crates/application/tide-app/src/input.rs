@@ -344,6 +344,12 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                 // while a modal overlay is open — see step 1 above.
                 return Ok(self.open_newfile_prompt(NewFilePromptKind::New));
             }
+            if ctrl && c.eq_ignore_ascii_case(&'s') && self.is_diff_tab() {
+                // A diff tab is a read-only view of git output: there is
+                // nothing to name or save.
+                self.status = "Read-only: diff view".to_owned();
+                return Ok(Action::Redraw);
+            }
             if ctrl && c.eq_ignore_ascii_case(&'s') && self.path.is_none() {
                 // Save As: Ctrl+S on an unnamed buffer names it
                 // instead of the old dead-end status. A named

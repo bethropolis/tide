@@ -203,6 +203,23 @@ pub struct App<B: TextBuffer, P: MarkdownParser> {
     /// cached layout computed under a different highlighter is never
     /// reused. `LayoutCache` cannot hash an opaque `&dyn` highlighter.
     pub(crate) syntax_epoch: u64,
+    /// Whether mid-sized code files highlight on a worker (see `highlight`).
+    /// The exact source text `self.document` was parsed from (identity
+    /// by `Arc`): a refresh whose source is the same allocation at the same
+    /// revision reuses the document instead of re-hashing, cloning and
+    /// re-scanning it (cursor moves, scrolls). Cleared whenever the
+    /// document is replaced by anything else.
+    pub(crate) document_source: Option<Arc<str>>,
+    pub(crate) highlight_async: bool,
+    /// Queued highlight request awaiting the CLI pump (depth 1).
+    pub(crate) highlight_outbox: Option<crate::highlight::HighlightRequest>,
+    /// `(id, revision)` of the highlight request in flight.
+    pub(crate) highlight_pending: Option<(u64, tide_types::Revision)>,
+    /// Revision whose highlight failed or was abandoned (stay plain).
+    pub(crate) highlight_gave_up: Option<tide_types::Revision>,
+    pub(crate) next_highlight_id: u64,
+    /// Spans from the worker for one exact source text.
+    pub(crate) highlighted: Option<std::sync::Arc<crate::highlight::PrecomputedHighlighter>>,
     /// Binary-search index over `model`'s lines for snapped cursor
     /// lookups, rebuilt from the freshly laid-out model at the end
     /// of every successful `refresh` (the two are always replaced
@@ -337,6 +354,9 @@ pub struct App<B: TextBuffer, P: MarkdownParser> {
     /// (begun but not yet finished); surfaced to the renderer as
     /// `PaletteData::indexing` while the palette is open.
     pub(crate) palette_indexing: bool,
+    /// `files` rendered as display strings for fuzzy matching; cleared
+    /// whenever `files` changes (see `recompute_palette`).
+    pub(crate) palette_labels: Vec<String>,
     /// Whether the finished index hit the walker's entry cap (the
     /// 50k bound in bootstrap) and may be missing files past it.
     pub(crate) files_truncated: bool,
@@ -394,6 +414,9 @@ pub struct App<B: TextBuffer, P: MarkdownParser> {
     /// never spawns threads: ids are minted here, listing happens in
     /// the worker, results return via `apply_dir_listing`.
     pub(crate) dir_listing_outbox: Vec<DirListingRequest>,
+    /// Ids of directory listings queued or sent and not yet answered
+    /// (drives the CLI's fast poll; see `has_inflight_work`).
+    pub(crate) dir_inflight: std::collections::HashSet<u64>,
     /// Commit/diff viewer state (inert until `Ctrl+G`; see `vcs`).
     pub(crate) vcs: crate::vcs::VcsState,
     /// Title of the live document when it is a virtual (unbound,
@@ -416,7 +439,7 @@ pub struct App<B: TextBuffer, P: MarkdownParser> {
     /// threads: ids are minted here, parse/layout happen in the
     /// worker, results return via `apply_render_result`. Production
     /// `refresh` queues here only on the eligible offload path
-    /// (doc §3.2; threshold 512 KiB); a synchronous adoption drops
+    /// (doc §3.2; threshold 4 MiB); a synchronous adoption drops
     /// any unsent entry.
     pub(crate) render_outbox: Option<RenderRequest>,
     /// The render currently in flight (submitted, awaiting its
@@ -427,7 +450,7 @@ pub struct App<B: TextBuffer, P: MarkdownParser> {
     pub(crate) next_render_id: u64,
     /// Whether eligible `refresh`es may offload parse/layout to
     /// the worker instead of running synchronously (default off;
-    /// doc §2.2). The ≥512 KiB threshold and the rest of the §3.2
+    /// doc §2.2). The ≥4 MiB threshold and the rest of the §3.2
     /// predicate still gate every submission when this is on.
     pub(crate) render_offload_enabled: bool,
     /// Cumulative off-thread render counters (see
@@ -535,6 +558,13 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             syntax: None,
             layout_cache: LayoutCache::new(),
             syntax_epoch: 0,
+            document_source: None,
+            highlight_async: false,
+            highlight_outbox: None,
+            highlight_pending: None,
+            highlight_gave_up: None,
+            next_highlight_id: 1,
+            highlighted: None,
             source_index: None,
             height_index: None,
             materialized_units: 0..0,
@@ -563,6 +593,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             files: Vec::new(),
             files_generation: 0,
             palette_indexing: false,
+            palette_labels: Vec::new(),
             files_truncated: false,
             palette: None,
             mode: start_mode,
@@ -578,6 +609,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             help: None,
             last_find_query: None,
             dir_listing_outbox: Vec::new(),
+            dir_inflight: std::collections::HashSet::new(),
             vcs: crate::vcs::VcsState::default(),
             virtual_title: None,
             next_dir_listing_id: 1,
@@ -837,7 +869,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// Enables or disables off-thread parse/layout (builder style;
     /// off-thread doc §2.2, default off — the production composition
     /// root opts in). When enabled, a later eligible `refresh`
-    /// (doc §3.2: ≥512 KiB, Markdown, revision changed, image and
+    /// (doc §3.2: ≥4 MiB, Markdown, revision changed, image and
     /// lag gates clear) queues a [`RenderRequest`] for the CLI pump
     /// instead of parsing/laying out synchronously, leaving the
     /// previous frame drawn until the result applies; below the

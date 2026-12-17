@@ -71,7 +71,7 @@ fn line_styles(
         starts.push(at);
         at += line.len() + 1;
     }
-    for span in syntax.highlight(&joined, hint) {
+    for span in syntax.highlight(&joined, hint).iter() {
         let Some(name) = syn::ALL.iter().find(|name| **name == span.style) else {
             continue;
         };
@@ -408,12 +408,141 @@ fn extension_hint(file: &DiffFile) -> Option<String> {
         .map(str::to_ascii_lowercase)
 }
 
-/// Lays `parsed` out for a body `width` cells wide.
+/// Width-independent styling of one hunk: coloured cells per hunk line
+/// (syntax + changed-word marks) and the old/new row pairing.
+pub(crate) struct HunkStyled {
+    cells: Vec<Vec<Cell>>,
+    pairs: Vec<(Option<usize>, Option<usize>)>,
+}
+
+/// Width-independent styling of a whole diff, so a resize re-wraps
+/// instead of re-highlighting (`files[file][hunk]`).
+pub(crate) struct DiffStyled {
+    files: Vec<Vec<HunkStyled>>,
+}
+
+/// Highlights and pairs every hunk of `parsed`.
+pub(crate) fn style_diff(
+    parsed: &ParsedDiff,
+    tab_width: usize,
+    syntax: Option<&dyn SyntaxHighlighter>,
+) -> DiffStyled {
+    let total_lines: usize = parsed
+        .files
+        .iter()
+        .flat_map(|f| f.hunks.iter())
+        .map(|h| h.lines.len())
+        .sum();
+    let highlight = if total_lines <= HIGHLIGHT_LINE_CAP {
+        syntax
+    } else {
+        None
+    };
+    let files = parsed
+        .files
+        .iter()
+        .map(|file| {
+            let hint = extension_hint(file);
+            file.hunks
+                .iter()
+                .map(|hunk| {
+                    // Highlight each side of the hunk as one snippet.
+                    let side = |keep: fn(LineKind) -> bool| -> Vec<&DiffLine> {
+                        hunk.lines.iter().filter(|l| keep(l.kind)).collect()
+                    };
+                    let old_lines = side(|k| k != LineKind::Added);
+                    let new_lines = side(|k| k != LineKind::Removed);
+                    let old_text: Vec<&str> = old_lines.iter().map(|l| l.text.as_str()).collect();
+                    let new_text: Vec<&str> = new_lines.iter().map(|l| l.text.as_str()).collect();
+                    let old_styles = line_styles(highlight, hint.as_deref(), &old_text);
+                    let new_styles = line_styles(highlight, hint.as_deref(), &new_text);
+                    // Cells per hunk line, in hunk order.
+                    let (mut old_at, mut new_at) = (0, 0);
+                    let mut cells: Vec<Vec<Cell>> = Vec::with_capacity(hunk.lines.len());
+                    for line in &hunk.lines {
+                        let styles = match line.kind {
+                            LineKind::Removed => {
+                                old_at += 1;
+                                &old_styles[old_at - 1]
+                            }
+                            LineKind::Added => {
+                                new_at += 1;
+                                &new_styles[new_at - 1]
+                            }
+                            LineKind::Context => {
+                                old_at += 1;
+                                new_at += 1;
+                                &new_styles[new_at - 1]
+                            }
+                        };
+                        cells.push(cells_for(&line.text, tab_width, styles));
+                    }
+                    // Pair each removed run with the added run that follows.
+                    let mut index = 0;
+                    let mut pairs: Vec<(Option<usize>, Option<usize>)> = Vec::new();
+                    while index < hunk.lines.len() {
+                        if hunk.lines[index].kind == LineKind::Context {
+                            pairs.push((Some(index), Some(index)));
+                            index += 1;
+                            continue;
+                        }
+                        let removed_start = index;
+                        while index < hunk.lines.len()
+                            && hunk.lines[index].kind == LineKind::Removed
+                        {
+                            index += 1;
+                        }
+                        let added_start = index;
+                        while index < hunk.lines.len() && hunk.lines[index].kind == LineKind::Added
+                        {
+                            index += 1;
+                        }
+                        let (removed, added) = (removed_start..added_start, added_start..index);
+                        for offset in 0..removed.len().max(added.len()) {
+                            pairs.push((removed.clone().nth(offset), added.clone().nth(offset)));
+                        }
+                    }
+                    for (left, right) in &pairs {
+                        if let (Some(l), Some(r)) = (left, right)
+                            && l != r
+                        {
+                            let (a, b) = if l < r {
+                                let (head, tail) = cells.split_at_mut(*r);
+                                (&mut head[*l], &mut tail[0])
+                            } else {
+                                let (head, tail) = cells.split_at_mut(*l);
+                                (&mut tail[0], &mut head[*r])
+                            };
+                            mark_words(a, b);
+                        }
+                    }
+
+                    HunkStyled { cells, pairs }
+                })
+                .collect()
+        })
+        .collect();
+    DiffStyled { files }
+}
+
+/// Lays `parsed` out for a body `width` cells wide (styling included).
+#[cfg(test)]
 pub(crate) fn layout_diff(
     parsed: &ParsedDiff,
     width: usize,
     tab_width: usize,
     syntax: Option<&dyn SyntaxHighlighter>,
+    revision: Revision,
+) -> DiffLayout {
+    let styled = style_diff(parsed, tab_width, syntax);
+    layout_styled(parsed, &styled, width, revision)
+}
+
+/// Lays an already styled diff out for a body `width` cells wide.
+pub(crate) fn layout_styled(
+    parsed: &ParsedDiff,
+    styled: &DiffStyled,
+    width: usize,
     revision: Revision,
 ) -> DiffLayout {
     let width = width.max(24);
@@ -428,17 +557,6 @@ pub(crate) fn layout_diff(
         .max()
         .unwrap_or(0);
     let num_w = max_no.to_string().len().max(3);
-    let total_lines: usize = parsed
-        .files
-        .iter()
-        .flat_map(|f| f.hunks.iter())
-        .map(|h| h.lines.len())
-        .sum();
-    let highlight = if total_lines <= HIGHLIGHT_LINE_CAP {
-        syntax
-    } else {
-        None
-    };
     let mut lines: Vec<Line> = Vec::new();
     let mut file_starts = Vec::new();
 
@@ -476,76 +594,10 @@ pub(crate) fn layout_diff(
             lines.push(Line::with_spans(vec![dim_text(note)]));
             continue;
         }
-        let hint = extension_hint(file);
-        for hunk in &file.hunks {
+        for (hunk, styled) in file.hunks.iter().zip(&styled.files[file_index]) {
             lines.push(hunk_row(hunk, width));
-            // Highlight each side of the hunk as one snippet.
-            let side = |keep: fn(LineKind) -> bool| -> Vec<&DiffLine> {
-                hunk.lines.iter().filter(|l| keep(l.kind)).collect()
-            };
-            let old_lines = side(|k| k != LineKind::Added);
-            let new_lines = side(|k| k != LineKind::Removed);
-            let old_text: Vec<&str> = old_lines.iter().map(|l| l.text.as_str()).collect();
-            let new_text: Vec<&str> = new_lines.iter().map(|l| l.text.as_str()).collect();
-            let old_styles = line_styles(highlight, hint.as_deref(), &old_text);
-            let new_styles = line_styles(highlight, hint.as_deref(), &new_text);
-            // Cells per hunk line, in hunk order.
-            let (mut old_at, mut new_at) = (0, 0);
-            let mut cells: Vec<Vec<Cell>> = Vec::with_capacity(hunk.lines.len());
-            for line in &hunk.lines {
-                let styles = match line.kind {
-                    LineKind::Removed => {
-                        old_at += 1;
-                        &old_styles[old_at - 1]
-                    }
-                    LineKind::Added => {
-                        new_at += 1;
-                        &new_styles[new_at - 1]
-                    }
-                    LineKind::Context => {
-                        old_at += 1;
-                        new_at += 1;
-                        &new_styles[new_at - 1]
-                    }
-                };
-                cells.push(cells_for(&line.text, tab_width, styles));
-            }
-            // Pair each removed run with the added run that follows.
-            let mut index = 0;
-            let mut pairs: Vec<(Option<usize>, Option<usize>)> = Vec::new();
-            while index < hunk.lines.len() {
-                if hunk.lines[index].kind == LineKind::Context {
-                    pairs.push((Some(index), Some(index)));
-                    index += 1;
-                    continue;
-                }
-                let removed_start = index;
-                while index < hunk.lines.len() && hunk.lines[index].kind == LineKind::Removed {
-                    index += 1;
-                }
-                let added_start = index;
-                while index < hunk.lines.len() && hunk.lines[index].kind == LineKind::Added {
-                    index += 1;
-                }
-                let (removed, added) = (removed_start..added_start, added_start..index);
-                for offset in 0..removed.len().max(added.len()) {
-                    pairs.push((removed.clone().nth(offset), added.clone().nth(offset)));
-                }
-            }
-            for (left, right) in &pairs {
-                if let (Some(l), Some(r)) = (left, right)
-                    && l != r
-                {
-                    let (a, b) = if l < r {
-                        let (head, tail) = cells.split_at_mut(*r);
-                        (&mut head[*l], &mut tail[0])
-                    } else {
-                        let (head, tail) = cells.split_at_mut(*l);
-                        (&mut tail[0], &mut head[*r])
-                    };
-                    mark_words(a, b);
-                }
-            }
+            let HunkStyled { cells, pairs } = styled;
+            let pairs = pairs.clone();
             if side_by_side {
                 let column = (width - 1) / 2;
                 let content_w = column.saturating_sub(num_w + 4);
@@ -610,6 +662,13 @@ pub(crate) struct DiffCache {
     revision: Revision,
     len: usize,
     width: usize,
+    /// The parsed diff does not depend on the width, so a resize
+    /// re-lays it out without re-parsing the text.
+    parsed: Arc<ParsedDiff>,
+    /// Highlighting and word marks, also width-independent (keyed on
+    /// the tab width they expanded tabs with).
+    styled: Arc<DiffStyled>,
+    tab_width: usize,
     layout: DiffLayout,
 }
 
@@ -633,18 +692,31 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             // One column stays free for the scrollbar.
             let extra = tide_render_model::pane_top(usize::from(self.height));
             let usable = width.saturating_sub(1 + extra);
-            let parsed = parse_unified_diff(source);
-            let layout = layout_diff(
-                &parsed,
-                usable,
-                self.config.editor.tab_width,
-                self.syntax.as_deref(),
-                revision,
-            );
+            let reusable = self
+                .diff_cache
+                .as_ref()
+                .filter(|c| c.revision == revision && c.len == source.len())
+                .map(|c| Arc::clone(&c.parsed));
+            let parsed = reusable.unwrap_or_else(|| Arc::new(parse_unified_diff(source)));
+            let tab_width = self.config.editor.tab_width;
+            let styled = self
+                .diff_cache
+                .as_ref()
+                .filter(|c| {
+                    c.revision == revision && c.len == source.len() && c.tab_width == tab_width
+                })
+                .map(|c| Arc::clone(&c.styled))
+                .unwrap_or_else(|| {
+                    Arc::new(style_diff(&parsed, tab_width, self.syntax.as_deref()))
+                });
+            let layout = layout_styled(&parsed, &styled, usable, revision);
             self.diff_cache = Some(DiffCache {
                 revision,
                 len: source.len(),
                 width,
+                parsed,
+                styled,
+                tab_width,
                 layout,
             });
         }
@@ -657,6 +729,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         self.cursor = 0;
         self.selection_anchor = None;
         self.document = tide_document::Document::new(revision);
+        self.document_source = None;
         self.height_index = None;
         self.materialized_units = 0..0;
         self.prev_cursor_unit = None;
@@ -840,5 +913,20 @@ mod tests {
             Revision::INITIAL,
         );
         assert!(text_of(&empty.model.lines[0]).contains("No textual changes"));
+    }
+
+    #[test]
+    fn one_styling_serves_every_width() {
+        let parsed = parse_unified_diff(DIFF);
+        let styled = style_diff(&parsed, 4, None);
+        for width in [30, 60, 120, 200] {
+            let shared = layout_styled(&parsed, &styled, width, Revision::INITIAL);
+            let fresh = layout(width);
+            assert_eq!(shared.model.lines.len(), fresh.model.lines.len(), "{width}");
+            for (a, b) in shared.model.lines.iter().zip(&fresh.model.lines) {
+                assert_eq!(text_of(a), text_of(b), "{width}");
+            }
+            assert_eq!(shared.file_starts, fresh.file_starts);
+        }
     }
 }

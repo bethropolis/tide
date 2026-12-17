@@ -42,7 +42,7 @@ pub(crate) fn draw_palette(
     let b = palette_box(
         usize::from(area.width),
         usize::from(body_height),
-        palette.items.len(),
+        palette.len(),
     );
     let (Ok(x), Ok(y), Ok(width), Ok(height)) = (
         u16::try_from(b.x),
@@ -77,7 +77,7 @@ pub(crate) fn draw_palette(
         prompt,
         to_ratatui(theme.style(style_name::HEADING3)),
     ))];
-    if palette.indexing && palette.items.is_empty() {
+    if palette.indexing && palette.is_empty() {
         let dimmed = base.add_modifier(ratatui::style::Modifier::DIM);
         lines.push(UiLine::from(UiSpan::styled(
             format!(
@@ -91,7 +91,7 @@ pub(crate) fn draw_palette(
     let (start, end) = palette.visible_window(b.capacity());
     let clamped_selected = palette.clamped_selected();
     for i in start..end {
-        let Some(item) = palette.items.get(i) else {
+        let Some(item) = palette.item(i) else {
             continue;
         };
         let style = if i == clamped_selected {

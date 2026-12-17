@@ -581,6 +581,7 @@ pub fn layout_window(
     // index built from another allocation) fall back to the scan
     // here, unchanged.
     let sanitized;
+    let caller_document = document;
     let document = match index.alignment_verdict(document, source) {
         AlignmentVerdict::Aligned => document,
         AlignmentVerdict::Sanitized(clean) => clean,
@@ -598,7 +599,17 @@ pub fn layout_window(
     opts.width = width
         .saturating_sub(opts.left_padding.saturating_add(opts.right_padding))
         .max(1);
-    let table_widths = table_column_widths(document, opts.tab_width);
+    // Reused from the index when it identifies this document (the
+    // windowed flow always does); recomputed otherwise.
+    let memo_widths = index.table_widths(caller_document, opts.tab_width);
+    let computed_widths;
+    let table_widths: &[Option<usize>] = match &memo_widths {
+        Some(widths) => widths,
+        None => {
+            computed_widths = table_column_widths(document, opts.tab_width);
+            &computed_widths
+        }
+    };
     let effective = effective_units(
         index.base_units(),
         document,
@@ -628,7 +639,7 @@ pub fn layout_window(
         cursor,
         opts: &opts,
         highlighter,
-        table_widths: &table_widths,
+        table_widths,
     };
     let mut model = RenderModel::new(document.revision, width);
     model.line_offset = line_offset;
@@ -924,14 +935,14 @@ fn plain_text_lines_range(
         .max(1);
     let highlighted = match highlighter {
         Some(highlighter) => highlighter.highlight(source, opts.plain_language.as_deref()),
-        None if source.is_empty() => Vec::new(),
-        None => vec![tide_syntax_api::HighlightedSpan::plain(
+        None if source.is_empty() => std::sync::Arc::from(Vec::new()),
+        None => std::sync::Arc::from(vec![tide_syntax_api::HighlightedSpan::plain(
             SourceRange {
                 start: ByteOffset::ZERO,
                 end: ByteOffset(source.len()),
             },
             source,
-        )],
+        )]),
     };
     let mut lookup = StyleLookup::new(&highlighted);
     let tab_width = opts.tab_width.max(1);

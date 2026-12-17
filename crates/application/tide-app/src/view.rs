@@ -19,6 +19,7 @@ use tide_render_model::{
     EmptyStateData, EmptyStateVariant, FindBarData, HelpData, NewFilePromptData, OutlineData,
     OverlayData, PaletteData, RenderModel, SidebarRow,
 };
+use tide_syntax_api::SyntaxHighlighter;
 use tide_terminal_api::TerminalCursorShape;
 use tide_text::snap_down_to_grapheme_boundary;
 use tide_types::{ByteOffset, Revision, SourceRange};
@@ -29,15 +30,19 @@ use crate::types::{
     RenderResult,
 };
 
+/// Largest source (bytes) that is syntax-highlighted synchronously.
+/// Larger files render as plain text (no highlight spans).
+pub(crate) const SYNTAX_MAX_BYTES: usize = 512 * 1024;
+
 /// Minimum source size (bytes) at which a `refresh` may offload
 /// parse/layout to the render worker (off-thread doc §1.2/§3.2).
 ///
-/// Q1 was ruled by the user on 2026-12-13 (off-thread doc §8):
-/// 512 KiB. Post-2c/2d measurement (`docs/architecture/perf-budget.md`):
-/// sync insert refresh 24.8 ms @0.5 MB, 137 ms @2.5 MB, 671 ms @10 MB —
-/// 512 KiB sits at the first size with real jank, so smaller documents
-/// stay synchronous and larger ones offload.
-pub(crate) const OFF_THREAD_MIN_SOURCE_BYTES: usize = 512 * 1024;
+/// 4 MiB (raised from 512 KiB, plan `perf-and-bugs-2` D1). Measured sync
+/// vs worker key-to-screen: 21 vs 137 ms at 0.6 MB, 33 vs 226 ms at 1 MB,
+/// 91 vs 640 ms at 2.5 MB, and peak RSS 92 vs 343 MiB (0.6 MB) — the
+/// worker round trip costs more than it saves until documents are far
+/// larger, and it triples memory. Smaller documents stay synchronous.
+pub(crate) const OFF_THREAD_MIN_SOURCE_BYTES: usize = 4 * 1024 * 1024;
 
 /// How long a submitted render may stay in flight before `refresh`
 /// force-syncs instead of submitting again (off-thread doc §3.6:
@@ -120,6 +125,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
 
     /// Builds the overlay (sidebar + palette) from current state.
     pub(crate) fn overlay_data(&self) -> OverlayData {
+        let mut sidebar_window = (0usize, 0usize);
         let (sidebar, sidebar_selected) = if self.show_explorer {
             match &self.explorer {
                 Some(_tree) => {
@@ -128,7 +134,14 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                     let active_path = self.path().cloned();
                     let modified = self.is_modified();
                     let sidebar_total_width = self.sidebar_width();
-                    let rows: Vec<SidebarRow> = flat
+                    // Only the rows the sidebar can show are built.
+                    let total = flat.len();
+                    let first = self.effective_explorer_scroll(total);
+                    let last = first
+                        .saturating_add(self.explorer_rows_visible())
+                        .min(total);
+                    sidebar_window = (first, total);
+                    let rows: Vec<SidebarRow> = flat[first..last]
                         .iter()
                         .map(|entry| {
                             // Synthetic rows (Loading/Error/Truncated):
@@ -229,10 +242,10 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                             }
                         })
                         .collect();
-                    let selected = if rows.is_empty() {
+                    let selected = if total == 0 {
                         0
                     } else {
-                        self.explorer_selected.min(rows.len() - 1)
+                        self.explorer_selected.min(total - 1)
                     };
                     (rows, selected)
                 }
@@ -241,23 +254,36 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         } else {
             (Vec::new(), 0)
         };
-        let palette = self.palette.as_ref().map(|state| PaletteData {
-            query: state.query.clone(),
-            items: state
-                .filtered
-                .iter()
-                .map(|path| {
-                    if self.config.editor.file_icons {
-                        format!("{} {}", tide_explorer::file_icon(path), path.display())
-                    } else {
-                        path.display().to_string()
-                    }
-                })
-                .collect(),
-            selected: state.selected,
-            scroll_offset: state.scroll_offset,
-            indexing: self.palette_indexing,
-            indexed_files: self.files.len(),
+        // Only the rows the box can show are formatted (a 50k-file
+        // palette used to format every path on every frame).
+        let palette = self.palette.as_ref().map(|state| {
+            let total = state.filtered.len();
+            let capacity = self.palette_box(total).capacity();
+            let (start, end) = tide_render_model::visible_window(
+                total,
+                state.selected,
+                state.scroll_offset,
+                capacity,
+            );
+            PaletteData {
+                query: state.query.clone(),
+                items: state.filtered[start..end]
+                    .iter()
+                    .map(|path| {
+                        if self.config.editor.file_icons {
+                            format!("{} {}", tide_explorer::file_icon(path), path.display())
+                        } else {
+                            path.display().to_string()
+                        }
+                    })
+                    .collect(),
+                selected: state.selected,
+                scroll_offset: state.scroll_offset,
+                indexing: self.palette_indexing,
+                indexed_files: self.files.len(),
+                window_start: start,
+                total,
+            }
         });
         // Header label: the tree root's final component, falling
         // back to the full root path for roots with no file name
@@ -270,20 +296,20 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             },
             None => String::new(),
         };
-        let mut sidebar_scroll =
-            self.effective_explorer_scroll(self.visible_explorer_entries().len());
+        let mut sidebar_scroll = self.effective_explorer_scroll(sidebar_window.1);
         let sidebar_visible = !sidebar.is_empty();
         let mut sidebar = sidebar;
         let mut sidebar_selected = sidebar_selected;
         let mut sidebar_header = sidebar_header;
         if !sidebar.is_empty()
-            && let Some((rows, selected, scroll)) = self.vcs_sidebar()
+            && let Some(vcs) = self.vcs_sidebar()
         {
-            sidebar = rows;
-            sidebar_selected = selected;
+            sidebar = vcs.rows;
+            sidebar_selected = vcs.selected;
+            sidebar_window = (vcs.window_start, vcs.total);
             // The header row is the Changes / History tab bar.
             sidebar_header = String::new();
-            sidebar_scroll = scroll;
+            sidebar_scroll = vcs.scroll;
         }
         let outline = self.outline.as_ref().map(|state| OutlineData {
             items: state.items.clone(),
@@ -320,6 +346,8 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         OverlayData {
             sidebar,
             sidebar_selected,
+            sidebar_window_start: sidebar_window.0,
+            sidebar_total: sidebar_window.1,
             palette,
             sidebar_scroll,
             explicit_sidebar_width: self.explorer_width,
@@ -451,6 +479,10 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         options.left_padding = usize::from(!options.plain_text) + extra;
         // Leave a cell between the text and scrollbar in the spacious layout.
         options.right_padding = 1 + extra;
+    }
+
+    pub(crate) fn plain_syntax_hint_for_highlight(&self) -> Option<String> {
+        self.plain_syntax_hint()
     }
 
     fn plain_syntax_hint(&self) -> Option<String> {
@@ -620,8 +652,16 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// The single helper every scroll clamp uses, like
     /// `virtual_line_count`.
     pub(crate) fn max_scroll(&self) -> usize {
+        self.max_scroll_for(self.virtual_line_count())
+    }
+
+    /// `max_scroll` for a document of `total` virtual lines. Windowed
+    /// refreshes hold the height index apart from `self` while they
+    /// clamp, so they pass the candidate's total instead of calling
+    /// `max_scroll` (which would read a stale or absent index).
+    pub(crate) fn max_scroll_for(&self, total: usize) -> usize {
         let pad = 2 * tide_render_model::pane_top(usize::from(self.height));
-        (self.virtual_line_count() + pad).saturating_sub(self.body_rows())
+        (total + pad).saturating_sub(self.body_rows())
     }
 
     /// Whether the cursor's unit is inside the materialized slice.
@@ -1035,8 +1075,54 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                         None => self.parser.parse_cached(&layout_source, revision)?,
                     }
                 }
-                None => self.parser.parse_cached(&layout_source, revision)?,
+                None => {
+                    // Same revision and the very same source allocation
+                    // the current document was parsed from (a cursor
+                    // move or scroll): reuse it as is. This skips the
+                    // cache's source hash and document clone, and keeps
+                    // the document's allocation, which the height
+                    // index's alignment memo is keyed on.
+                    let reusable = !image_preview
+                        && self.document.revision == revision
+                        && self.document_source.as_ref().is_some_and(|src| {
+                            Arc::ptr_eq(src, &layout_source) || **src == *layout_source
+                        });
+                    if reusable {
+                        std::mem::replace(&mut self.document, Document::new(revision))
+                    } else {
+                        self.parser.parse_cached(&layout_source, revision)?
+                    }
+                }
             }
+        };
+        // Past 512 KiB syntect costs seconds on the UI thread (about 2.9 s
+        // at 1.2 MB): show plain text instead of freezing.
+        let async_hint = if plain_text && self.highlight_async {
+            self.plain_syntax_hint()
+        } else {
+            None
+        };
+        let precomputed = if plain_text
+            && self.highlight_async
+            && (crate::highlight::ASYNC_MIN_BYTES..=SYNTAX_MAX_BYTES).contains(&layout_source.len())
+        {
+            self.async_highlighter(&layout_source, async_hint.as_deref())
+        } else {
+            None
+        };
+        let highlighter: Option<&dyn SyntaxHighlighter> = if layout_source.len() > SYNTAX_MAX_BYTES
+        {
+            None
+        } else if let Some(ready) = &precomputed {
+            Some(ready.as_ref())
+        } else if plain_text
+            && self.highlight_async
+            && layout_source.len() >= crate::highlight::ASYNC_MIN_BYTES
+        {
+            // Plain text until the worker answers.
+            None
+        } else {
+            self.syntax.as_deref()
         };
         let mut options = LayoutOptions::new(self.document_width());
         options.tab_width = self.config.editor.tab_width;
@@ -1114,7 +1200,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             let rows = self.body_rows();
             let total = candidate.total_lines();
             if total > 512 && total > 8 * rows {
-                self.scroll_line = self.scroll_line.min(total.saturating_sub(rows));
+                self.scroll_line = self.scroll_line.min(self.max_scroll_for(total));
                 let cursor_unit = cursor_unit_for(&candidate, &parsed, self.cursor);
                 let hull = windowed_hull(
                     &candidate,
@@ -1223,6 +1309,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             HashMap::new()
         };
         self.document = parsed;
+        self.document_source = (!plain_text && !image_preview).then(|| layout_source.clone());
         if let Some((mut index, hull)) = windowed {
             // Windowed path (§2.4 steps 6-7): layout the hull only,
             // bypassing the whole-model `LayoutCache`. The anchor
@@ -1236,7 +1323,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                 &layout_source,
                 Some(self.cursor),
                 options.clone(),
-                self.syntax.as_deref(),
+                highlighter,
                 &index,
                 hull.clone(),
             );
@@ -1274,7 +1361,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                     &layout_source,
                     Some(self.cursor),
                     options.clone(),
-                    self.syntax.as_deref(),
+                    highlighter,
                     &index,
                     unit..unit + 1,
                 );
@@ -1296,7 +1383,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             }
             let total = index.total_lines();
             model.virtual_line_count = total;
-            self.scroll_line = self.scroll_line.min(total.saturating_sub(self.body_rows()));
+            self.scroll_line = self.scroll_line.min(self.max_scroll_for(total));
             self.model = model;
             self.materialized_units = hull;
             self.prev_cursor_unit = cursor_unit_now;
@@ -1317,7 +1404,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                 &layout_source,
                 Some(self.cursor),
                 options,
-                self.syntax.as_deref(),
+                highlighter,
                 self.syntax_epoch,
             );
         }
@@ -1347,7 +1434,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     ///
     /// - offload enabled ([`App::with_render_offload`], default off;
     ///   the production composition root opts in);
-    /// - `source_len >= OFF_THREAD_MIN_SOURCE_BYTES` (512 KiB, doc
+    /// - `source_len >= OFF_THREAD_MIN_SOURCE_BYTES` (4 MiB, doc
     ///   Q1 as ruled 2026-12-13);
     /// - not plain-text and not image-preview mode;
     /// - `revision != model.revision` (an edit happened;
@@ -1526,6 +1613,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             }
             Ok(outcome) => {
                 self.document = outcome.document;
+                self.document_source = None;
                 self.model = outcome.model;
                 self.source_index = Some(outcome.source_index);
                 self.height_index = outcome.height_index;
@@ -1621,7 +1709,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// validity contract in `refresh`), else `None`. Read-through
     /// only: using it does not count as a cache hit in
     /// `source_cache_stats`, which counts `refresh` consultations.
-    fn cached_source_if_current(&self) -> Option<&str> {
+    pub(crate) fn cached_source_if_current(&self) -> Option<&str> {
         if self.cached_source_revision == Some(self.buffer.revision())
             && self.cached_source.len() == self.buffer.byte_len()
         {

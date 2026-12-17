@@ -554,3 +554,205 @@ fn windowed_plain_click_after_wheel_materializes_far_row() {
     assert_eq!(cursor_line(&app), 591);
     assert_cursor_visible(&app);
 }
+
+/// Counts highlighter calls; returns the plain fallback.
+struct CountingHighlighter(std::sync::atomic::AtomicUsize);
+
+impl tide_syntax_api::SyntaxHighlighter for CountingHighlighter {
+    fn highlight(
+        &self,
+        source: &str,
+        _hint: Option<&str>,
+    ) -> std::sync::Arc<[tide_syntax_api::HighlightedSpan]> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.highlight_plain(source)
+    }
+}
+
+#[test]
+fn code_files_over_the_syntax_limit_skip_highlighting() {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    let line = "fn main() { let value = 42; }\n";
+    let small = line.repeat(10);
+    let big = line.repeat(crate::view::SYNTAX_MAX_BYTES / line.len() + 10);
+    assert!(big.len() > crate::view::SYNTAX_MAX_BYTES);
+    for (source, expect_calls) in [(small, true), (big, false)] {
+        let counter = Arc::new(CountingHighlighter(std::sync::atomic::AtomicUsize::new(0)));
+        let app = App::new(
+            CropBuffer::from_text(&source),
+            PulldownParser::new(),
+            Some(PathBuf::from("/work/x.rs")),
+            80,
+            24,
+        )
+        .expect("app")
+        .with_syntax_highlighter(counter.clone());
+        assert_eq!(
+            counter.0.load(Ordering::SeqCst) > 0,
+            expect_calls,
+            "len {} highlighted={}",
+            source.len(),
+            counter.0.load(Ordering::SeqCst)
+        );
+        assert!(!app.view().model.lines.is_empty());
+    }
+}
+
+/// Marks every `fn` as a keyword; everything else plain.
+struct FnKeywords;
+
+impl tide_syntax_api::SyntaxHighlighter for FnKeywords {
+    fn highlight(
+        &self,
+        source: &str,
+        _hint: Option<&str>,
+    ) -> std::sync::Arc<[tide_syntax_api::HighlightedSpan]> {
+        use tide_types::{ByteOffset, SourceRange};
+        let mut spans = Vec::new();
+        let mut at = 0;
+        for (index, _) in source.match_indices("fn") {
+            if index > at {
+                spans.push(tide_syntax_api::HighlightedSpan::plain(
+                    SourceRange {
+                        start: ByteOffset(at),
+                        end: ByteOffset(index),
+                    },
+                    &source[at..index],
+                ));
+            }
+            spans.push(tide_syntax_api::HighlightedSpan {
+                range: SourceRange {
+                    start: ByteOffset(index),
+                    end: ByteOffset(index + 2),
+                },
+                style: "keyword".to_owned(),
+                text: "fn".to_owned(),
+            });
+            at = index + 2;
+        }
+        if at < source.len() {
+            spans.push(tide_syntax_api::HighlightedSpan::plain(
+                SourceRange {
+                    start: ByteOffset(at),
+                    end: ByteOffset(source.len()),
+                },
+                &source[at..],
+            ));
+        }
+        std::sync::Arc::from(spans)
+    }
+}
+
+fn has_keyword_styles(app: &App<CropBuffer, PulldownParser>) -> bool {
+    app.view().model.lines.iter().any(|line| {
+        line.spans
+            .iter()
+            .any(|span| span.styles.iter().any(|s| s == "keyword"))
+    })
+}
+
+#[test]
+fn mid_sized_code_files_show_plain_first_then_highlight_from_the_worker() {
+    let line = "fn main() { let value = 42; }\n";
+    let source = line.repeat(60 * 1024 / line.len());
+    let mut app = App::new(
+        CropBuffer::from_text(&source),
+        PulldownParser::new(),
+        Some(PathBuf::from("/work/x.rs")),
+        80,
+        24,
+    )
+    .expect("app")
+    .with_syntax_highlighter(std::sync::Arc::new(FnKeywords))
+    .with_async_highlight(true);
+
+    // Opened plain, with one request outstanding and fast polling on.
+    assert!(!has_keyword_styles(&app), "plain until the worker answers");
+    assert!(app.has_inflight_work());
+    let request = app.drain_highlight_request().expect("queued request");
+    assert!(app.drain_highlight_request().is_none(), "queued once");
+
+    // The worker's answer lands and the view gains colours.
+    let spans = tide_syntax_api::SyntaxHighlighter::highlight(
+        &FnKeywords,
+        &request.source,
+        request.hint.as_deref(),
+    );
+    let stale = crate::HighlightResult {
+        id: request.id + 99,
+        revision: request.revision,
+        spans: Ok(std::sync::Arc::from(Vec::new())),
+    };
+    assert!(!app.apply_highlight_result(&request, stale).expect("stale"));
+    let result = crate::HighlightResult {
+        id: request.id,
+        revision: request.revision,
+        spans: Ok(spans),
+    };
+    assert!(app.apply_highlight_result(&request, result).expect("apply"));
+    assert!(has_keyword_styles(&app));
+    assert!(!app.has_inflight_work());
+    assert!(app.drain_highlight_request().is_none(), "no re-request");
+}
+
+#[test]
+fn highlight_results_for_another_revision_or_path_are_dropped() {
+    let line = "fn main() { let value = 42; }\n";
+    let source = line.repeat(60 * 1024 / line.len());
+    let mut app = App::new(
+        CropBuffer::from_text(&source),
+        PulldownParser::new(),
+        Some(PathBuf::from("/work/x.rs")),
+        80,
+        24,
+    )
+    .expect("app")
+    .with_syntax_highlighter(std::sync::Arc::new(FnKeywords))
+    .with_async_highlight(true);
+    let request = app.drain_highlight_request().expect("request");
+    let spans = tide_syntax_api::SyntaxHighlighter::highlight(&FnKeywords, &request.source, None);
+    // A result for a different revision than the one awaited.
+    let wrong_revision = crate::HighlightResult {
+        id: request.id,
+        revision: tide_types::Revision(request.revision.0 + 1),
+        spans: Ok(spans.clone()),
+    };
+    assert!(
+        !app.apply_highlight_result(&request, wrong_revision)
+            .expect("rev")
+    );
+    assert!(!has_keyword_styles(&app));
+    // A request made for another path (tab rebound) is not adopted.
+    let mut other = request.clone();
+    other.path = Some(PathBuf::from("/work/y.rs"));
+    let result = crate::HighlightResult {
+        id: request.id,
+        revision: request.revision,
+        spans: Ok(spans),
+    };
+    assert!(!app.apply_highlight_result(&other, result).expect("path"));
+    assert!(!has_keyword_styles(&app));
+}
+
+#[test]
+fn a_dead_highlight_worker_stops_waiting_and_stays_plain() {
+    let line = "fn main() { let value = 42; }\n";
+    let source = line.repeat(60 * 1024 / line.len());
+    let mut app = App::new(
+        CropBuffer::from_text(&source),
+        PulldownParser::new(),
+        Some(PathBuf::from("/work/x.rs")),
+        80,
+        24,
+    )
+    .expect("app")
+    .with_syntax_highlighter(std::sync::Arc::new(FnKeywords))
+    .with_async_highlight(true);
+    let _ = app.drain_highlight_request();
+    assert!(app.has_inflight_work());
+    app.abandon_highlight();
+    assert!(!app.has_inflight_work());
+    app.refresh().expect("refresh");
+    assert!(app.drain_highlight_request().is_none(), "no retry loop");
+}

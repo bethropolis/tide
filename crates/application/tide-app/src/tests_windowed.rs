@@ -546,3 +546,26 @@ fn windowed_session_restore_clamps_to_virtual() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn windowed_scroll_keeps_the_bottom_padding() {
+    let source = big_doc(700);
+    let mut app = App::new(
+        CropBuffer::from_text(&source),
+        PulldownParser::new(),
+        Some(PathBuf::from("/work/big.md")),
+        140,
+        40,
+    )
+    .expect("app");
+    // Wheeling to the end (the cursor stays at the top) must reach the
+    // padded bottom, not stop at the unpadded `total - rows`.
+    for _ in 0..4000 {
+        send(&mut app, wheel_down());
+    }
+    let total = app.virtual_line_count();
+    let rows = app.body_rows();
+    let want = app.max_scroll();
+    assert!(want > total - rows, "padding is part of the range");
+    assert_eq!(app.view().scroll_line, want, "total={total}");
+}

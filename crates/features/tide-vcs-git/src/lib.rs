@@ -5,7 +5,8 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tide_vcs_api::{
@@ -78,9 +79,17 @@ impl GitProvider {
     }
 }
 
+/// A path is safe to pass after `--`: non-empty, no NUL, not option-like,
+/// and no `..` path *component* (names like `a..b.txt` are valid files).
 fn safe_path(path: &str) -> bool {
-    !path.is_empty() && !path.contains('\0') && !path.starts_with('-') && !path.contains("..")
+    !path.is_empty()
+        && !path.contains('\0')
+        && !path.starts_with('-')
+        && !path.split(['/', '\\']).any(|part| part == "..")
 }
+
+/// How long a child may linger after closing stdout before it is killed.
+const REAP_GRACE: Duration = Duration::from_millis(500);
 
 fn run_git(cwd: &Path, args: &[&str]) -> std::io::Result<Output> {
     let mut command = Command::new("git");
@@ -108,6 +117,8 @@ fn run_git(cwd: &Path, args: &[&str]) -> std::io::Result<Output> {
     }
     let mut child = command.spawn()?;
     let mut stdout = child.stdout.take().expect("piped stdout");
+    let capped = Arc::new(AtomicBool::new(false));
+    let capped_writer = Arc::clone(&capped);
     let reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 16 * 1024];
@@ -119,6 +130,7 @@ fn run_git(cwd: &Path, args: &[&str]) -> std::io::Result<Output> {
                     if buf.len() + n > MAX_OUTPUT_BYTES {
                         buf.extend_from_slice(&chunk[..MAX_OUTPUT_BYTES - buf.len()]);
                         truncated = true;
+                        capped_writer.store(true, Ordering::SeqCst);
                         break;
                     }
                     buf.extend_from_slice(&chunk[..n]);
@@ -133,8 +145,24 @@ fn run_git(cwd: &Path, args: &[&str]) -> std::io::Result<Output> {
             break status.code();
         }
         if started.elapsed() > TIMEOUT || reader.is_finished() {
-            // Timed out, or the cap closed the pipe: stop the child.
-            if started.elapsed() > TIMEOUT || !matches!(child.try_wait(), Ok(Some(_))) {
+            // Timed out or the cap closed the pipe: stop the child. At a
+            // plain EOF the child is exiting on its own: give it a moment
+            // so a normal exit keeps its real status instead of a kill.
+            if !capped.load(Ordering::SeqCst) && started.elapsed() <= TIMEOUT {
+                let grace = Instant::now();
+                while grace.elapsed() < REAP_GRACE {
+                    if let Some(status) = child.try_wait()? {
+                        let (bytes, truncated) = reader.join().unwrap_or_default();
+                        return Ok(Output {
+                            stdout: String::from_utf8_lossy(&bytes).into_owned(),
+                            truncated,
+                            code: status.code(),
+                        });
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+            if !matches!(child.try_wait(), Ok(Some(_))) {
                 let _ = child.kill();
             }
             break child.wait().ok().and_then(|s| s.code());
@@ -151,9 +179,9 @@ fn run_git(cwd: &Path, args: &[&str]) -> std::io::Result<Output> {
 
 impl VcsProvider for GitProvider {
     fn log(&self, skip: usize, limit: usize) -> Result<Vec<Commit>, VcsError> {
-        if !self.has_head() {
-            return Ok(Vec::new());
-        }
+        // No up-front HEAD probe (an extra process per query): an
+        // unborn branch makes `git log` fail, and only then is HEAD
+        // checked to tell "no commits yet" from a real failure.
         let skip = format!("--skip={skip}");
         let max = format!("--max-count={}", limit.clamp(1, 500));
         let out = self.git(&[
@@ -164,6 +192,9 @@ impl VcsProvider for GitProvider {
             "--format=%H%x1f%an%x1f%at%x1f%s%x1f%(trailers:key=Co-Authored-By,valueonly,separator=%x2C )%x1f%D",
         ])?;
         if out.code != Some(0) && !out.truncated {
+            if !self.has_head() {
+                return Ok(Vec::new());
+            }
             return Err(VcsError("git log failed".to_owned()));
         }
         Ok(parse_log_z(&out.stdout))
@@ -193,16 +224,17 @@ impl VcsProvider for GitProvider {
                 Ok(parse_numstat_z(&out.stdout))
             }
             DiffTarget::Working => {
-                let mut files = if self.has_head() {
-                    let out = self.git(&[
-                        "diff",
-                        "HEAD",
-                        "--numstat",
-                        "-z",
-                        "-M",
-                        "--no-ext-diff",
-                        "--no-textconv",
-                    ])?;
+                // As in `log`: probe HEAD only when the diff fails.
+                let out = self.git(&[
+                    "diff",
+                    "HEAD",
+                    "--numstat",
+                    "-z",
+                    "-M",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                ])?;
+                let mut files = if out.code == Some(0) || out.truncated || self.has_head() {
                     parse_numstat_z(&out.stdout)
                 } else {
                     Vec::new()
@@ -366,6 +398,10 @@ mod tests {
         let provider = GitProvider::new(dir.clone());
         assert!(provider.log(0, 10).expect("log").is_empty(), "no HEAD yet");
         std::fs::write(dir.join("a.txt"), "one\n").expect("write");
+        // Unborn branch: the new file shows as untracked, no error.
+        let work = provider.files(&DiffTarget::Working).expect("working files");
+        assert_eq!(work.len(), 1);
+        assert!(work[0].untracked);
         sh(&dir, &["add", "."]);
         sh(&dir, &["commit", "-q", "-m", "first"]);
         std::fs::write(dir.join("a.txt"), "one\ntwo\n").expect("write");
@@ -419,5 +455,42 @@ mod tests {
         // A temp dir inside an unrelated repo would succeed; only assert no panic.
         let _ = provider.log(0, 5);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn safe_path_rejects_only_real_traversal() {
+        for ok in [
+            "a.txt",
+            "src/lib.rs",
+            "a..b.txt",
+            "v1..v2/notes.md",
+            "..foo",
+            "foo..",
+        ] {
+            assert!(safe_path(ok), "{ok}");
+        }
+        for bad in [
+            "../etc/passwd",
+            "a/../b",
+            "..",
+            "a/..",
+            "",
+            "-rf",
+            "a\0b",
+            "..\\x",
+        ] {
+            assert!(!safe_path(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_normally_exiting_child_keeps_its_exit_status() {
+        // `git --version` closes stdout and exits 0: it must not be killed.
+        let dir = std::env::temp_dir();
+        for _ in 0..20 {
+            let out = run_git(&dir, &["--version"]).expect("run");
+            assert_eq!(out.code, Some(0));
+            assert!(out.stdout.starts_with("git version"));
+        }
     }
 }

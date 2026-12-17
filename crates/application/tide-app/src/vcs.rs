@@ -121,37 +121,85 @@ enum Item {
     Info,
 }
 
-/// A list laid out as display lines: `lines[i].0` is the index into
-/// `items` of the entry that line belongs to (a commit takes two).
+/// A list laid out as display lines. Geometry (`starts`, `total`) is
+/// kept for every entry; the rows themselves only for the entries a
+/// caller asked for (all of them for the short Changes list, the
+/// visible window for History), so a 3000-commit log costs a few
+/// integers per commit instead of three formatted rows.
 struct Layout {
     items: Vec<Item>,
-    lines: Vec<(usize, SidebarRow)>,
+    /// First display line of each entry.
+    starts: Vec<usize>,
+    /// Total display lines.
+    total: usize,
+    /// Built rows, contiguous from display line `rows_from`.
+    rows: Vec<SidebarRow>,
+    rows_from: usize,
 }
 
 impl Layout {
     fn new() -> Self {
         Self {
             items: Vec::new(),
-            lines: Vec::new(),
+            starts: Vec::new(),
+            total: 0,
+            rows: Vec::new(),
+            rows_from: 0,
         }
     }
 
+    /// Adds an entry with its rows built.
     fn push(&mut self, item: Item, rows: Vec<SidebarRow>) {
-        let index = self.items.len();
+        if self.rows.is_empty() {
+            self.rows_from = self.total;
+        }
         self.items.push(item);
-        self.lines.extend(rows.into_iter().map(|row| (index, row)));
+        self.starts.push(self.total);
+        self.total += rows.len();
+        self.rows.extend(rows);
+    }
+
+    /// Adds an entry of `lines` display lines whose rows are built (by
+    /// `build`) only when they overlap the display-line `window`.
+    fn push_in(
+        &mut self,
+        item: Item,
+        lines: usize,
+        window: Option<(usize, usize)>,
+        build: impl FnOnce() -> Vec<SidebarRow>,
+    ) {
+        let first = self.total;
+        let wanted = window.is_some_and(|(lo, hi)| first < hi && first + lines > lo);
+        if wanted {
+            self.push(item, build());
+            debug_assert_eq!(self.total, first + lines);
+        } else {
+            self.items.push(item);
+            self.starts.push(first);
+            self.total += lines;
+        }
     }
 
     /// Display-line range `(first, last)` of entry `item`.
     fn span(&self, item: usize) -> (usize, usize) {
-        let first = self.lines.iter().position(|(i, _)| *i == item).unwrap_or(0);
-        let last = self
-            .lines
-            .iter()
-            .rposition(|(i, _)| *i == item)
-            .unwrap_or(first);
-        (first, last)
+        let first = self.starts.get(item).copied().unwrap_or(0);
+        let end = self.starts.get(item + 1).copied().unwrap_or(self.total);
+        (first, end.saturating_sub(1).max(first))
     }
+
+    /// The entry display line `line` belongs to.
+    fn item_at(&self, line: usize) -> Option<usize> {
+        (line < self.total).then(|| self.starts.partition_point(|&start| start <= line) - 1)
+    }
+}
+
+/// Rows for the Source Control sidebar, windowed (see `vcs_sidebar`).
+pub(crate) struct VcsSidebar {
+    pub(crate) rows: Vec<SidebarRow>,
+    pub(crate) selected: usize,
+    pub(crate) scroll: usize,
+    pub(crate) window_start: usize,
+    pub(crate) total: usize,
 }
 
 /// Viewer state; `Default` is the untouched, request-free state.
@@ -172,7 +220,7 @@ pub(crate) struct VcsState {
     outbox: Vec<VcsRequest>,
     next_id: u64,
     /// Ids of replies the app still wants (anything else is stale).
-    awaiting: HashSet<u64>,
+    awaiting: HashMap<u64, VcsQuery>,
     /// Subset of `awaiting` whose failure is silent (cosmetic lookups).
     cosmetic: HashSet<u64>,
     /// Hosting-service author per full commit hash.
@@ -188,7 +236,7 @@ pub(crate) struct VcsState {
 impl VcsState {
     fn queue(&mut self, query: VcsQuery) {
         self.next_id += 1;
-        self.awaiting.insert(self.next_id);
+        self.awaiting.insert(self.next_id, query.clone());
         self.outbox.push(VcsRequest {
             id: self.next_id,
             query,
@@ -436,92 +484,100 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         layout
     }
 
-    fn history_layout(&self) -> Layout {
+    /// The History list. Rows are built only for entries overlapping
+    /// the display-line `window` (none when `None`); geometry covers
+    /// the whole log.
+    fn history_layout(&self, window: Option<(usize, usize)>) -> Layout {
         let state = &self.vcs;
         let mut layout = Layout::new();
         if !state.log_loaded {
-            layout.push(
-                Item::Info,
-                vec![row(vec![("  Loading…", "status_position")], vec![], false)],
-            );
+            layout.push_in(Item::Info, 1, window, || {
+                vec![row(vec![("  Loading…", "status_position")], vec![], false)]
+            });
         } else if state.commits.is_empty() {
-            layout.push(
-                Item::Info,
+            layout.push_in(Item::Info, 1, window, || {
                 vec![row(
                     vec![("  No commits yet", "status_position")],
                     vec![],
                     false,
-                )],
-            );
+                )]
+            });
         }
         let now = unix_now();
         let gutter = self.native_graphics_enabled();
         for (index, commit) in state.commits.iter().enumerate() {
-            // Like Zed, the subject owns the line; only the agent marker
-            // sits at the right edge (branch labels are not shown).
-            let mut right: Vec<(String, &str)> = Vec::new();
-            if commit.is_agent {
-                right.push((" ✦ ".to_owned(), "status_msg_warn"));
-            }
-            let when = relative_time(commit.timestamp, now);
-            // With graphics, a 4-cell gutter holds the avatar; until (or
-            // unless) it arrives, the author's initials stand in.
-            let has_avatar = self.avatar_of(commit).is_some();
-            let (pad_top, pad_bottom) = if !gutter {
-                ("  ".to_owned(), "  ".to_owned())
-            } else if has_avatar {
-                (" ".repeat(7), " ".repeat(7))
-            } else {
-                (format!("   {:<4}", initials(&commit.author)), " ".repeat(7))
-            };
-            let lines = vec![
-                row(
-                    vec![
-                        (pad_top.as_str(), "status_position"),
-                        (commit.subject.as_str(), "text"),
-                    ],
-                    right,
-                    false,
-                ),
-                SidebarRow {
-                    segments: vec![
-                        (pad_bottom, "text".to_owned()),
-                        (commit.author.clone(), "status_position".to_owned()),
-                        (format!(" • {when}"), "status_position".to_owned()),
-                        (format!(" • {}", commit.short), "status_position".to_owned()),
-                    ],
-                    // Narrow sidebars shed the hash, then the time.
-                    droppable_tail: 2,
-                    continuation: true,
-                    ..SidebarRow::default()
-                },
-                // A blank row of breathing space: part of the entry (it
-                // shares the selection wash), so commits read apart.
-                row(vec![("", "text")], vec![], true),
-            ];
-            layout.push(Item::Commit(index), lines);
+            layout.push_in(Item::Commit(index), 3, window, || {
+                self.commit_rows(commit, now, gutter)
+            });
         }
         if state.log_loaded && !state.exhausted && !state.commits.is_empty() {
-            layout.push(
-                Item::More,
+            layout.push_in(Item::More, 1, window, || {
                 vec![row(
                     vec![("  Load more…", "status_position")],
                     vec![],
                     false,
-                )],
-            );
+                )]
+            });
         }
         layout
     }
 
-    fn layout_of(&self, pane: Pane) -> Layout {
+    /// The three display rows of one commit.
+    fn commit_rows(&self, commit: &Commit, now: i64, gutter: bool) -> Vec<SidebarRow> {
+        // Like Zed, the subject owns the line; only the agent marker
+        // sits at the right edge (branch labels are not shown).
+        let mut right: Vec<(String, &str)> = Vec::new();
+        if commit.is_agent {
+            right.push((" ✦ ".to_owned(), "status_msg_warn"));
+        }
+        let when = relative_time(commit.timestamp, now);
+        // With graphics, a 4-cell gutter holds the avatar; until (or
+        // unless) it arrives, the author's initials stand in.
+        let has_avatar = self.avatar_of(commit).is_some();
+        let (pad_top, pad_bottom) = if !gutter {
+            ("  ".to_owned(), "  ".to_owned())
+        } else if has_avatar {
+            (" ".repeat(7), " ".repeat(7))
+        } else {
+            (format!("   {:<4}", initials(&commit.author)), " ".repeat(7))
+        };
+        vec![
+            row(
+                vec![
+                    (pad_top.as_str(), "status_position"),
+                    (commit.subject.as_str(), "text"),
+                ],
+                right,
+                false,
+            ),
+            SidebarRow {
+                segments: vec![
+                    (pad_bottom, "text".to_owned()),
+                    (commit.author.clone(), "status_position".to_owned()),
+                    (format!(" • {when}"), "status_position".to_owned()),
+                    (format!(" • {}", commit.short), "status_position".to_owned()),
+                ],
+                // Narrow sidebars shed the hash, then the time.
+                droppable_tail: 2,
+                continuation: true,
+                ..SidebarRow::default()
+            },
+            // A blank row of breathing space: part of the entry (it
+            // shares the selection wash), so commits read apart.
+            row(vec![("", "text")], vec![], true),
+        ]
+    }
+
+    /// Layout of `pane`; `window` (display lines) limits which History
+    /// rows are built.
+    fn layout_of(&self, pane: Pane, window: Option<(usize, usize)>) -> Layout {
         match pane {
             Pane::Changes => self.changes_layout(),
-            Pane::History => self.history_layout(),
+            Pane::History => self.history_layout(window),
         }
     }
 
-    fn pane_capacity(&self) -> usize {
+    pub(crate) fn pane_capacity(&self) -> usize {
         self.explorer_rows_visible()
     }
 
@@ -586,11 +642,45 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         Action::Redraw
     }
 
+    /// Whether any worker result is still awaited for the UI to show:
+    /// an off-thread render, a directory listing or a user-visible git
+    /// request (cosmetic avatar lookups do not count). The CLI polls
+    /// fast while this holds and idles at 200 ms otherwise.
+    #[must_use]
+    pub fn has_inflight_work(&self) -> bool {
+        self.pending_render.is_some()
+            || self.render_outbox.is_some()
+            || self.highlight_inflight()
+            || !self.dir_inflight.is_empty()
+            || self
+                .vcs
+                .awaiting
+                .keys()
+                .any(|id| !self.vcs.cosmetic.contains(id))
+    }
+
+    /// The git worker died: forget everything awaited except the ids in
+    /// `keep` (still queued for the respawned worker) so nothing polls
+    /// for results that cannot arrive, and stop the "Loading…" rows.
+    pub fn abandon_vcs_requests(&mut self, keep: &[u64]) {
+        let lost = self.vcs.awaiting.len();
+        self.vcs.awaiting.retain(|id, _| keep.contains(id));
+        self.vcs.cosmetic.retain(|id| keep.contains(id));
+        if self.vcs.awaiting.len() == lost {
+            return;
+        }
+        self.vcs.work_loaded = true;
+        self.vcs.log_loaded = true;
+        self.vcs.loading_more = false;
+        self.vcs.author_pages.clear();
+        self.status = "git: worker stopped unexpectedly".to_owned();
+    }
+
     /// Applies one worker result; `true` when it changed the view.
     pub fn apply_vcs_response(&mut self, response: VcsResponse) -> bool {
-        if !self.vcs.awaiting.remove(&response.id) {
+        let Some(query) = self.vcs.awaiting.remove(&response.id) else {
             return false;
-        }
+        };
         let cosmetic = self.vcs.cosmetic.remove(&response.id);
         let reply = match response.reply {
             Ok(reply) => reply,
@@ -601,11 +691,20 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             }
             Err(message) => {
                 self.status = format!("git: {message}");
-                // Stop showing "Loading…" forever.
-                self.vcs.work_loaded = true;
-                self.vcs.log_loaded = true;
-                self.vcs.exhausted = true;
-                self.vcs.loading_more = false;
+                // Only the failed request's own state changes: a failed
+                // diff must not end History paging, and a failed later
+                // log page stays retryable.
+                match query {
+                    // Stop showing "Loading…" forever.
+                    VcsQuery::Files(DiffTarget::Working) => self.vcs.work_loaded = true,
+                    VcsQuery::Log { skip: 0, .. } => {
+                        self.vcs.log_loaded = true;
+                        self.vcs.exhausted = true;
+                        self.vcs.loading_more = false;
+                    }
+                    VcsQuery::Log { .. } => self.vcs.loading_more = false,
+                    _ => {}
+                }
                 return true;
             }
         };
@@ -693,27 +792,34 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
 
     /// Main-list rows for the Source Control view:
     /// `(rows, selected, scroll)`; `None` in the file-tree view.
-    pub(crate) fn vcs_sidebar(&self) -> Option<(Vec<SidebarRow>, usize, usize)> {
+    ///
+    /// Only the rows around the viewport are built (`window_start`
+    /// is the display line of `rows[0]`, `total` the full line count)
+    /// so a long log costs the same as a short one. The window begins
+    /// at the selected entry when that entry overlaps the viewport,
+    /// so the renderer can still wash its continuation lines.
+    pub(crate) fn vcs_sidebar(&self) -> Option<VcsSidebar> {
         let pane = self.vcs.view.pane()?;
-        let layout = self.layout_of(pane);
-        let selected_item = self.vcs.sel(pane).min(layout.items.len().saturating_sub(1));
-        let selected = layout.span(selected_item).0;
         let cap = self.pane_capacity();
+        // Geometry first (cheap), rows for the viewport second.
+        let geometry = self.layout_of(pane, None);
         let scroll = self
             .vcs
             .scroll(pane)
-            .min(layout.lines.len().saturating_sub(cap));
-        let rows = layout.lines.into_iter().map(|(_, row)| row).collect();
-        Some((rows, selected, scroll))
-    }
-
-    /// Starts loading avatars for the newest commits in the background
-    /// (the CLI calls this once, after the first frame), so they are
-    /// already cached when History opens. No-op without native graphics.
-    pub fn prefetch_avatars(&mut self) {
-        if self.vcs.authors.is_empty() {
-            self.request_authors(0);
-        }
+            .min(geometry.total.saturating_sub(cap));
+        let selected_item = self
+            .vcs
+            .sel(pane)
+            .min(geometry.items.len().saturating_sub(1));
+        let selected = geometry.span(selected_item).0;
+        let layout = self.layout_of(pane, Some((scroll, scroll + cap)));
+        Some(VcsSidebar {
+            rows: layout.rows,
+            selected,
+            scroll,
+            window_start: layout.rows_from,
+            total: layout.total,
+        })
     }
 
     /// Queues the author lookup for log page `skip` (once at a time).
@@ -743,15 +849,25 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         if self.vcs.view != SidebarView::History || !self.native_graphics_enabled() {
             return Vec::new();
         }
-        let layout = self.history_layout();
+        let layout = self.history_layout(None);
+        let cap = self.pane_capacity();
+        let scroll = self
+            .vcs
+            .scroll(Pane::History)
+            .min(layout.total.saturating_sub(cap));
+        // Entries overlapping the viewport only.
+        let first_item = layout.item_at(scroll).unwrap_or(0);
         let mut out = Vec::new();
-        for (position, item) in layout.items.iter().enumerate() {
+        for position in first_item..layout.items.len() {
             let first = layout.span(position).0;
-            if let Item::Commit(index) = item
+            if first >= scroll + cap {
+                break;
+            }
+            if let Item::Commit(index) = layout.items[position]
                 && let Some(pixels) = self
                     .vcs
                     .commits
-                    .get(*index)
+                    .get(index)
                     .and_then(|commit| self.avatar_of(commit))
             {
                 out.push(SidebarAvatar { row: first, pixels });
@@ -761,7 +877,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     }
 
     fn vcs_keep_selection_visible(&mut self, pane: Pane) {
-        let layout = self.layout_of(pane);
+        let layout = self.layout_of(pane, None);
         let cap = self.pane_capacity();
         let item = self.vcs.sel(pane).min(layout.items.len().saturating_sub(1));
         *self.vcs.sel_mut(pane) = item;
@@ -772,7 +888,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         } else if last >= *scroll + cap {
             *scroll = last + 1 - cap;
         }
-        *scroll = (*scroll).min(layout.lines.len().saturating_sub(cap));
+        *scroll = (*scroll).min(layout.total.saturating_sub(cap));
     }
 
     /// Re-requests what the visible tab shows.
@@ -793,7 +909,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         let Some(pane) = self.vcs.view.pane() else {
             return Action::None;
         };
-        let layout = self.layout_of(pane);
+        let layout = self.layout_of(pane, None);
         let len = layout.items.len();
         let page = self.pane_capacity();
         let step = |app: &mut Self, to: usize| {
@@ -834,7 +950,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     /// Activates entry `index` of `pane` (Enter/click): opens a file's
     /// diff or a commit's whole diff, pages the log.
     pub(crate) fn vcs_activate(&mut self, pane: Pane, index: usize) -> Action {
-        let layout = self.layout_of(pane);
+        let layout = self.layout_of(pane, None);
         let Some(item) = layout.items.get(index).cloned() else {
             return Action::None;
         };
@@ -874,7 +990,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         if self.vcs.view != SidebarView::History || self.vcs.commits.is_empty() {
             return;
         }
-        let total = self.layout_of(Pane::History).lines.len();
+        let total = self.layout_of(Pane::History, None).total;
         let max = total.saturating_sub(self.pane_capacity());
         if self.vcs.scroll(Pane::History) >= max {
             self.vcs_load_more();
@@ -886,7 +1002,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         let Some(pane) = self.vcs.view.pane() else {
             return;
         };
-        let total = self.layout_of(pane).lines.len();
+        let total = self.layout_of(pane, None).total;
         let max = total.saturating_sub(self.pane_capacity());
         let scroll = self.vcs.scroll_mut(pane);
         *scroll = if down {
@@ -924,10 +1040,10 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                 },
             );
         }
-        let layout = self.layout_of(pane);
+        let layout = self.layout_of(pane, None);
         let line = self.vcs.scroll(pane) + (row - 1);
-        Some(match layout.lines.get(line) {
-            Some((item, _)) => self.vcs_activate(pane, *item),
+        Some(match layout.item_at(line) {
+            Some(item) => self.vcs_activate(pane, item),
             None => Action::Redraw,
         })
     }

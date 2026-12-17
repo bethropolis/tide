@@ -61,11 +61,16 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         let Some(query) = self.palette.as_ref().map(|state| state.query.clone()) else {
             return;
         };
-        let labels: Vec<String> = self
-            .files
-            .iter()
-            .map(|path| path.display().to_string())
-            .collect();
+        // Labels are cached per file-list state: every mutation of
+        // `files` clears the cache, so a length match means current.
+        if self.palette_labels.len() != self.files.len() {
+            self.palette_labels = self
+                .files
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect();
+        }
+        let labels = &self.palette_labels;
         let filtered: Vec<PathBuf> = match &self.matcher {
             Some(matcher) => {
                 let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
@@ -79,7 +84,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
                 let needle = query.to_lowercase();
                 self.files
                     .iter()
-                    .zip(&labels)
+                    .zip(labels)
                     .filter(|(_, label)| label.to_lowercase().contains(&needle))
                     .map(|(path, _)| path.clone())
                     .collect()
@@ -115,9 +120,11 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         self.files_truncated = false;
         if clear {
             self.files.clear();
+            self.palette_labels.clear();
         } else {
             self.files.sort();
             self.files.dedup();
+            self.palette_labels.clear();
         }
         self.recompute_palette_preserving_selection();
     }
@@ -135,13 +142,33 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         if generation != self.files_generation {
             return false;
         }
-        for path in &batch {
-            if let Err(index) = self
-                .files
-                .binary_search_by(|entry| entry.as_path().cmp(path.as_path()))
-            {
-                self.files.insert(index, path.clone());
+        // One sorted merge instead of a `Vec::insert` (memmove) per
+        // path; duplicates against the index or within the batch drop.
+        let mut fresh: Vec<PathBuf> = batch
+            .into_iter()
+            .filter(|path| {
+                self.files
+                    .binary_search_by(|entry| entry.as_path().cmp(path.as_path()))
+                    .is_err()
+            })
+            .collect();
+        fresh.sort();
+        fresh.dedup();
+        if !fresh.is_empty() {
+            self.palette_labels.clear();
+            let old = std::mem::take(&mut self.files);
+            let mut merged = Vec::with_capacity(old.len() + fresh.len());
+            let (mut a, mut b) = (old.into_iter().peekable(), fresh.into_iter().peekable());
+            while let (Some(x), Some(y)) = (a.peek(), b.peek()) {
+                if x <= y {
+                    merged.push(a.next().expect("peeked"));
+                } else {
+                    merged.push(b.next().expect("peeked"));
+                }
             }
+            merged.extend(a);
+            merged.extend(b);
+            self.files = merged;
         }
         self.palette_indexing = true;
         self.recompute_palette_preserving_selection();

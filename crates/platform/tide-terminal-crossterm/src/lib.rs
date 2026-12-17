@@ -294,21 +294,34 @@ impl Terminal for CrosstermTerminal {
         timeout: std::time::Duration,
     ) -> Result<Option<TerminalEvent>, TerminalError> {
         self.require_started()?;
-        let start = std::time::Instant::now();
-        loop {
-            let Some(remaining) = timeout.checked_sub(start.elapsed()) else {
-                return Ok(None);
-            };
-            if remaining.is_zero() {
-                return Ok(None);
-            }
-            if !event::poll(remaining).map_err(err)? {
-                return Ok(None);
-            }
-            match map::map_event(event::read().map_err(err)?) {
-                Some(event) => return Ok(Some(event)),
-                None => continue,
-            }
+        poll_event(
+            timeout,
+            |wait| event::poll(wait).map_err(err),
+            || Ok(map::map_event(event::read().map_err(err)?)),
+        )
+    }
+}
+
+/// The body of `next_event_timeout` over injected `poll`/`read` closures
+/// (testable without a tty).
+///
+/// Always polls at least once, even with a zero timeout: the CLI drains
+/// queued events with `Duration::ZERO`, and skipping the poll made that
+/// drain a no-op (one event per frame). Events `read` maps to `None`
+/// (key releases, focus) are skipped without extending the deadline.
+fn poll_event(
+    timeout: std::time::Duration,
+    mut poll: impl FnMut(std::time::Duration) -> Result<bool, TerminalError>,
+    mut read: impl FnMut() -> Result<Option<TerminalEvent>, TerminalError>,
+) -> Result<Option<TerminalEvent>, TerminalError> {
+    let start = std::time::Instant::now();
+    loop {
+        let remaining = timeout.saturating_sub(start.elapsed());
+        if !poll(remaining)? {
+            return Ok(None);
+        }
+        if let Some(event) = read()? {
+            return Ok(Some(event));
         }
     }
 }
@@ -473,6 +486,48 @@ pub fn osc8_escape(destination: &str, text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn zero_timeout_still_polls_and_returns_a_queued_event() {
+        let queued = std::cell::RefCell::new(vec![TerminalEvent::Resize {
+            width: 3,
+            height: 4,
+        }]);
+        let mut polls = 0;
+        let got = poll_event(
+            Duration::ZERO,
+            |wait| {
+                polls += 1;
+                assert_eq!(wait, Duration::ZERO);
+                Ok(!queued.borrow().is_empty())
+            },
+            || Ok(queued.borrow_mut().pop()),
+        )
+        .expect("ok");
+        assert!(got.is_some(), "a queued event must be returned");
+        assert_eq!(polls, 1);
+    }
+
+    #[test]
+    fn ignored_events_are_skipped_and_an_empty_queue_ends_the_wait() {
+        let mut remaining = 3;
+        let got = poll_event(
+            Duration::ZERO,
+            |_| {
+                let more = remaining > 0;
+                remaining -= 1;
+                Ok(more)
+            },
+            || Ok(None),
+        )
+        .expect("ok");
+        assert!(got.is_none());
+        assert_eq!(
+            remaining, -1,
+            "every ignored event was consumed, then one empty poll"
+        );
+    }
 
     fn env_with(colorterm: Option<&str>) -> impl Fn(&str) -> Option<String> {
         let value = colorterm.map(str::to_owned);

@@ -266,3 +266,40 @@ fn dirty_tab_is_marked_in_the_tab_items() {
     assert!(app.view().overlay.tabs[0].dirty);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn model_text(app: &TestApp) -> Vec<String> {
+    app.view().model.lines.iter().map(|l| l.text()).collect()
+}
+
+#[test]
+fn switching_back_reuses_the_parked_parse_and_matches_a_fresh_one() {
+    let a = "# Alpha\n\nfirst *para*\n\n- one\n- two\n";
+    let b = "# Beta\n\n```rs\nlet x = 1;\n```\n";
+    let (mut app, paths, dir) = app_with_files("parked", &[("a.md", a), ("b.md", b)]);
+    app.open_file(paths[1].clone()).expect("open b");
+    let fresh_b = model_text(&app);
+    app.activate_tab(0).expect("to a");
+    let after_a = model_text(&app);
+    app.activate_tab(1).expect("to b");
+    assert_eq!(
+        model_text(&app),
+        fresh_b,
+        "parked parse renders like a fresh one"
+    );
+    app.activate_tab(0).expect("to a");
+    assert_eq!(model_text(&app), after_a);
+    // Editing on top of the reused parse behaves like editing a fresh one.
+    app.handle_event(key(KC::Char('i'))).expect("insert");
+    type_chars(&mut app, "Z");
+    assert!(model_text(&app).iter().any(|line| line.contains('Z')));
+    app.activate_tab(1).expect("to b");
+    app.activate_tab(0).expect("back to edited a");
+    assert!(model_text(&app).iter().any(|line| line.contains('Z')));
+    // A clean tab changed on disk reloads instead of showing the old parse.
+    app.activate_tab(1).expect("to b");
+    std::fs::write(&paths[1], "# Changed\n").expect("rewrite");
+    app.activate_tab(0).expect("to a");
+    app.activate_tab(1).expect("to b");
+    assert!(model_text(&app).iter().any(|line| line.contains("Changed")));
+    let _ = std::fs::remove_dir_all(&dir);
+}

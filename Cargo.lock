@@ -1947,6 +1947,7 @@ dependencies = [
 name = "tide-bootstrap"
 version = "0.1.0"
 dependencies = [
+ "criterion",
  "ratatui",
  "tide-app",
  "tide-badge",

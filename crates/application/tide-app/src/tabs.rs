@@ -14,6 +14,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use tide_buffer_api::TextBuffer;
 use tide_history::History;
@@ -46,7 +47,16 @@ pub(crate) struct TabSnapshot {
     pub(crate) over_markdown_limit: bool,
     pub(crate) image_preview: bool,
     pub(crate) collapsed_details: HashSet<u64>,
+    /// The parsed document of this tab, kept so switching back skips the
+    /// parse (the parse cache cannot serve it: every buffer replacement
+    /// bumps the revision it is keyed on). Only the most recently parked
+    /// tab keeps one, and only up to `PARKED_DOCUMENT_MAX_SOURCE` bytes
+    /// of source, so memory stays bounded to one extra parsed document.
+    pub(crate) document: Option<tide_document::Document>,
 }
+
+/// Largest source whose parsed document is parked with its tab.
+const PARKED_DOCUMENT_MAX_SOURCE: usize = 8 * 1024 * 1024;
 
 impl TabSnapshot {
     fn modified(&self) -> bool {
@@ -124,6 +134,23 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         // Close any open typing group so the parked history has no open
         // transaction (undo would refuse it otherwise).
         self.end_edit_group();
+        // Park the parsed document only when it is the current parse of
+        // exactly this text (see `refresh_inner`'s reuse rule).
+        let parked = (self.document_source.is_some()
+            && self.document.revision == self.buffer.revision()
+            && self.buffer.byte_len() <= PARKED_DOCUMENT_MAX_SOURCE)
+            .then(|| {
+                std::mem::replace(
+                    &mut self.document,
+                    tide_document::Document::new(self.buffer.revision()),
+                )
+            });
+        // One parked document at most: the newest replaces the rest.
+        if parked.is_some() {
+            for tab in self.tabs.iter_mut().flatten() {
+                tab.document = None;
+            }
+        }
         TabSnapshot {
             path: self.path.clone(),
             virtual_title: self.virtual_title.clone(),
@@ -139,6 +166,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             over_markdown_limit: self.over_markdown_limit,
             image_preview: self.image_preview,
             collapsed_details: std::mem::take(&mut self.collapsed_details),
+            document: parked,
         }
     }
 
@@ -212,9 +240,17 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             snapshot.text = text;
             snapshot.saved_disk_state = disk_fingerprint_of(&path);
             snapshot.history = History::new();
+            snapshot.document = None;
             self.status = format!("Reloaded {} (changed on disk)", path.display());
         }
         self.replace_buffer_contents(&snapshot.text)?;
+        // Re-adopt the parked parse of this very text under the buffer's
+        // new revision; `refresh_inner` verifies the source still matches.
+        if let Some(mut document) = snapshot.document.take() {
+            document.revision = self.buffer.revision();
+            self.document = document;
+            self.document_source = Some(Arc::from(snapshot.text.as_str()));
+        }
         self.line_ending = snapshot.line_ending;
         self.history = snapshot.history;
         self.edit_group = None;

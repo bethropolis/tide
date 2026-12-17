@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::sync::Arc;
 pub use tide_types::{ByteOffset, SourceRange};
 
 /// Stable semantic style names emitted in [`HighlightedSpan::style`].
@@ -131,22 +132,25 @@ pub trait SyntaxHighlighter: Send + Sync {
     /// `text` fields (equivalently, slicing `source` by each `range`)
     /// reproduces `source` exactly, ranges are in ascending order,
     /// and no span is empty. Empty source yields no spans.
-    fn highlight(&self, source: &str, language_hint: Option<&str>) -> Vec<HighlightedSpan>;
+    ///
+    /// Returned shared (`Arc<[_]>`): a cache hit is a reference-count
+    /// bump instead of a deep copy of tens of thousands of spans.
+    fn highlight(&self, source: &str, language_hint: Option<&str>) -> Arc<[HighlightedSpan]>;
 
     /// Highlights `source` as a single plain span (no spans for empty
     /// source). Utility for [`highlight`](Self::highlight)
     /// implementations' unknown-language fallback.
-    fn highlight_plain(&self, source: &str) -> Vec<HighlightedSpan> {
+    fn highlight_plain(&self, source: &str) -> Arc<[HighlightedSpan]> {
         if source.is_empty() {
-            Vec::new()
+            Arc::from(Vec::new())
         } else {
-            vec![HighlightedSpan::plain(
+            Arc::from(vec![HighlightedSpan::plain(
                 SourceRange {
                     start: ByteOffset::ZERO,
                     end: ByteOffset::from(source.len()),
                 },
                 source.to_string(),
-            )]
+            )])
         }
     }
 }
@@ -206,7 +210,7 @@ mod tests {
     struct PlainOnly;
 
     impl SyntaxHighlighter for PlainOnly {
-        fn highlight(&self, source: &str, _language_hint: Option<&str>) -> Vec<HighlightedSpan> {
+        fn highlight(&self, source: &str, _language_hint: Option<&str>) -> Arc<[HighlightedSpan]> {
             self.highlight_plain(source)
         }
     }

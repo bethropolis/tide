@@ -64,6 +64,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         // at the old one; the id counter stays monotonic so late
         // results for the old tree cannot collide with new ones.
         self.dir_listing_outbox.clear();
+        self.dir_inflight.clear();
         self.pending_reveal = None;
         self.reflow_sidebar();
         self
@@ -256,6 +257,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
     #[must_use]
     pub fn with_files(mut self, files: Vec<PathBuf>) -> Self {
         self.files = files;
+        self.palette_labels.clear();
         self.files_generation = 0;
         self.palette_indexing = false;
         self.files_truncated = false;
@@ -276,6 +278,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             .binary_search_by(|entry| entry.as_path().cmp(path))
         {
             self.files.insert(index, path.to_path_buf());
+            self.palette_labels.clear();
         }
         self.recompute_palette_preserving_selection();
     }
@@ -289,6 +292,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             .binary_search_by(|entry| entry.as_path().cmp(path))
         {
             self.files.remove(index);
+            self.palette_labels.clear();
         }
         self.recompute_palette_preserving_selection();
     }
@@ -360,6 +364,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             return None;
         }
         self.advance_dir_listing_id();
+        self.dir_inflight.insert(id);
         self.dir_listing_outbox.push(DirListingRequest {
             request_id: id,
             path: path.to_path_buf(),
@@ -386,6 +391,19 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         }
     }
 
+    /// Whether no listing is awaited.
+    #[must_use]
+    pub fn dir_inflight_is_empty(&self) -> bool {
+        self.dir_inflight.is_empty()
+    }
+
+    /// Forgets in-flight listings whose worker died, except the ids in
+    /// `keep` (requests still queued for a respawned worker). Without
+    /// this the CLI would poll fast forever for results that never come.
+    pub fn abandon_dir_listings(&mut self, keep: &[u64]) {
+        self.dir_inflight.retain(|id| keep.contains(id));
+    }
+
     /// Drains queued listing requests for the owner (CLI) pump to
     /// forward to its worker. Empty when nothing is pending.
     pub fn drain_dir_listing_requests(&mut self) -> Vec<DirListingRequest> {
@@ -406,6 +424,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
         result: Result<DirListing, String>,
         request_id: u64,
     ) -> bool {
+        self.dir_inflight.remove(&request_id);
         let previous_entry = self
             .selected_explorer_entry()
             .map(|entry| (entry.path, entry.kind));
@@ -472,6 +491,7 @@ impl<B: TextBuffer, P: MarkdownParser> App<B, P> {
             return false;
         }
         self.advance_dir_listing_id();
+        self.dir_inflight.insert(id);
         self.dir_listing_outbox.push(DirListingRequest {
             request_id: id,
             path: path.to_path_buf(),

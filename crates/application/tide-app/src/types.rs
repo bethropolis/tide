@@ -341,7 +341,7 @@ pub struct DirListingResult {
 /// service. Only Tide-owned/domain types ride here — no provider
 /// types enter the app's public API. Production `refresh` mints
 /// one only on the eligible path (doc §3.2: offload enabled by the
-/// composition root, source ≥512 KiB, Markdown, revision changed,
+/// composition root, source ≥4 MiB, Markdown, revision changed,
 /// lag gate clear; §3.5 slice 3 removed the image gate — the
 /// shared [`ImageResolver`](crate::ImageResolver) rides along so
 /// the worker resolves block images off-thread).

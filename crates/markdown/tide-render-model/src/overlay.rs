@@ -25,19 +25,40 @@ pub struct PaletteData {
     /// Number of files indexed so far (`items` may be far fewer
     /// while a query filters the partial index).
     pub indexed_files: usize,
+    /// Absolute index of `items[0]`. Apps with long lists send only the
+    /// visible window, so `items` can be a slice of the full list;
+    /// `selected`, `scroll_offset` and every index a renderer or
+    /// hit-test uses stay absolute.
+    pub window_start: usize,
+    /// Length of the full list when `items` is only a window of it;
+    /// `0` means `items` is the whole list.
+    pub total: usize,
 }
 
 impl PaletteData {
+    /// Length of the full list (see [`PaletteData::total`]).
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.total.max(self.window_start + self.items.len())
+    }
+
+    /// Whether the full list is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The item at absolute index `index`, if it is in the carried window.
+    #[must_use]
+    pub fn item(&self, index: usize) -> Option<&String> {
+        self.items.get(index.checked_sub(self.window_start)?)
+    }
+
     /// The `(start, end)` window of `items` to draw for `capacity`
     /// visible rows. See [`visible_window`].
     #[must_use]
     pub fn visible_window(&self, capacity: usize) -> (usize, usize) {
-        visible_window(
-            self.items.len(),
-            self.selected,
-            self.scroll_offset,
-            capacity,
-        )
+        visible_window(self.len(), self.selected, self.scroll_offset, capacity)
     }
 
     /// `selected` clamped into the item list (`0` when empty). The
@@ -45,7 +66,7 @@ impl PaletteData {
     /// selection still highlights the item the window actually shows.
     #[must_use]
     pub fn clamped_selected(&self) -> usize {
-        self.selected.min(self.items.len().saturating_sub(1))
+        self.selected.min(self.len().saturating_sub(1))
     }
 }
 
@@ -330,8 +351,17 @@ pub fn sidebar_cell_at(
 pub struct OverlayData {
     /// Sidebar rows (already indented/formatted by the application).
     pub sidebar: Vec<SidebarRow>,
-    /// Index of the selected sidebar row.
+    /// Index of the selected sidebar row (absolute: an index into the
+    /// full list even when `sidebar` carries only a window of it).
     pub sidebar_selected: usize,
+    /// Absolute index of `sidebar[0]`. Long lists (Explorer, History)
+    /// send only the rows around the viewport; every other index in
+    /// this struct (`sidebar_selected`, `sidebar_scroll`,
+    /// `sidebar_hovered`, avatar rows) stays absolute.
+    pub sidebar_window_start: usize,
+    /// Length of the full list when `sidebar` is only a window of it;
+    /// `0` means `sidebar` is the whole list.
+    pub sidebar_total: usize,
     /// Fuzzy palette, when open.
     pub palette: Option<PaletteData>,
     /// First sidebar entry index drawn (independent scroll offset;
@@ -379,6 +409,16 @@ pub struct OverlayData {
     /// Avatars to paint over blank gutters of sidebar rows (native
     /// graphics only).
     pub sidebar_avatars: Vec<SidebarAvatar>,
+}
+
+impl OverlayData {
+    /// Number of sidebar rows in the full list (see
+    /// [`OverlayData::sidebar_total`]).
+    #[must_use]
+    pub fn sidebar_len(&self) -> usize {
+        self.sidebar_total
+            .max(self.sidebar_window_start + self.sidebar.len())
+    }
 }
 
 /// Computes the visible `(start, end)` slice of a list of
@@ -604,6 +644,7 @@ mod tests {
             scroll_offset,
             indexing: false,
             indexed_files: items,
+            ..Default::default()
         }
     }
 

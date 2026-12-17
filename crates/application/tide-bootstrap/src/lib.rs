@@ -19,9 +19,9 @@
 
 pub use tide_app::{
     Action, AppError, BadgeFetchData, BadgeFetchKind, BadgeRequest, BadgeResult, BadgesMode,
-    DirLister, DirListingRequest, DirListingResult, ImageLoader, ImageResolver, ImageSource,
-    RenderOutcome, RenderRequest, RenderResult, RenderStats, default_badge_cache_path,
-    load_badge_cache,
+    DirLister, DirListingRequest, DirListingResult, HighlightRequest, HighlightResult, ImageLoader,
+    ImageResolver, ImageSource, RenderOutcome, RenderRequest, RenderResult, RenderStats,
+    default_badge_cache_path, load_badge_cache,
 };
 pub use tide_session::{Session, default_session_path};
 pub use tide_terminal_crossterm::CrosstermTerminal;
@@ -196,6 +196,9 @@ pub fn build_app_with_graphics(
     )?
     .with_config(config)
     .with_workspace(workspace)
+    // Before the highlighter is wired: its construction-time refresh must
+    // already take the background path, not highlight synchronously.
+    .with_async_highlight(true)
     .with_syntax_highlighter(Arc::new(syntax_highlighter()))
     .with_fuzzy_matcher(Arc::new(fuzzy_matcher()))
     // Block-image decoding (tide-image behind the app's injected
@@ -967,6 +970,37 @@ pub fn render_worker_loop<P: MarkdownParser>(
     }
 }
 
+/// Highlight worker loop: answers each [`HighlightRequest`] (newest wins
+/// when several queue up) until the sender is dropped. A panic inside the
+/// highlighter becomes an `Err` result for that request.
+pub fn highlight_worker_loop(
+    requests: std::sync::mpsc::Receiver<HighlightRequest>,
+    results: std::sync::mpsc::Sender<(HighlightRequest, HighlightResult)>,
+) {
+    let highlighter = syntax_highlighter();
+    while let Ok(mut request) = requests.recv() {
+        while let Ok(newer) = requests.try_recv() {
+            request = newer;
+        }
+        let spans = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            tide_syntax_api::SyntaxHighlighter::highlight(
+                &highlighter,
+                &request.source,
+                request.hint.as_deref(),
+            )
+        }))
+        .map_err(|_| "highlight panicked".to_owned());
+        let result = HighlightResult {
+            id: request.id,
+            revision: request.revision,
+            spans,
+        };
+        if results.send((request, result)).is_err() {
+            break;
+        }
+    }
+}
+
 /// Dynamic-badge fetch service (plan §4, Phase B): the worker-side
 /// owner of a [`BadgeFetcher`](tide_badge_api::BadgeFetcher),
 /// generic like [`RenderService`] so tests can substitute a stub
@@ -1145,6 +1179,17 @@ impl tide_vcs_api::VcsProvider for GitWithGithub {
 /// [`VcsRequest`] through `provider` until the request sender is
 /// dropped or a result send fails. A panicking provider becomes an
 /// `Err` reply for that request instead of a dead worker.
+/// Whether `request` is a cosmetic lookup (author names, avatar
+/// downloads). Those run on their own worker so a slow network call
+/// can never delay a diff or status request on the git worker.
+#[must_use]
+pub fn vcs_request_is_cosmetic(request: &VcsRequest) -> bool {
+    matches!(
+        request.query,
+        tide_vcs_api::VcsQuery::Authors { .. } | tide_vcs_api::VcsQuery::Avatar(_)
+    )
+}
+
 pub fn vcs_worker_loop(
     requests: std::sync::mpsc::Receiver<VcsRequest>,
     results: std::sync::mpsc::Sender<VcsResponse>,

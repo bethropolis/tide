@@ -16,6 +16,8 @@ const AVATAR_PX: u32 = 64;
 const MAX_AVATAR_BYTES: usize = 512 * 1024;
 /// Cap on `gh` stdout (100 commits is a few KiB).
 const MAX_GH_BYTES: usize = 256 * 1024;
+/// How long a child may linger after closing stdout before it is killed.
+const REAP_GRACE: Duration = Duration::from_millis(500);
 const TIMEOUT: Duration = Duration::from_secs(12);
 const AVATAR_HOST_PREFIX: &str = "https://avatars.githubusercontent.com/";
 
@@ -278,6 +280,8 @@ fn collect(mut command: Command, cap: usize, failure: &str) -> Result<Vec<u8>, S
         .stderr(Stdio::null());
     let mut child = command.spawn().map_err(|_| failure.to_owned())?;
     let mut stdout = child.stdout.take().ok_or_else(|| failure.to_owned())?;
+    let capped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let capped_writer = std::sync::Arc::clone(&capped);
     let reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
         let mut chunk = [0_u8; 8192];
@@ -286,6 +290,7 @@ fn collect(mut command: Command, cap: usize, failure: &str) -> Result<Vec<u8>, S
                 Ok(0) | Err(_) => return (buf, false),
                 Ok(n) => {
                     if buf.len() + n > cap {
+                        capped_writer.store(true, std::sync::atomic::Ordering::SeqCst);
                         return (buf, true);
                     }
                     buf.extend_from_slice(&chunk[..n]);
@@ -299,6 +304,20 @@ fn collect(mut command: Command, cap: usize, failure: &str) -> Result<Vec<u8>, S
             break Some(status);
         }
         if started.elapsed() > TIMEOUT || reader.is_finished() {
+            // At a plain EOF the child is exiting by itself: let it keep
+            // its real status. Kill on timeout or when the cap tripped.
+            if !capped.load(std::sync::atomic::Ordering::SeqCst) && started.elapsed() <= TIMEOUT {
+                let grace = Instant::now();
+                while grace.elapsed() < REAP_GRACE {
+                    if let Ok(Some(_)) = child.try_wait() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                break child.wait().ok();
+            }
             let _ = child.kill();
             break child.wait().ok();
         }

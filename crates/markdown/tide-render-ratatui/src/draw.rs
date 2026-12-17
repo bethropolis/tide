@@ -99,7 +99,7 @@ pub fn sidebar_avatar_images<'a>(
         !overlay.sidebar_strip.is_empty(),
     );
     let capacity = main_rows.saturating_sub(1);
-    let len = overlay.sidebar.len();
+    let len = overlay.sidebar_len();
     let start = overlay.sidebar_scroll.min(len.saturating_sub(capacity));
     let end = start.saturating_add(capacity).min(len);
     overlay
@@ -1289,7 +1289,7 @@ fn draw_explorer_scrollbar(
     overlay: &OverlayData,
 ) {
     let capacity = usize::from(body_height).saturating_sub(1);
-    let len = overlay.sidebar.len();
+    let len = overlay.sidebar_len();
     if capacity == 0 || len <= capacity || body.x < area.x.saturating_add(2) {
         return;
     }
@@ -1477,19 +1477,28 @@ fn sidebar_row_line(
 /// Lines for `rows[start..end]`, applying `highlight` and hover.
 fn sidebar_row_lines(
     rows: &[SidebarRow],
-    start: usize,
-    end: usize,
+    window_start: usize,
+    range: std::ops::Range<usize>,
     theme: &Theme,
     highlight: RowHighlight,
     hovered: Option<usize>,
     width: usize,
 ) -> Vec<UiLine<'static>> {
-    (start..end.min(rows.len()))
+    let window_end = window_start + rows.len();
+    (range.start.max(window_start)..range.end.min(window_end))
         .map(|i| {
-            let row = &rows[i];
+            let row = &rows[i - window_start];
             let selected = match highlight {
+                // A selection above the carried window can only reach it
+                // through continuation lines of an entry the app starts
+                // the window at, so nothing above the window is selected.
                 RowHighlight::Selected(sel) => {
-                    i == sel || (i > sel && rows[sel + 1..=i].iter().all(|r| r.continuation))
+                    sel >= window_start
+                        && (i == sel
+                            || (i > sel
+                                && rows[sel + 1 - window_start..=i - window_start]
+                                    .iter()
+                                    .all(|r| r.continuation)))
                 }
                 RowHighlight::Active => row.is_active,
             };
@@ -1593,9 +1602,9 @@ fn draw_sidebar(
     // the selection.
     let selected = overlay
         .sidebar_selected
-        .min(overlay.sidebar.len().saturating_sub(1));
+        .min(overlay.sidebar_len().saturating_sub(1));
     let capacity = main_rows.saturating_sub(1);
-    let len = overlay.sidebar.len();
+    let len = overlay.sidebar_len();
     let start = overlay.sidebar_scroll.min(len.saturating_sub(capacity));
     let end = start.saturating_add(capacity).min(len);
     let highlight = if overlay.sidebar_focused {
@@ -1631,8 +1640,8 @@ fn draw_sidebar(
     let mut lines = vec![header];
     lines.extend(sidebar_row_lines(
         &overlay.sidebar,
-        start,
-        end,
+        overlay.sidebar_window_start,
+        start..end,
         theme,
         highlight,
         overlay.sidebar_hovered,
@@ -3332,6 +3341,7 @@ mod tests {
                 scroll_offset: 0,
                 indexing: false,
                 indexed_files: 2,
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -3380,6 +3390,7 @@ mod tests {
                 scroll_offset: 0,
                 indexing: false,
                 indexed_files: 3,
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -3413,6 +3424,7 @@ mod tests {
                 scroll_offset: 0,
                 indexing: true,
                 indexed_files: 12,
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -3442,6 +3454,7 @@ mod tests {
                 scroll_offset: 0,
                 indexing: true,
                 indexed_files: 3,
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -3577,6 +3590,7 @@ mod tests {
                         scroll_offset: 3,
                         indexing: false,
                         indexed_files: 5,
+                        ..Default::default()
                     }),
                     ..Default::default()
                 };
@@ -4224,5 +4238,39 @@ mod tests {
         assert_eq!(images[1].y, images[0].y + 3);
         assert!(images[0].x >= AVATAR_COL);
         assert!(sidebar_avatar_images(&overlay, area, 0).is_empty());
+    }
+
+    #[test]
+    fn windowed_sidebar_rows_keep_absolute_selection_and_hover() {
+        let row = |continuation: bool| tide_render_model::SidebarRow {
+            segments: vec![("x".to_owned(), "text".to_owned())],
+            continuation,
+            ..Default::default()
+        };
+        let theme = Theme::dark();
+        // Entry (head at 10, continuations 11-12) sits at the window start.
+        let rows = vec![row(false), row(true), row(true), row(false)];
+        let washed = |sel: usize, hovered: Option<usize>| -> Vec<bool> {
+            let lines = sidebar_row_lines(
+                &rows,
+                10,
+                10..14,
+                &theme,
+                RowHighlight::Selected(sel),
+                hovered,
+                8,
+            );
+            lines
+                .iter()
+                .map(|line| {
+                    line.style.bg.is_some() || line.spans.iter().any(|s| s.style.bg.is_some())
+                })
+                .collect()
+        };
+        assert_eq!(washed(10, None), vec![true, true, true, false]);
+        // Selection entirely above the window selects nothing in it.
+        assert_eq!(washed(4, None), vec![false; 4]);
+        // Hover is absolute too.
+        assert_eq!(washed(4, Some(13)), vec![false, false, false, true]);
     }
 }

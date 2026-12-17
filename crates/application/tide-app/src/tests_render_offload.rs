@@ -43,11 +43,11 @@ fn make_app_at(source: &str, path: Option<PathBuf>) -> App<CropBuffer, PulldownP
     .expect("app")
 }
 
-/// A Markdown source comfortably above the 512 KiB offload
-/// threshold (many short lines, so windowed layout activates).
+/// A Markdown source comfortably above the 4 MiB offload threshold
+/// (many short lines, so windowed layout activates).
 fn large_markdown() -> String {
     let mut source = String::from("# Title\n\n");
-    while source.len() < 600 * 1024 {
+    while source.len() < OFF_THREAD_MIN_SOURCE_BYTES + 100 * 1024 {
         source.push_str("some words here\n");
     }
     source
@@ -103,9 +103,9 @@ fn drain_empty_and_stats_zero_by_default() {
             forced_sync: 0,
         }
     );
-    // Doc Q1 as ruled 2026-12-13: 512 KiB (sync insert measured
-    // 24.8 ms @0.5 MB in perf-budget.md — the first size with jank).
-    assert_eq!(OFF_THREAD_MIN_SOURCE_BYTES, 512 * 1024);
+    // Plan perf-and-bugs-2 D1: 4 MiB (worker round trip costs more
+    // than sync layout below that; see the constant's doc comment).
+    assert_eq!(OFF_THREAD_MIN_SOURCE_BYTES, 4 * 1024 * 1024);
 }
 
 #[test]
@@ -453,7 +453,7 @@ fn disabled_and_below_threshold_and_plain_edits_never_submit() {
 #[test]
 fn loader_wired_large_edit_now_submits() {
     // §3.5 slice 3 (gate removed): a loader-wired large edit in
-    // the default Auto mode submits like any other ≥512 KiB edit
+    // the default Auto mode submits like any other ≥4 MiB edit
     // — the shared resolver rides the request and the worker
     // resolves pixels. (Slices 1–2 pinned the opposite here.)
     let loader: ImageLoader = Arc::new(|_, _, _| Err("no loader".to_owned()));
@@ -491,7 +491,7 @@ fn counting_image_loader(counter: Arc<std::sync::atomic::AtomicUsize>) -> ImageL
 #[test]
 fn large_image_edit_submits_and_worker_outcome_carries_image_slot() {
     // §3.5 slice 3 end-to-end (app side, simulated worker): a
-    // ≥512 KiB doc with a sole local image submits in Auto mode;
+    // ≥4 MiB doc with a sole local image submits in Auto mode;
     // the previous model is retained in flight; applying the
     // worker outcome (layout built from the request's resolver,
     // exactly as `RenderService::render` does) adopts a model
@@ -507,7 +507,7 @@ fn large_image_edit_submits_and_worker_outcome_carries_image_slot() {
     std::fs::write(dir.join("pic.png"), b"placeholder").expect("seed image");
     let doc_path = dir.join("doc.md");
     let mut source = String::from("![a](pic.png)\n\n");
-    while source.len() < 600 * 1024 {
+    while source.len() < OFF_THREAD_MIN_SOURCE_BYTES + 100 * 1024 {
         source.push_str("some words here\n");
     }
     let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));

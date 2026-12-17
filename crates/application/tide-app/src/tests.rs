@@ -1740,9 +1740,9 @@ fn explorer_left_collapses_right_expands_and_enter_toggles() {
     // Enter toggles a directory without closing the sidebar.
     app.handle_event(key(KC::Enter)).expect("toggle");
     assert!(app.is_explorer_open());
-    assert_eq!(app.view().overlay.sidebar.len(), 4);
+    assert_eq!(app.view().overlay.sidebar_len(), 4);
     app.handle_event(key(KC::Enter)).expect("toggle back");
-    assert_eq!(app.view().overlay.sidebar.len(), 2);
+    assert_eq!(app.view().overlay.sidebar_len(), 2);
     // Re-expand so the file rows are reachable, then go down to a file.
     app.handle_event(key(KC::Enter)).expect("expand again");
     // Down onto a file: FLIP (Phase 1) — while explorer-focused,
@@ -1775,7 +1775,7 @@ fn explorer_page_up_down_move_by_visible_page_and_clamp() {
     app.handle_event(ctrl_key('e')).expect("open explorer");
     // FLIP (Phase 1): explorer keys apply only when it is focused.
     app.focus_explorer();
-    assert_eq!(app.view().overlay.sidebar.len(), 20);
+    assert_eq!(app.view().overlay.sidebar_len(), 20);
     assert_eq!(app.view().overlay.sidebar_selected, 0);
     app.handle_event(key(KC::PageDown)).expect("page down");
     assert_eq!(app.view().overlay.sidebar_selected, 9);
@@ -1990,7 +1990,7 @@ fn explorer_click_on_directory_toggles_it() {
     assert!(app.explorer_expansion().is_expanded(&root.join("src")));
     // Clicking it again (still selected) collapses it back.
     app.handle_event(mouse_down(0, 1)).expect("click again");
-    assert_eq!(app.view().overlay.sidebar.len(), 2);
+    assert_eq!(app.view().overlay.sidebar_len(), 2);
     assert!(!app.explorer_expansion().is_expanded(&root.join("src")));
     assert_eq!(app.buffer_text(), "hello", "toggling must not edit");
 }
@@ -2026,9 +2026,12 @@ fn parse_cache_hits_on_unchanged_refresh_and_misses_after_edit() {
     assert_eq!(after_new.misses, 1, "initial parse in new(): {after_new:?}");
     assert_eq!(after_new.hits, 0);
 
+    // An unchanged refresh (same revision, same source allocation) now
+    // reuses the live document without consulting the parse cache at
+    // all (perf-and-bugs-2 step 3): neither a hit nor a miss.
     app.refresh().expect("unchanged refresh");
     let after_hit = app.parse_cache_stats();
-    assert_eq!(after_hit.hits, after_new.hits + 1, "{after_hit:?}");
+    assert_eq!(after_hit.hits, after_new.hits, "{after_hit:?}");
     assert_eq!(after_hit.misses, after_new.misses, "{after_hit:?}");
 
     app.handle_event(key(KC::Char('!'))).expect("type");
@@ -2688,7 +2691,7 @@ fn explorer_click_maps_through_windowed_sidebar() {
     app.handle_event(ctrl_key('e')).expect("open explorer");
     // FLIP (Phase 1): focus the explorer pane before its keys apply.
     app.focus_explorer();
-    assert_eq!(app.view().overlay.sidebar.len(), 20);
+    assert_eq!(app.view().overlay.sidebar_len(), 20);
     // Page twice to entry 18 (a page is `body_rows()` = 9 entries).
     // Keyboard paging keeps the selection visible in the 8-entry
     // window: scroll ends at 11 (`visible_window(20, 18, .., 8)`),
@@ -3570,21 +3573,21 @@ fn explorer_focused_keys_never_edit_and_esc_returns_focus() {
 
     // h/Left collapse, l/Right expand (selected row 0 is src/).
     app.handle_event(key(KC::Left)).expect("h collapse");
-    assert_eq!(app.view().overlay.sidebar.len(), 3);
+    assert_eq!(app.view().overlay.sidebar_len(), 3);
     app.handle_event(key(KC::Right)).expect("l expand");
-    assert_eq!(app.view().overlay.sidebar.len(), 4);
+    assert_eq!(app.view().overlay.sidebar_len(), 4);
     app.handle_event(key(KC::Left)).expect("left collapse");
-    assert_eq!(app.view().overlay.sidebar.len(), 3);
+    assert_eq!(app.view().overlay.sidebar_len(), 3);
     app.handle_event(key(KC::Right)).expect("right expand");
-    assert_eq!(app.view().overlay.sidebar.len(), 4);
+    assert_eq!(app.view().overlay.sidebar_len(), 4);
     // Enter activates (toggles the directory here); Space does not.
     app.handle_event(key(KC::Enter)).expect("enter toggles");
-    assert_eq!(app.view().overlay.sidebar.len(), 3);
+    assert_eq!(app.view().overlay.sidebar_len(), 3);
     app.handle_event(key(KC::Char(' '))).expect("space ignored");
-    assert_eq!(app.view().overlay.sidebar.len(), 3);
+    assert_eq!(app.view().overlay.sidebar_len(), 3);
     app.handle_event(key(KC::Enter))
         .expect("enter toggles back");
-    assert_eq!(app.view().overlay.sidebar.len(), 4);
+    assert_eq!(app.view().overlay.sidebar_len(), 4);
 
     // Printable non-navigation keys are ignored: no edits, no mode
     // change (i/u would otherwise enter Insert / undo).
@@ -4284,7 +4287,7 @@ fn explorer_collapse_shrinks_list_and_clamps_scroll() {
     // Collapse src/ (the selected directory): 2 entries remain, so
     // the effective scroll clamps to 0.
     app.handle_event(key(KC::Left)).expect("collapse src");
-    assert_eq!(app.view().overlay.sidebar.len(), 2);
+    assert_eq!(app.view().overlay.sidebar_len(), 2);
     assert_eq!(app.explorer_scroll_offset(), 0);
     assert_eq!(app.view().overlay.sidebar_scroll, 0);
     assert_eq!(app.view().overlay.sidebar_selected, 0);

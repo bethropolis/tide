@@ -170,7 +170,7 @@ exactly the saved text clears it. Consecutive typed characters,
 Backspaces and Deletes coalesce into single undo steps (a cursor
 move, whitespace, paste or any command breaks the run).
 
-Large Markdown files (≥512 KiB) may show the previous frame briefly
+Large Markdown files (≥4 MiB) may show the previous frame briefly
 while parse/layout completes on a worker thread; buffer, cursor and
 status stay current. Until image offload lands, this applies only
 in Card image mode — Auto/HalfBlock documents render synchronously.

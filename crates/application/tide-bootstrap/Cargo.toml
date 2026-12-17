@@ -52,8 +52,15 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
+criterion = { workspace = true }
+tide_buffer_crop = { workspace = true }
+tide_markdown_pulldown = { workspace = true }
 tide_terminal_api = { workspace = true }
 ratatui = { workspace = true }
+
+[[bench]]
+name = "perf_offload"
+harness = false
 
 [lints]
 workspace = true

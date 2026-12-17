@@ -59,7 +59,10 @@ fn palette_items(app: &App<CropBuffer, PulldownParser>) -> Vec<String> {
 
 fn palette_selected_label(app: &App<CropBuffer, PulldownParser>) -> String {
     let palette = app.view().overlay.palette.clone().expect("palette open");
-    palette.items[palette.selected].clone()
+    palette
+        .item(palette.selected)
+        .expect("selected in window")
+        .clone()
 }
 
 fn files_sorted(app: &App<CropBuffer, PulldownParser>) -> Vec<PathBuf> {
@@ -270,4 +273,35 @@ fn finish_with_zero_files_clears_indexing() {
     assert!(app.finish_files_reindex(1, false));
     assert!(!app.palette_indexing());
     assert!(app.files.is_empty());
+}
+
+#[test]
+fn a_long_palette_sends_only_the_visible_window_and_keeps_indices_absolute() {
+    let names: Vec<String> = (0..500).map(|i| format!("f{i:04}.md")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut app = seeded(&refs);
+    app.handle_event(ctrl_p()).expect("open");
+    let palette = app.view().overlay.palette.clone().expect("palette");
+    assert_eq!(palette.total, 500);
+    assert!(
+        palette.items.len() < 40,
+        "only visible rows: {}",
+        palette.items.len()
+    );
+    assert_eq!(palette.len(), 500);
+    for _ in 0..300 {
+        app.handle_event(key(KC::Down)).expect("down");
+    }
+    let palette = app.view().overlay.palette.clone().expect("palette");
+    assert_eq!(palette.selected, 300);
+    assert!(palette.window_start <= 300 && 300 < palette.window_start + palette.items.len());
+    assert!(palette_selected_label(&app).ends_with("f0300.md"));
+    // Enter opens the absolute selection, not a window-relative one.
+    assert_eq!(
+        palette
+            .item(300)
+            .map(String::as_str)
+            .map(|s| s.ends_with("f0300.md")),
+        Some(true)
+    );
 }
